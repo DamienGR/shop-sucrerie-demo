@@ -1,26 +1,31 @@
 ---
-import { getConfig, formatPrice } from '../../../config';
+import { formatPrice } from '../../../config';
 import type { PendingPayment } from '../lightning/pending';
 import { t } from '../../i18n';
+import Rich from '../../i18n/Rich.astro';
 
 // Simulated checkout view. Rendered by /pay/[publicId] for demo-backed payments.
 // The form posts back to that same route, which calls settleDemoCheckout().
 interface Props {
   pending: PendingPayment;
   declined?: string | null;
+  /** The effective name (Admin → Réglages first), resolved by the page. */
+  storeName: string;
 }
-const { pending, declined = null } = Astro.props;
+const { pending, declined = null, storeName } = Astro.props;
 
 const OUTCOMES: Record<string, string> = {
   approve: t('pay.demo.outcome.approve'),
   decline: t('pay.demo.outcome.decline'),
   insufficient: t('pay.demo.outcome.insufficient'),
 };
-const { storeName } = getConfig();
 const total = formatPrice(pending.amount_total_cents, pending.currency);
 const shipping = pending.shipping_cents
   ? formatPrice(pending.shipping_cents, pending.currency)
   : null;
+// A discount code's amount (ADR 0033), already out of the total; `?? 0` for
+// a row older than migration 0065.
+const discount = (pending.discount_cents ?? 0) > 0 ? formatPrice(pending.discount_cents, pending.currency) : null;
 
 // Parse the cart snapshot for a line summary (same shape checkout stored).
 type Snap = { id: number; q: number; n: string; p: number };
@@ -36,8 +41,7 @@ try {
   <div class="mb-6 rounded-lg border-2 border-amber-400 bg-amber-50 px-4 py-4 text-center text-amber-900">
     <p class="text-base font-bold uppercase tracking-wide">{t('pay.demo.banner')}</p>
     <p class="mt-1 text-sm">
-      {t('pay.demo.explain')}
-      <code class="rounded bg-amber-100 px-1">demo</code> {t('pay.demo.explainAfter')}
+      <Rich message="pay.demo.explain" codeClass="rounded bg-amber-100 px-1" />
     </p>
   </div>
 
@@ -56,6 +60,12 @@ try {
         </li>
       ))}
     </ul>
+    {discount && (
+      <div class="flex items-center justify-between border-t border-line pt-2 text-sm text-muted" data-discount-line>
+        <span>{t('discount.label')}</span>
+        <span class="tabular-nums">{t('discount.amount', { montant: discount })}</span>
+      </div>
+    )}
     {shipping && (
       <div class="flex items-center justify-between border-t border-line pt-2 text-sm text-muted">
         <span>{t('pay.demo.shipping')}</span>
@@ -143,7 +153,7 @@ try {
     >
       {t('pay.demo.submit', { montant: total })}
     </button>
-    <a href="/cart" class="block text-center text-xs uppercase tracking-widest text-faint hover:text-brand">
+    <a href="/cart" class="block text-center text-xs uppercase tracking-widest text-faint hover:text-accent">
       {t('pay.demo.cancel')}
     </a>
   </form>

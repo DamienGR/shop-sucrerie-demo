@@ -95,6 +95,8 @@ Cloudflare `eu`, et pas seulement avec un hint de localisation `weur`.
 - moins de 100 produits ;
 - variantes et stock simples ;
 - Stripe Checkout ;
+- virement bancaire, rapproché à la main dans l'administration
+  ([ADR 0023](docs/architecture/decisions/0023-paiement-par-virement.md)) ;
 - livraison fixe, par poids ou franco ;
 - promotions Stripe ;
 - e-mails de commande et d'expédition ;
@@ -110,13 +112,20 @@ Cloudflare `eu`, et pas seulement avec un hint de localisation `weur`.
 - marketplace ;
 - B2B avancé ;
 - ERP, caisse ou comptabilité synchronisés ;
-- points relais et tarifs transporteur en temps réel ;
+- tarifs transporteur en temps réel ;
 - automatisation marketing ;
-- produits hautement configurables ;
+- produits hautement configurables (un texte libre par champ, lui, est pris en
+  charge : [ADR 0022](docs/architecture/decisions/0022-produits-personnalisables.md)) ;
 - recherche sémantique, Lightning et MCP.
 
 Ces besoins pourront être proposés sur devis, mais ne doivent pas faire dériver
 le socle de l'offre standard.
+
+### Options à venir
+
+- achat d'étiquettes, suivi et points relais par Boxtal, éteints par défaut
+  ([ADR 0020](docs/architecture/decisions/0020-expeditions-par-boxtal.md)) :
+  en construction, proposés une fois leur campagne de certification passée.
 
 ## Modèle de dépôts
 
@@ -508,6 +517,12 @@ Le dépôt est en phase de cadrage :
 ## Documentation
 
 - [Plan détaillé d'implémentation](docs/implementation-plan.md)
+- [Plan de certification](docs/certification/plan.md) et
+  [dossier de décision](docs/certification/dossier-de-decision.md)
+- [Exploitation d'une boutique](docs/operations/README.md) : runbooks, mise en
+  ligne, recette, remboursement, départ d'un client, responsabilités,
+  sous-traitants
+- [Notes de migration du socle](docs/migrations/README.md)
 - [Décisions d'architecture (ADR)](docs/architecture/decisions/README.md)
 - [Inventaire de la baseline](docs/architecture/baseline-inventory.md)
 - [Documentation Minshop](https://github.com/ddyy/minshop)

@@ -3,9 +3,14 @@ import {
   visibleStockChanged,
   type StockTransitionPurger,
 } from '../products/stock.ts';
-import type { OrderItemInput } from './db';
+import type { OrderItemInput, ShippingAddress } from './db';
 import { generatePublicId, isPublicIdConflict } from '../ids/publicId.ts';
 import type { TermsConsent } from '../legal/terms';
+import type { VatTerms } from '../legal/vat.ts';
+import type { RelayPoint } from '../shipping/relay.ts';
+import { customizationColumn, withCustomization } from '../products/customization.ts';
+import type { AppliedDiscount } from '../discounts/code.ts';
+import { USES_SQL as DISCOUNT_USES_SQL } from '../discounts/db.ts';
 import {
   DIGITAL_DELIVERY_RELEASE,
   lifecycleActive,
@@ -35,6 +40,8 @@ interface ReservationRow {
   status: ReservationStatus;
   expires_at: string;
   terminal_at: string | null;
+  /** One entry per line of `items`: what the buyer typed (migration 0049). */
+  customization: string | null;
 }
 
 interface StockTarget {
@@ -98,7 +105,9 @@ function parseItems(value: string): ReservationItem[] | null {
 
 async function getReservation(db: D1Database, publicId: string): Promise<ReservationRow | null> {
   return db
-    .prepare('SELECT public_id, items, status, expires_at, terminal_at FROM checkout_reservations WHERE public_id = ?')
+    .prepare(
+      'SELECT public_id, items, status, expires_at, terminal_at, customization FROM checkout_reservations WHERE public_id = ?',
+    )
     .bind(publicId)
     .first<ReservationRow>();
 }
@@ -178,12 +187,21 @@ async function releaseReservation(
   statements.push(
     db
       .prepare(
+        // A released reservation never settles, so its address, the buyer's
+        // personalisation text and their comment go with the hold. An expired
+        // or failed one still can — a paid webhook Stripe retried past the
+        // hold — and keeps them until the three-day sweep
+        // (sweepAbandonedGuestAccess) clears them.
         `UPDATE checkout_reservations
-            SET status = ?, terminal_at = CASE WHEN ? = 'released' THEN terminal_at ELSE datetime('now') END
-          WHERE public_id = ? AND status IN ('active', 'payment_pending')
+            SET status = ?1, terminal_at = CASE WHEN ?1 = 'released' THEN terminal_at ELSE datetime('now') END,
+                ship_address = CASE WHEN ?1 = 'released' THEN NULL ELSE ship_address END,
+                bill_address = CASE WHEN ?1 = 'released' THEN NULL ELSE bill_address END,
+                customization = CASE WHEN ?1 = 'released' THEN NULL ELSE customization END,
+                buyer_comment = CASE WHEN ?1 = 'released' THEN NULL ELSE buyer_comment END
+          WHERE public_id = ?2 AND status IN ('active', 'payment_pending')
           RETURNING public_id`,
       )
-      .bind(terminalStatus, terminalStatus, publicId),
+      .bind(terminalStatus, publicId),
   );
   const results = await db.batch<StockUpdateRow & { public_id?: string }>(statements);
   const released = Boolean(results.at(-1)?.results[0]);
@@ -223,10 +241,15 @@ export async function markInventoryReservationTerminal(
 }
 
 /**
- * Reclaim expired self-rendered Lightning and Demo payments before a new hold.
- * Hosted methods release only from verified provider expiry/failure webhooks: a
+ * The rails whose hold this Worker ends by its own clock. Lightning and Demo
+ * render their own page and know when it lapsed; a bank transfer has no
+ * provider at all, so its deadline (ADR 0023) is the only one there is. Hosted
+ * methods release only from verified provider expiry/failure webhooks: a
  * payment may have completed before local expiry while its webhook is delayed.
  */
+const SELF_EXPIRING = "('lightning', 'demo', 'bank_transfer')";
+
+/** Reclaim expired self-rendered holds before a new one, and on the cron. */
 export async function releaseExpiredReservations(
   db: D1Database,
   limit = 50,
@@ -234,7 +257,7 @@ export async function releaseExpiredReservations(
 ): Promise<void> {
   const { results } = await db
     .prepare(
-      "SELECT public_id FROM checkout_reservations WHERE payment_method IN ('lightning', 'demo') AND status = 'active' AND expires_at <= datetime('now') ORDER BY expires_at LIMIT ?",
+      `SELECT public_id FROM checkout_reservations WHERE payment_method IN ${SELF_EXPIRING} AND status = 'active' AND expires_at <= datetime('now') ORDER BY expires_at LIMIT ?`,
     )
     .bind(limit)
     .all<{ public_id: string }>();
@@ -259,7 +282,7 @@ export async function expireSelfRenderedReservation(
   const eligible = await db
     .prepare(
       `SELECT public_id FROM checkout_reservations
-       WHERE public_id = ? AND payment_method IN ('lightning', 'demo')
+       WHERE public_id = ? AND payment_method IN ${SELF_EXPIRING}
          AND status = 'active' AND expires_at <= datetime('now')`,
     )
     .bind(publicId)
@@ -284,7 +307,7 @@ export async function reserveInventory(
   publicId: string,
   items: ReservationItem[],
   ttlSeconds: number,
-  paymentMethod: 'stripe' | 'opennode' | 'lightning' | 'demo',
+  paymentMethod: 'stripe' | 'opennode' | 'lightning' | 'bank_transfer' | 'demo',
   purger?: StockTransitionPurger,
   release: DigitalDeliveryRelease = DIGITAL_DELIVERY_RELEASE,
   /**
@@ -298,14 +321,58 @@ export async function reserveInventory(
    */
   consent: TermsConsent | null = null,
   /**
-   * VAT rate in force when the buyer agreed to the price, in basis points.
+   * The VAT terms in force when the buyer agreed to the price: the rate in
+   * basis points, or the exemption the seller sells under (ADR 0024).
    *
    * Captured here, not re-derived at settlement: a rate change between the
    * checkout and the webhook would otherwise rewrite the split of an order
-   * placed under the old rate. 0 or null records no split at all, which is the
-   * honest answer for a shop that has not configured one.
+   * placed under the old rate, and a seller leaving the franchise en base would
+   * print VAT on an order sold without it. A rate of 0 or null with no
+   * exemption records no split at all, which is the honest answer for a shop
+   * that has not configured one.
    */
-  vatRateBps: number | null = null,
+  vat: VatTerms | null = null,
+  /**
+   * The relay point picked at checkout (features/shipping/relay.ts), copied
+   * onto the order at settlement like the consent above. Null for every other
+   * delivery.
+   */
+  relayPoint: RelayPoint | null = null,
+  /**
+   * The address /checkout took for a rail whose provider returns none: Stripe,
+   * once /checkout has asked it (the session then collects no address). Held
+   * only while the payment is open — settlement and release both clear it.
+   */
+  shipAddress: ShippingAddress | null = null,
+  /**
+   * The comment the buyer left before paying (ADR 0028), already judged by
+   * `checkOrderComment()`, copied onto the order at settlement like the
+   * personalisation text, and let go with it.
+   */
+  buyerComment: string | null = null,
+  /**
+   * The discount code the buyer applied (ADR 0033), already judged against
+   * this basket by `checkDiscountCode()`. Its limit is judged AGAIN here, in
+   * the statement that takes the stock: two buyers of a single-use gift card
+   * may both pass the first judgement, only one hold gets the code. A false
+   * return then means the code, not the stock — `discountStillHolds()` tells
+   * the caller which.
+   */
+  discount: AppliedDiscount | null = null,
+  /**
+   * The billing address /checkout took (ADR 0036): the one the buyer gave
+   * apart from the delivery's, or the only one a basket that ships nothing
+   * asks for, while the shop issues invoices. Copied onto the order at
+   * settlement, which the invoice reads; let go with the delivery's.
+   */
+  billAddress: ShippingAddress | null = null,
+  /**
+   * When the buyer certified being of age, on a shop that sells alcohol
+   * (ADR 0039, `ageConfirmedAt()` in features/legal/alcohol.ts); copied onto
+   * the order at settlement like the terms acceptance. Null when nothing was
+   * asked.
+   */
+  ageConfirmedAt: string | null = null,
 ): Promise<boolean> {
   if (items.length === 0 || !Number.isInteger(ttlSeconds) || ttlSeconds < 60) return false;
   await releaseExpiredReservations(db, 50, purger);
@@ -331,6 +398,8 @@ export async function reserveInventory(
       ...item,
       publicId: item.publicId ?? (lifecycleActive(release) ? generatePublicId('orderItem') : undefined),
     }));
+    // The buyer's text rides in its own column, never in `items`.
+    const storedItems = claimedItems.map(({ customization: _text, ...item }) => item);
 
     // Transitional guard while historical order-item IDs are being registered.
     if (
@@ -341,23 +410,41 @@ export async function reserveInventory(
       continue;
     }
 
+    // The code's limit, counted where its uses are (features/discounts/db.ts):
+    // a code switched off since the cart judged it is refused here too.
+    const discountGuard = discount
+      ? [
+          `EXISTS (SELECT 1 FROM discount_codes d WHERE d.id = ? AND d.active = 1
+             AND (d.max_uses IS NULL OR ${DISCOUNT_USES_SQL} < d.max_uses))`,
+        ]
+      : [];
     const insert = db
       .prepare(
-        `INSERT INTO checkout_reservations (public_id, items, payment_method, expires_at, terms_version, terms_accepted_at, vat_rate_bps)
-         SELECT ?, ?, ?, datetime('now', ?), ?, ?, ?
-          WHERE ${checks.join(' AND ')}
+        `INSERT INTO checkout_reservations (public_id, items, payment_method, expires_at, terms_version, terms_accepted_at, vat_rate_bps, vat_exemption, relay_point, ship_address, customization, buyer_comment, discount_code_id, discount_code, bill_address, age_confirmed_at)
+         SELECT ?, ?, ?, datetime('now', ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE ${[...checks, ...discountGuard].join(' AND ')}
          ON CONFLICT(public_id) DO NOTHING
          RETURNING public_id`,
       )
       .bind(
         publicId,
-        JSON.stringify(claimedItems),
+        JSON.stringify(storedItems),
         paymentMethod,
         `+${ttlSeconds} seconds`,
         consent?.version ?? null,
         consent?.acceptedAt ?? null,
-        vatRateBps && vatRateBps > 0 ? vatRateBps : null,
+        vat?.exemption ? 0 : vat?.rateBps && vat.rateBps > 0 ? vat.rateBps : null,
+        vat?.exemption ?? null,
+        relayPoint ? JSON.stringify(relayPoint) : null,
+        shipAddress ? JSON.stringify(shipAddress) : null,
+        customizationColumn(claimedItems),
+        buyerComment,
+        discount?.id ?? null,
+        discount?.code ?? null,
+        billAddress ? JSON.stringify(billAddress) : null,
+        ageConfirmedAt,
         ...checkValues,
+        ...(discount ? [discount.id, discount.id, discount.id] : []),
       );
     // Release 1 writes no claims, so the decrement results sit at a different
     // offset there. Index off the statements actually batched, never off the
@@ -435,7 +522,7 @@ export async function getSettlementReservation(
   const row = await getReservation(db, publicId);
   if (!row || !['active', 'payment_pending', 'expired', 'failed'].includes(row.status)) return null;
   const items = parseItems(row.items);
-  return items ? { items, status: row.status } : null;
+  return items ? { items: withCustomization(items, row.customization), status: row.status } : null;
 }
 
 /** Snapshot used by the unadvertised machine-readable status route. */

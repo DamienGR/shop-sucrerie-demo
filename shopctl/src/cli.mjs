@@ -28,6 +28,9 @@ import { PRIVACY_FLAGS, PRIVACY_OPTIONS, privacyUsage, runPrivacy } from './comm
 import { CORE_FLAGS, CORE_OPTIONS, coreUsage, runCore } from './commands/core.mjs';
 import { FLEET_FLAGS, FLEET_OPTIONS, fleetUsage, runFleet } from './commands/fleet.mjs';
 import { MONITOR_OPTIONS, monitorUsage, runMonitor } from './commands/monitor.mjs';
+import { ADMIN_FLAGS, ADMIN_OPTIONS, adminUsage, runAdmin } from './commands/admin.mjs';
+import { CERTIFY_FLAGS, CERTIFY_OPTIONS, certifyUsage, runCertify } from './commands/certify.mjs';
+import { REPORT_FLAGS, REPORT_OPTIONS, reportUsage, runReport } from './commands/report.mjs';
 
 export const usage = `shopctl — création et exploitation des boutiques Minshop.
 
@@ -40,10 +43,14 @@ Usage: shopctl <commande> [options]
   repo                Créer le dépôt GitHub, ses environnements et leurs secrets
   provision           Créer ou confirmer les ressources Cloudflare d'un environnement
   deploy              Vérifier, migrer, construire, téléverser et tester la boutique
+  admin password      Poser le mot de passe de l'administration, sans assistant ouvert
+  admin token         Créer un jeton d'accès à usage unique, sans connaître le mot de passe
   backup              Sauvegarder, lister, contrôler et faire expirer les archives
   restore             Restaurer une sauvegarde dans un environnement
   privacy             Exporter ou anonymiser les données d'une personne
   monitor             Taux d'erreur et quotas d'un environnement, depuis l'analytique
+  certify             Juger si la production est certifiable (lecture seule) et écrire le rapport
+  report              Rapport trimestriel pour le commerçant : ventes, évolutions, Google, audience
   destroy             Supprimer les ressources Cloudflare d'un environnement
   core                Version du socle de cette boutique, et sa mise à niveau
   fleet               État et mise à niveau de la flotte déclarée
@@ -56,7 +63,7 @@ Options globales:
 
 /** @type {Record<string, { run: Function, usage: string, values: Record<string,string>, flags: string[] }>} */
 export const COMMANDS = {
-  new: { run: runNew, usage: newUsage, values: NEW_OPTIONS, flags: ['--no-install', '--no-verify', '--create-repo'] },
+  new: { run: runNew, usage: newUsage, values: NEW_OPTIONS, flags: ['--no-install', '--no-verify', '--create-repo', '--no-environments'] },
   doctor: { run: runDoctor, usage: doctorUsage, values: {}, flags: ['--offline'] },
   config: { run: runConfig, usage: configUsage, values: {}, flags: [] },
   catalog: {
@@ -65,7 +72,7 @@ export const COMMANDS = {
     values: CATALOG_OPTIONS,
     flags: ['--dry-run', '--remote', '--create-categories', '--allow-slug-change', '--allow-remove-variants'],
   },
-  repo: { run: runRepo, usage: repoUsage, values: REPO_OPTIONS, flags: ['--dry-run', '--public', '--no-push'] },
+  repo: { run: runRepo, usage: repoUsage, values: REPO_OPTIONS, flags: ['--dry-run', '--public', '--no-push', '--no-environments'] },
   provision: { run: runProvision, usage: provisionUsage, values: PROVISION_OPTIONS, flags: ['--dry-run'] },
   deploy: {
     run: runDeploy,
@@ -77,6 +84,9 @@ export const COMMANDS = {
   restore: { run: runRestore, usage: restoreUsage, values: RESTORE_OPTIONS, flags: RESTORE_FLAGS },
   privacy: { run: runPrivacy, usage: privacyUsage, values: PRIVACY_OPTIONS, flags: PRIVACY_FLAGS },
   monitor: { run: runMonitor, usage: monitorUsage, values: MONITOR_OPTIONS, flags: [] },
+  certify: { run: runCertify, usage: certifyUsage, values: CERTIFY_OPTIONS, flags: CERTIFY_FLAGS },
+  report: { run: runReport, usage: reportUsage, values: REPORT_OPTIONS, flags: REPORT_FLAGS },
+  admin: { run: runAdmin, usage: adminUsage, values: ADMIN_OPTIONS, flags: ADMIN_FLAGS },
   destroy: { run: runDestroy, usage: destroyUsage, values: DESTROY_OPTIONS, flags: ['--dry-run', '--yes'] },
   core: { run: runCore, usage: coreUsage, values: CORE_OPTIONS, flags: CORE_FLAGS },
   fleet: { run: runFleet, usage: fleetUsage, values: FLEET_OPTIONS, flags: FLEET_FLAGS },

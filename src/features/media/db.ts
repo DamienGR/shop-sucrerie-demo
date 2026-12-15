@@ -1,6 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { withPublicId } from '../ids/publicId.ts';
 import { t } from '../i18n/index.ts';
+import { touchProduct } from '../products/db.ts';
 
 export interface Media {
   id: number;
@@ -14,6 +15,16 @@ export interface Media {
   width: number | null;
   height: number | null;
   created_at: string;
+  /** The key the photo had before « Optimiser » gave it a lighter one (migration
+   *  0063, ticket #255): what the catalogue importer still calls it. NULL for a
+   *  photo never optimized after it was stored. */
+  source_key: string | null;
+  /** When « Optimiser » processed the row, kept or not; NULL = never. */
+  optimized_at: string | null;
+  /** What the stored file says besides its pixels (migration 0069, ticket
+   *  #291): NULL = never read, a photo stored before its metadata was taken out
+   *  at upload. See `MediaMetadataState`. */
+  metadata: string | null;
 }
 
 /** Grid/picker page size. Bounds both the admin page and the JSON API. */
@@ -87,8 +98,10 @@ export async function createMediaRecord(
   return withPublicId('media', async (publicId) => {
     const row = await db
       .prepare(
-        `INSERT INTO media (image_key, original_name, mime_type, size_bytes, width, height, public_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        // 'clean': `uploadMedia()` took its metadata out before storing it
+        // (ticket #291), so the pass over older photos never reads it again.
+        `INSERT INTO media (image_key, original_name, mime_type, size_bytes, width, height, public_id, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'clean')
          RETURNING *`,
       )
       .bind(
@@ -134,6 +147,9 @@ export async function deleteMediaRecord(
           )
           AND NOT EXISTS (
             SELECT 1 FROM page_media WHERE page_media.media_id = media.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM categories WHERE categories.image_key = media.image_key
           )
           AND NOT EXISTS (
             SELECT 1 FROM settings
@@ -186,7 +202,11 @@ export async function attachMediaToProduct(
       .first<{ image_key: string }>(),
   );
 
-  if (row) return { ok: true, imageKey: row.image_key };
+  if (row) {
+    // A new photo in the gallery: the page changed (ticket #277).
+    await touchProduct(db, productId);
+    return { ok: true, imageKey: row.image_key };
+  }
 
   // Nothing inserted — say which of the two guards refused.
   const media = await getMedia(db, mediaId);

@@ -24,14 +24,38 @@ the browser gate and local development render, none of which reach an account.
 `x-staging` colliding with the staging family of `x` is a gate failure rather
 than a discovery.
 
-Every field a shop DECIDES is required. The six `optional` ones under
-`cloudflare` are values a shop LEARNS: `accountId` exists only after
+Every field a shop DECIDES is required, with one pair as the exception:
+`commerce.defaultVatRate` and `commerce.vatExemption`, of which a shop declares
+exactly one — the rate it charges, or `franchise` for a seller under art. 293 B
+du CGI who charges none (rule `vat-rate-or-exemption`, ADR 0024). Each is
+optional because the other stands in for it. In a shop, `config:validate` also
+reads `src/store.config.ts` (`scripts/store-vat.mjs`) and refuses a build whose
+`legal.vatRateBps` / `legal.vatExemption` say something else than the manifest,
+as it refuses a `theme.config.json` naming another design.
+
+`commerce.alcohol` (ADR 0039) is optional for another reason: it came after the
+first shops, almost none sells alcohol, and absent reads false, an honest answer
+rather than a placeholder. A shop that sells some declares `true`, sets
+`legal: { alcohol: true }` in `src/store.config.ts`, and puts the official
+banner of the arrêté du 17 octobre 2016 in
+`public/legal/interdiction-vente-mineurs.png` (or names its path in
+`legal.alcoholBanner`); `config:validate` (`scripts/store-alcohol.mjs`) refuses
+the two when they disagree, and the switch without its banner.
+
+Six of the seven `optional` fields under `cloudflare` are values a shop LEARNS: `accountId` exists only after
 provisioning has run, `productionAccountId` only once the client's own account
-does (ADR 0015), `imagesDomain` only if a domain was ever attached,
+does (ADR 0015), `imagesDomain` only if a domain was ever attached to
+production's images bucket (only the production render names it, and a
+production `deploy` refuses it unattached),
 `stagingDomain` only for a private preview, and `stagingAccessTeam` /
-`stagingAccessAud` only once an Access application stands in front of it. A new
-optional field is a deliberate act; `test/scripts/manifest.test.mjs` pins the
-list by name.
+`stagingAccessAud` only once an Access application stands in front of it. The
+seventh, `saasZone`, is a hosting choice (ADR 0019): the agency's Cloudflare for
+SaaS zone on the shared account, through which production's domain is served
+as a custom hostname while the merchant keeps their DNS. Production then renders
+a route `<domain>/*` on that zone instead of a custom domain — unless the domain
+is inside the zone, which is on the account like any other; staging never goes
+through it. A new optional field is a deliberate act;
+`test/scripts/manifest.test.mjs` pins the list by name.
 
 No credential ever goes in the manifest — the schema is closed and a
 `no-credentials` rule scans the values that are allowed. An account id is not a
@@ -42,7 +66,14 @@ field by PATH, never by shape.
 
 `node scripts/prepare-client.mjs <slug>` renders `wrangler.jsonc` and the theme
 selection for one shop; `--env <staging|production>` renders that environment's
-names, `--list` names the shops in the tree, `--out` writes elsewhere. The witness shops live in `test/fixtures/clients/` and CI builds
+names, `--list` names the shops in the tree, `--out` writes elsewhere. The
+render also carries `client.displayName` as `STORE_NAME`, the name the setup
+wizard proposes; the renders that have no manifest (CI checks, the clean clone,
+`provision-cf.sh`) write the core's "Ma boutique". It carries the environment
+as `MINSHOP_ENV` too — `production`, `staging`, or empty for a render that
+reaches no account — and the Worker takes live Stripe payments only in
+production, test ones only in staging (`src/features/payments/stripeMode.ts`).
+The witness shops live in `test/fixtures/clients/` and CI builds
 both. The core must not name any of them: `config:validate` scans core-owned
 files for a shop's slug, display name, worker name, domain or sender, because a
 core that knows one customer is a condition the third one discovers in

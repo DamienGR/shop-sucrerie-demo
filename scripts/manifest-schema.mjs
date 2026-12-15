@@ -79,10 +79,10 @@ const ACCESS_AUD = '^[0-9a-f]{64}$';
  */
 export const RESERVED_SLUGS = [
   'account', 'acme', 'admin', 'agency', 'api', 'assets', 'cart', 'categories',
-  'category', 'cdn', 'check', 'checkout', 'core', 'default', 'dev',
+  'category', 'cdn', 'check', 'checkout', 'contact', 'core', 'default', 'dev',
   'example', 'express', 'files', 'fleet', 'images', 'index', 'internal', 'llms',
-  'local', 'mail', 'mcp', 'minshop', 'order', 'pages', 'partials', 'pay',
-  'payment-setup', 'platform', 'preview', 'prod', 'product', 'production',
+  'local', 'mail', 'map-tiles', 'mcp', 'minshop', 'order', 'pages', 'partials',
+  'pay', 'payment-setup', 'platform', 'preview', 'prod', 'product', 'production',
   'products', 'robots', 'search', 'shop', 'sitemap', 'staging', 'store',
   'support', 'test', 'www',
 ];
@@ -114,7 +114,7 @@ export const MANIFEST_SPEC = {
       },
       displayName: {
         schema: { type: 'string', minLength: 2, maxLength: 60 },
-        description: 'Human name of the shop, as shown to operators.',
+        description: 'Human name of the shop, as shown to operators, and the store name the setup wizard proposes.',
       },
       locale: { schema: { type: 'string', enum: ['fr-FR'] }, description: 'Storefront locale. Single-valued while the offer is France-only.' },
       timezone: { schema: { type: 'string', enum: ['Europe/Paris'] }, description: 'Business time zone used for order timestamps and reports.' },
@@ -128,13 +128,32 @@ export const MANIFEST_SPEC = {
       market: { schema: { type: 'string', enum: ['FR'] }, description: 'Market the shop is certified for.' },
       pricesIncludeTax: { schema: { type: 'boolean' }, description: 'Whether catalogue prices are tax-inclusive (TTC).' },
       checkoutMode: { schema: { type: 'string', enum: ['guest'] }, description: 'Checkout mode. Guest-only until customer accounts are certified.' },
+      // A pair of which a shop declares exactly one (rule `vat-rate-or-exemption`):
+      // the rate it charges, or the exemption under which it charges none. Each
+      // is optional only because the other stands in for it — requiring the rate
+      // of a seller in franchise would force a value that validates and means
+      // nothing (ADR 0024).
       defaultVatRate: {
+        optional: true,
         schema: { type: 'number', enum: [20, 10, 5.5, 2.1] },
-        description: 'Default French VAT rate applied when a product declares none.',
+        description:
+          'Default French VAT rate applied when a product declares none. Declared by every shop that charges VAT; a shop in franchise en base declares `vatExemption` instead.',
+      },
+      vatExemption: {
+        optional: true,
+        schema: { type: 'string', enum: ['franchise'] },
+        description:
+          'Why the shop charges no VAT, in place of `defaultVatRate`. `franchise`: the franchise en base of art. 293 B du CGI (a micro-entreprise under the turnover thresholds); every order then records no VAT and its page and e-mails print « TVA non applicable, art. 293 B du CGI ». `legal.vatExemption` in src/store.config.ts must say the same (ADR 0024).',
+      },
+      alcohol: {
+        optional: true,
+        schema: { type: 'boolean' },
+        description:
+          'The shop sells alcohol (ADR 0039): the age box at the order, the health message on every page, the banner of the arrêté du 17 octobre 2016 on the home and payment pages. `legal.alcohol` in src/store.config.ts must say the same, and the shop\'s public/ hold the official banner. Absent means false.',
       },
       invoiceStrategy: {
         schema: { type: 'string', enum: ['pending-validation', 'stripe-receipt', 'invoice'] },
-        description: 'Billing document strategy. `pending-validation` means the accounting review of plan §6 (jalon 3) has not happened yet.',
+        description: 'Billing document strategy. `pending-validation` means the accounting review of plan §6 (jalon 3) has not happened yet; `invoice` is the core\'s numbered invoice (ADR 0036), switched on by `invoicing: { enabled: true }` in src/store.config.ts.',
       },
     },
   },
@@ -145,7 +164,7 @@ export const MANIFEST_SPEC = {
       customerAccounts: { schema: { type: 'boolean' }, description: 'Customer accounts on the storefront.' },
       semanticSearch: { schema: { type: 'boolean' }, description: 'Vector search. Out of scope for the pilot (plan §2.2).' },
       digitalProducts: { schema: { type: 'boolean' }, description: 'Downloadable products served from the private bucket.' },
-      promoCodes: { schema: { type: 'boolean' }, description: 'Stripe promotion codes at checkout.' },
+      promoCodes: { schema: { type: 'boolean' }, description: 'Discount codes and gift cards typed in the cart (Admin → Codes promo).' },
       shipping: { schema: { type: 'boolean' }, description: 'Physical shipping and its rate table.' },
     },
   },
@@ -174,11 +193,17 @@ export const MANIFEST_SPEC = {
         description:
           'Cloudflare account production lives on, when it is not `accountId`. ADR 0015 builds staging on the agency\'s account and puts production on the client\'s, and both exist at once from the moment the client starts entering content until the agency copy is torn down. Absent, production lives on `accountId` like everything else.',
       },
+      saasZone: {
+        optional: true,
+        schema: { type: 'string', pattern: DOMAIN, minLength: 4, maxLength: 253 },
+        description:
+          'Cloudflare for SaaS zone of the shared account (ADR 0019) that serves `productionDomain` as a custom hostname, so the merchant\'s domain keeps its own DNS: the merchant adds one CNAME to the zone\'s fallback origin, and production is routed to this shop\'s Worker by hostname. Absent, or when `productionDomain` is inside this zone, production is a Workers custom domain, which needs the domain\'s zone on the shop\'s account. Staging is never served through it.',
+      },
       imagesDomain: {
         optional: true,
         schema: { type: 'string', pattern: DOMAIN, minLength: 4, maxLength: 253 },
         description:
-          'Public custom domain of the images bucket, when one is attached. Absent means product images are served through the Worker, which is the default and is never wrong — only slower.',
+          'Public custom domain of the production images bucket, when one is attached. Only the production render uses it; staging and local builds serve images through the Worker. Absent means product images are served through the Worker, which is the default and is never wrong — only slower.',
       },
       stagingDomain: {
         optional: true,
@@ -303,6 +328,28 @@ export const CROSS_FIELD_RULES = [
     },
   },
   {
+    id: 'vat-rate-or-exemption',
+    description: 'A shop declares either the VAT rate it charges or the exemption under which it charges none — exactly one.',
+    check(m) {
+      const rate = m.commerce?.defaultVatRate;
+      const exemption = m.commerce?.vatExemption;
+      if (rate !== undefined && exemption !== undefined) {
+        return {
+          path: 'commerce.vatExemption',
+          message: `is "${exemption}" while commerce.defaultVatRate is ${rate}. A seller in franchise en base charges no VAT, at any rate: keep the line that is true and remove the other (ADR 0024).`,
+        };
+      }
+      if (rate === undefined && exemption === undefined) {
+        return {
+          path: 'commerce.defaultVatRate',
+          message:
+            'is missing, and so is commerce.vatExemption. A shop either charges VAT — say at which rate — or is exempt — say why (`vatExemption: franchise`); a manifest that says neither is a decision nobody made.',
+        };
+      }
+      return null;
+    },
+  },
+  {
     id: 'out-of-scope-features-off',
     description: 'Features outside the certified scope stay off.',
     check(m) {
@@ -340,6 +387,21 @@ export const CROSS_FIELD_RULES = [
           path: 'cloudflare.stagingDomain',
           message:
             'is the production domain. Two environments on one hostname means whichever deployed last is serving the shop, and the one taking orders is the one nobody chose.',
+        };
+      }
+      return null;
+    },
+  },
+  {
+    id: 'saas-zone-is-not-production',
+    description: 'The production domain is a hostname of the SaaS zone, not the zone itself.',
+    check(m) {
+      const zone = m.cloudflare?.saasZone;
+      if (zone && zone === m.cloudflare?.productionDomain) {
+        return {
+          path: 'cloudflare.saasZone',
+          message:
+            'is the production domain. Cloudflare for SaaS refuses a custom hostname equal to its zone name, and the zone is the agency\'s: every shop of the shared account is served through it.',
         };
       }
       return null;

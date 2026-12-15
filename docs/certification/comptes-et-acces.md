@@ -8,6 +8,14 @@ servira. Il ne lance rien sur un compte : les seules commandes sont
 Il se rejoue pour chaque nouvelle boutique : seuls le compte du client, les
 domaines et les adresses changent.
 
+Depuis l'[ADR 0019](../architecture/decisions/0019-compte-cloudflare-mutualise.md),
+une nouvelle boutique n'a plus de compte Cloudflare à elle : elle vit sur le
+compte mutualisé de l'agence, dont les jetons sont ceux du dépôt de flotte. Les
+sections 1 (Stripe), 3 (Resend) et 8 (poste) restent à faire pour elle ; la
+section 2 se réduit au CNAME que `shopctl provision` lui donne, et les sections
+4 à 6 ne concernent plus que le compte mutualisé, une fois pour toutes
+([mise en ligne](../operations/mise-en-ligne.md#sur-le-compte-mutualisé)).
+
 ## Deux règles
 
 - **Un secret naît là où il vit.** Une valeur qui ne s'affiche qu'une fois —
@@ -60,8 +68,11 @@ Le plus long d'abord ; le reste tient en une soirée.
 | clé de la boutique (coffre) | Checkout Sessions en écriture, Shipping Rates en lecture, Refunds en écriture | `src/features/payments/stripe.ts` crée, relit et liste des sessions, relit le tarif d'expédition choisi, rembourse |
 | clé du nocturne | Checkout Sessions en écriture | `test/remote/stripe-webhook.mjs` expire une session ; une clé live est refusée |
 
-Si un droit manque, l'erreur de Stripe le nomme : la vérification a lieu au
-premier checkout de l'étape 3.
+Si un droit manque, l'erreur de Stripe le nomme, à une exception près : sans
+Shipping Rates en lecture, la commande est écrite quand même, avec un mode de
+livraison inconnu (`delivery_method` à `unknown`), qui bloque l'achat
+d'étiquette. La vérification a lieu au premier checkout de l'étape 3, et de
+l'étape 10 pour la clé live, sur une commande expédiée.
 
 ## 2. Domaines
 
@@ -100,6 +111,12 @@ l'état « Actif ».
 - **R2 activé sur chacun.** Tant qu'il ne l'est pas, `provision` échoue à la
   création du premier bucket. Le tableau de bord peut demander un moyen de
   paiement, même pour l'offre gratuite.
+- **Workers & Pages ouvert une fois sur chacun.** C'est ce qui crée le
+  sous-domaine workers.dev du compte. Sans lui, Cloudflare refuse le cron du
+  Worker (code 10063) après l'avoir téléversé : `deploy` échoue, la boutique
+  est servie sans ses secrets internes jusqu'au passage suivant (étape 8, sur
+  B). Le sous-domaine ne rend aucune boutique visible : une production ferme
+  workers.dev.
 - Double authentification sur les deux comptes.
 - Relever les deux identifiants de compte : premier segment de l'URL du tableau
   de bord, ou `npx wrangler whoami`.
@@ -120,13 +137,28 @@ Workers », puis :
 | Workers Scripts, écriture | `deploy`, `versions list`, `secret list` et `secret put` |
 | D1, écriture | création et lecture des bases, migrations, `d1 execute` (sauvegarde, import), signet Time Travel |
 | Workers R2 Storage, écriture | buckets dans leur juridiction, règle de cycle de vie, objets des sauvegardes |
+| Workers KV Storage, écriture | le namespace des sessions, que wrangler crée au premier `deploy` et que `destroy` supprime |
 | Workers Routes, écriture, sur la zone | le domaine personnalisé du Worker |
+| Zone, lecture, et SSL and Certificates, écriture, sur la zone SaaS (compte mutualisé) | le nom d'hôte personnalisé du commerçant (`cloudflare.saasZone`) : `provision` le crée, `deploy` le lit, `destroy` le supprime |
 | Account Settings et Memberships, lecture | `wrangler whoami`, que `shopctl` lit pour refuser le mauvais compte |
 | Account Analytics, lecture | `shopctl monitor --env staging` dans le nocturne |
 
 Le jeton de lecture de la production (`MONITOR_CLOUDFLARE_API_TOKEN`) est un
-autre jeton, sur B : Account Analytics et D1 en lecture, rien d'autre (plan
-§2.3).
+autre jeton, sur B, en lecture seule : Account Analytics, D1 et Account
+Settings, et côté utilisateur Memberships et User Details, rien d'autre (plan
+§2.3). `monitor` le passe aussi à `wrangler whoami` et `wrangler d1 list` :
+avec Account Analytics seul, il s'arrête sur « wrangler refuse le jeton »
+(étape 8).
+
+Le jeton de la sauvegarde nocturne de la production en est un troisième, sur
+B, créé à l'étape 9 : **D1** en lecture, **Workers R2 Storage** en écriture
+(l'archive va dans le bucket `-backups`, et les images sont lues pour y être
+emportées), **Account Settings** en lecture, et côté utilisateur
+**Memberships** et **User Details** en lecture. Rien d'autre : il vit dans
+l'environnement GitHub `backup`, qui ne demande l'approbation de personne, et
+un jeton qui déploie y contournerait les relecteurs de `production` — c'est
+pourquoi `shopctl repo` refuse d'y poser le jeton de production. Exporté en
+`CLOUDFLARE_API_TOKEN_BACKUP`, il est posé par `shopctl repo`.
 
 ## 5. Zero Trust et Access (compte A)
 
@@ -228,7 +260,7 @@ bucket `-backups` de l'environnement, jamais en artefact.
 ## 8. Poste de l'opérateur
 
 ```sh
-nvm use 22
+nvm install 22
 npm ci
 npx wrangler login       # une session qui voit A et B
 npx wrangler whoami      # les deux comptes listés, avec leur identifiant

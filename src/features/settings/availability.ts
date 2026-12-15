@@ -15,7 +15,11 @@ export interface SettingAvailability {
   reason?: string;
 }
 
-const hasSecret = (settings: StoreSettings, caps: RuntimeCapabilities, name: string): boolean =>
+const hasSecret = (
+  settings: StoreSettings,
+  caps: Pick<RuntimeCapabilities, 'vault'>,
+  name: string,
+): boolean =>
   caps.vault && settings.configuredSecrets.includes(name);
 
 export function stripeConfigured(
@@ -28,9 +32,21 @@ export function stripeConfigured(
   );
 }
 
+/**
+ * Boxtal can buy labels and search relay points: the v3 key pair is in a vault
+ * this Worker can open. The optional v1 quote keys alone do neither.
+ */
+export function boxtalConfigured(configuredSecrets: readonly string[], vault: boolean): boolean {
+  return (
+    vault &&
+    configuredSecrets.includes('boxtal_access_key') &&
+    configuredSecrets.includes('boxtal_secret_key')
+  );
+}
+
 export function emailConfigured(
   settings: StoreSettings,
-  caps: RuntimeCapabilities,
+  caps: Pick<RuntimeCapabilities, 'vault' | 'emailBinding'>,
 ): boolean {
   if (!settings.emailEnabled) return false;
   return settings.emailProvider === 'cloudflare'
@@ -43,7 +59,8 @@ export function featureAvailability(
   settings: StoreSettings,
   caps: RuntimeCapabilities,
 ): SettingAvailability {
-  if (key === 'discounts_enabled' || key === 'tax_enabled') {
+  // Discount codes are the shop's own (ADR 0033), whatever the payment.
+  if (key === 'tax_enabled') {
     return stripeConfigured(settings, caps)
       ? { available: true }
       : { available: false, reason: t('admin.settings.availability.stripe') };

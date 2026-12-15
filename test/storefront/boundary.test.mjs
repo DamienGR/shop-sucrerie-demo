@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 // Deliberately .mjs, not .ts: this is the one storefront test that spawns a
 // process, and `tsconfig.compilerOptions.types` is pinned to the Cloudflare
@@ -6,8 +6,17 @@ import { describe, expect, it } from 'vitest';
 // without adding @types/node purely to describe `execFile`.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { scratchDir } from '../helpers/scratch.mjs';
 
 const run = promisify(execFile);
+
+// Every test spawns the checker, which walks every set. "scans every set" walks
+// them twice, 4.5 s under the load of a full verify, against vitest's 5 s
+// default: it timed out once while v0.3.18 was being prepared, on a machine
+// that was also restoring a snapshot.
+vi.setConfig({ testTimeout: 30_000 });
 
 async function check(...paths) {
   try {
@@ -127,5 +136,19 @@ describe('storefront boundary check', () => {
     const result = await check('test/storefront/violations/controls');
 
     expect(result.output).not.toContain('OkControl.astro');
+  });
+  it('refuses a theme font without its licence, and passes it with one (ticket #321)', async () => {
+    // The font rules themselves are test/scripts/theme-fonts.test.mjs; this
+    // proves the checker applies them to a theme it is pointed at.
+    const dir = scratchDir('theme-font-');
+    mkdirSync(join(dir, 'fonts'));
+    writeFileSync(join(dir, 'fonts/display.woff2'), 'wOF2');
+    const bare = await check(dir);
+    expect(bare.ok).toBe(false);
+    expect(bare.output).toContain('holds a font without its licence');
+    writeFileSync(join(dir, 'fonts/OFL.txt'), 'SIL OPEN FONT LICENSE Version 1.1\n');
+    const licensed = await check(dir);
+    expect(licensed.output).toContain('storefront boundary: ok');
+    expect(licensed.ok).toBe(true);
   });
 });

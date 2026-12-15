@@ -8,13 +8,22 @@ import {
   type ProductExtra,
 } from '../../features/products/variants';
 import { parsePublicId } from '../../features/ids/publicId.ts';
+import { listCustomFields } from '../../features/products/customFields';
+import {
+  checkCustomization,
+  customizationSummary,
+  readCustomValues,
+  type CustomizationEntry,
+  type CustomValues,
+} from '../../features/products/customization';
 import {
   claimOrderIdentity,
   deleteGuestAccessIfUnsettled,
 } from '../../features/orders/guestAccess.ts';
-import { lineUnitPriceCents } from '../../features/cart/key';
+import { chargedUnitPriceCents } from '../../features/cart/key';
+import { saleContext } from '../../features/products/saleContext';
 import { productImageUrl } from '../../features/products/image';
-import { readCart, resolveCart } from '../../features/cart/cart';
+import { applySubmittedQuantities, readCart, resolveCart, writeCart } from '../../features/cart/cart';
 import {
   getPaymentProvider,
   enabledMethods,
@@ -27,12 +36,25 @@ import {
   DEMO_CHECKOUT_TTL_SECONDS,
 } from '../../features/payments';
 import { getStoreSettings } from '../../features/settings/db';
-import { createConfigRatesCalculator } from '../../features/shipping/calculator';
+import {
+  allowedCountries,
+  createConfigRatesCalculator,
+  deliveryMethodOf,
+  zoneHasInstructions,
+  zoneHasLocalRates,
+  zoneOffersRelay,
+  type ShippingOption,
+} from '../../features/shipping/calculator';
 import { shippingFor } from '../../features/shipping/effective';
 import { shipmentWeightFor } from '../../features/shipping/lines';
+import { asksRecipientPhone, plausiblePhone } from '../../features/shipping/recipient';
+import { vaultReady } from '../../features/secrets/store';
+import { boxtalConfigured } from '../../features/settings/availability';
 import { stripeAllowedCountries, stripeSessionDestination } from '../../features/payments/stripeCountries.ts';
 import { getConfig } from '../../config';
 import { consentFor, isAcceptance, readTermsGate } from '../../features/legal/terms';
+import { vatTerms } from '../../features/legal/vat';
+import { AGE_FIELD, ageConfirmedAt, ageRefused, alcoholGate } from '../../features/legal/alcohol';
 import { t } from '../../features/i18n';
 import { countryName } from '../../features/shipping/countries';
 import {
@@ -44,6 +66,22 @@ import { purgeStockProductCache } from '../../features/cache/purge';
 import { lifecycleActive } from '../../features/digitalDelivery/rollout.ts';
 import { mintLightningOrder } from '../../features/payments/lightning-provider';
 import { getLightningBackend } from '../../features/payments/lightning';
+import { holdSeconds } from '../../features/payments/bankTransfer.ts';
+import {
+  ORDER_COMMENT_FIELD,
+  ORDER_COMMENT_MAX_LENGTH,
+  checkOrderComment,
+} from '../../features/orders/comment.ts';
+import type { StoreSettings } from '../../features/settings/db';
+import {
+  DISCOUNT_CODE_FIELD,
+  settlesNothingDue,
+  type AppliedDiscount,
+} from '../../features/discounts/code.ts';
+import { checkDiscountCode, discountStillHolds } from '../../features/discounts/db.ts';
+import { writeAppliedCode } from '../../features/discounts/cookie.ts';
+import { discountsOn } from '../../features/discounts/enabled';
+import { invoicingState } from '../../features/invoices/context';
 
 export const prerender = false;
 
@@ -56,10 +94,12 @@ interface ShipTo {
   state: string | null;
   postal: string;
   country: string;
+  /** Only when the shop asks for it (features/shipping/recipient.ts). */
+  phone?: string;
 }
 
 /** Validate an agent-supplied `ship_to` object; null if incomplete/invalid. */
-function parseShipTo(raw: unknown): ShipTo | null {
+function parseShipTo(raw: unknown, askPhone: boolean): ShipTo | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   const s = (k: string) => (typeof r[k] === 'string' ? (r[k] as string).trim() : '');
@@ -69,10 +109,22 @@ function parseShipTo(raw: unknown): ShipTo | null {
   const city = s('city');
   const postal = s('postal');
   const country = s('country').toUpperCase();
+  const phone = s('phone');
   if (!/.+@.+\..+/.test(email) || !name || !line1 || !city || !postal || country.length !== 2) {
     return null;
   }
-  return { email, name, line1, line2: s('line2') || null, city, state: s('state') || null, postal, country };
+  if (askPhone && !plausiblePhone(phone)) return null;
+  return {
+    email,
+    name,
+    line1,
+    line2: s('line2') || null,
+    city,
+    state: s('state') || null,
+    postal,
+    country,
+    ...(askPhone && { phone }),
+  };
 }
 
 const MAX_CHECKOUT_LINES = 50;
@@ -80,9 +132,13 @@ const MAX_JSON_BYTES = 64 * 1024;
 
 /** One wording for the refusal, whether it comes back as a redirect or JSON. */
 const TERMS_REFUSAL = t('checkout.error.terms');
+/** The same, for a shop that sells alcohol and a box left unticked (ADR 0039). */
+const AGE_REFUSAL = t('checkout.error.age');
 
-function reservationTtlSeconds(method: PaymentMethod): number {
+function reservationTtlSeconds(method: PaymentMethod, settings: StoreSettings): number {
   if (method === 'demo') return DEMO_CHECKOUT_TTL_SECONDS;
+  // A transfer takes days to arrive: the hold is the merchant's delay (ADR 0023).
+  if (method === 'bank_transfer') return holdSeconds(settings.bankTransferDays);
   if (method === 'lightning') {
     return (
       getConfig().payments.lightning.invoiceExpiryMinutes * 60 +
@@ -100,10 +156,12 @@ const CHECKOUT_CORS = {
   'access-control-allow-methods': 'POST, OPTIONS',
   'access-control-allow-headers': 'content-type',
 };
+// robots.txt lets agents read it (ticket #281); `noindex` keeps it out of
+// search results.
 const cjson = (data: unknown, status = 200): Response =>
   new Response(JSON.stringify(data, null, 2), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...CHECKOUT_CORS },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'x-robots-tag': 'noindex', ...CHECKOUT_CORS },
   });
 
 export const OPTIONS: APIRoute = () => new Response(null, { status: 204, headers: CHECKOUT_CORS });
@@ -113,7 +171,17 @@ export const OPTIONS: APIRoute = () => new Response(null, { status: 204, headers
 export const GET: APIRoute = async () => {
   const settings = await getStoreSettings(env.DB);
   const methods = enabledMethods(settings);
-  return cjson({ available_methods: methods, default: methods[0] });
+  return cjson({
+    available_methods: methods,
+    default: methods[0],
+    // Whether `comment` is read below, and its ceiling (ADR 0028).
+    comment: settings.orderCommentEnabled ? { max_length: ORDER_COMMENT_MAX_LENGTH } : null,
+    // Whether `discount_code` is read below (ADR 0033).
+    discount_codes: discountsOn(settings),
+    // Whether `confirm_age: true` is required below: the shop sells alcohol
+    // (ADR 0039), and the buyer must have certified being 18 or over.
+    age_confirmation: alcoholGate(getConfig().legal).required,
+  });
 };
 
 // Creates a checkout session for either a single "Buy now" product (when
@@ -127,8 +195,13 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
 
   const form = await request.formData();
   const origin = url.origin;
+  // Read first: the shop's calendar day prices the lines (ticket #316).
+  const settings = await getStoreSettings(env.DB);
+  const { today } = saleContext(settings);
 
   let lines: LineDraft[] = [];
+  // Buy now's personalisation, carried on to /checkout when a rail goes there.
+  let buyNowCustomValues: CustomValues = {};
   let cancelUrl = `${origin}/`;
   // Where to send the shopper if a stock check fails (cart, or the product).
   let errorPath = '/cart';
@@ -168,6 +241,14 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
     const extras = extraPublicIds.length
       ? await getExtrasByPublicIds(env.DB, product.id, extraPublicIds)
       : [];
+    // The personalisation text, posted from /express (never a query string:
+    // a URL ends up in the platform's request logs, the buyer's text must not).
+    const fields = await listCustomFields(env.DB, product.id);
+    const custom = checkCustomization(fields, readCustomValues(fields, (name) => form.get(name)), extras);
+    if (!custom.ok) {
+      return redirect(`/products/${product.slug}?error=${encodeURIComponent(custom.error)}`, 303);
+    }
+    buyNowCustomValues = custom.values;
     lines = [
       {
         product,
@@ -176,15 +257,21 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
           product.name +
           (variant ? ` — ${variant.label}` : '') +
           (extras.length ? ` (${extras.map((e) => e.label).join(', ')})` : ''),
-        unitPriceCents: lineUnitPriceCents(product.price_cents, variant, extras),
+        unitPriceCents: chargedUnitPriceCents(product, variant, extras, today),
         availableStock: variant ? variant.stock : product.stock,
         variantId: variant?.id ?? null,
+        customization: custom.entries,
       },
     ];
     cancelUrl = `${origin}/products/${product.slug}?canceled=1`;
     errorPath = `/products/${product.slug}`;
   } else {
-    const { lines: cartLines } = await resolveCart(env.DB, readCart(cookies));
+    // The cart page's quantity fields belong to this form: what the shopper
+    // typed is what they buy, whether or not they pressed "update" first. Saved
+    // too, so the address step and a canceled payment see the same cart.
+    const cart = readCart(cookies);
+    if (applySubmittedQuantities(cart, form)) writeCart(cookies, cart, url.protocol === 'https:');
+    const { lines: cartLines } = await resolveCart(env.DB, cart, today);
     lines = cartLines.map((l) => ({
       product: l.product,
       qty: l.qty,
@@ -196,6 +283,7 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
       unitPriceCents: l.unitPriceCents,
       availableStock: l.availableStock,
       variantId: l.variant?.id ?? null,
+      customization: l.customization,
     }));
     cancelUrl = `${origin}/cart?canceled=1`;
   }
@@ -217,7 +305,6 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   // this guards a crafted POST). Otherwise resolve to a usable method (demo always).
   const requestedRaw = String(form.get('method') ?? '').trim();
   const requested = requestedRaw as PaymentMethod;
-  const settings = await getStoreSettings(env.DB);
   if (
     requestedRaw &&
     requestedRaw !== 'demo' &&
@@ -229,6 +316,28 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   const available = enabledMethods(settings);
   // No method enabled → no checkout. Bounce back to the cart (which says so).
   if (available.length === 0) return redirect('/cart', 303);
+
+  // The buyer's comment (ADR 0028), judged before anything is held. The field
+  // is `maxlength`-bound, so a browser seldom reaches the refusal, which names
+  // the limit and never the text: the redirect is a URL, and URLs are logged.
+  const comment = checkOrderComment(form.get(ORDER_COMMENT_FIELD), settings.orderCommentEnabled);
+  if (!comment.ok) return redirect(`${errorPath}?error=${encodeURIComponent(comment.error)}`, 303);
+
+  // The discount code (ADR 0033), judged on this basket before anything is
+  // held. The field is the cart's and Buy now's, prefilled with the code the
+  // buyer applied: what it holds when the button is pressed is what applies,
+  // an emptied one included. A refusal comes back like a stock refusal.
+  let discount: AppliedDiscount | null = null;
+  if (discountsOn(settings) && form.has(DISCOUNT_CODE_FIELD)) {
+    const judged = await checkDiscountCode(env.DB, form.get(DISCOUNT_CODE_FIELD), {
+      subtotalCents: lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0),
+      currency: getConfig().currency,
+      timeZone: settings.timeZone ?? getConfig().timeZone,
+    });
+    if (judged && !judged.ok) return redirect(`${errorPath}?error=${encodeURIComponent(judged.message)}`, 303);
+    discount = judged?.discount ?? null;
+    if (!productPublicId) writeAppliedCode(cookies, discount?.code ?? '', url.protocol === 'https:');
+  }
   // Cart checkout passes an explicit method (the picker buttons). Express buy-now
   // passes none → use the store's default (available[0] — the default rail first).
   const selected: PaymentMethod =
@@ -250,13 +359,40 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   // in-app step first: Lightning has no hosted page, OpenNode's ignores addresses,
   // and Demo has none. Without this, OpenNode charged no shipping at all and Demo
   // billed whichever rate sorted first — both silently wrong once a merchant can
-  // edit rates. Stripe collects the address itself and continues below.
-  const IN_APP_SHIPPING_RAILS = ['lightning', 'opennode', 'demo'];
-  if (IN_APP_SHIPPING_RAILS.includes(selected) && shippingApplies) {
+  // edit rates. A bank transfer has no page but ours either (ADR 0023). Stripe
+  // collects the address itself and continues below.
+  const IN_APP_SHIPPING_RAILS = ['lightning', 'opennode', 'demo', 'bank_transfer'];
+  // ...except where the destination's zone holds a relay rate: Stripe's page
+  // offers a fixed list and no point, so a card payment goes through /checkout
+  // too, which asks the address and phone once and hands Stripe the chosen rate
+  // alone (ADR 0020; Damien, 2026-10-30). The cart's destination picks the zone.
+  // The same goes for a zone with a rate whose instructions the buyer must read
+  // before paying (ticket #237): Stripe's page shows a rate's name, nothing under it.
+  // And for a zone with a rate limited to postal codes (ticket #317): Stripe's
+  // list is fixed before the address is known, /checkout quotes the address's code.
+  const cartCountry =
+    String(form.get('country') ?? '').trim().toUpperCase() || allowedCountries(effectiveShipping)[0] || '*';
+  const cardThroughCheckout =
+    selected === 'stripe' &&
+    ((cfg.features.relayPoints &&
+      boxtalConfigured(settings.configuredSecrets, vaultReady()) &&
+      zoneOffersRelay(effectiveShipping, cartCountry)) ||
+      zoneHasInstructions(effectiveShipping, cartCountry) ||
+      zoneHasLocalRates(effectiveShipping, cartCountry));
+  // A basket that ships nothing goes there too while the shop issues invoices
+  // (ADR 0036), on the rails whose own page asks no billing address: /checkout
+  // asks it, and places the order from that step. Stripe's page asks its own,
+  // and the demo is never invoiced.
+  const billedThroughCheckout =
+    !shippingApplies &&
+    ['lightning', 'opennode', 'bank_transfer'].includes(selected) &&
+    invoicingState(settings) === 'in_service';
+  if (
+    ((IN_APP_SHIPPING_RAILS.includes(selected) || cardThroughCheckout) && shippingApplies) ||
+    billedThroughCheckout
+  ) {
     const params = new URLSearchParams({ method: selected });
-    // The consent ticked on the cart travels with the redirect; without it the
-    // in-app step refuses an order the shopper has just agreed to.
-    if (isAcceptance(form.get('accept_terms'))) params.set('accept_terms', 'on');
+    if (cardThroughCheckout && cartCountry !== '*') params.set('country', cartCountry);
     if (productPublicId) {
       params.set('product_id', productPublicId);
       const vid = parsePublicId(form.get('variant_id'), 'variant');
@@ -265,6 +401,24 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
         const xid = parsePublicId(ex, 'extra');
         if (xid) params.append('extra', xid);
       }
+    }
+    // The terms box the shopper ticked on the cart rides along. /checkout ticks
+    // its own with it — and the demo rail, which submits that page by itself,
+    // used to refuse the order for want of an acceptance given one click
+    // earlier. It is a pre-tick, not a pass: the form that places a Lightning
+    // or OpenNode order still posts the box, and /checkout refuses without it.
+    if (isAcceptance(form.get('accept_terms'))) params.set('accept_terms', '1');
+    // The age box rides the same way, a pre-tick /checkout asks again (ADR 0039).
+    if (isAcceptance(form.get(AGE_FIELD))) params.set(AGE_FIELD, '1');
+    // A personalised Buy now cannot put the buyer's text in that URL (request
+    // logs keep URLs), nor can a comment. A 307 has the browser post this same
+    // body to /checkout, `custom:` fields and the comment included; `hop=start`
+    // tells /checkout it is the first view of the address step, not an address
+    // being submitted.
+    // A discount code rides the same way: a gift card's code is money.
+    if (Object.keys(buyNowCustomValues).length > 0 || comment.value || discount) {
+      params.set('hop', 'start');
+      return new Response(null, { status: 307, headers: { location: `/checkout?${params}` } });
     }
     return redirect(`/checkout?${params}`, 303);
   }
@@ -362,6 +516,7 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
           hasCatchAll: false,
           options: quote.options,
           shipmentWeightGrams: quote.shipmentWeightGrams,
+          collectPhone: asksRecipientPhone(settings.configuredSecrets, vaultReady()),
         }
       : undefined;
 
@@ -378,6 +533,17 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
   if (terms.required && !accepted) {
     return redirect(`${errorPath}?error=${encodeURIComponent(TERMS_REFUSAL)}`, 303);
   }
+  const age = alcoholGate(cfg.legal);
+  const ageGiven = isAcceptance(form.get(AGE_FIELD));
+  if (ageRefused(age, ageGiven)) {
+    return redirect(`${errorPath}?error=${encodeURIComponent(AGE_REFUSAL)}`, 303);
+  }
+  // A basket a code pays in full, on a rail that cannot take nothing (no
+  // invoice of 0 sat, no transfer of 0 €). Only an unshipped basket gets
+  // here on those rails; a shipped one is judged on /checkout, with its rate.
+  if (discount && !settlesNothingDue(selected) && subtotalCents - discount.amountCents <= 0) {
+    return redirect(`${errorPath}?error=${encodeURIComponent(t('discount.error.nothingToPay'))}`, 303);
+  }
 
   const { publicId, accessToken } = await claimOrderIdentity(env.DB);
   const items = reservationItems(lines);
@@ -385,17 +551,24 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
     env.DB,
     publicId,
     items,
-    reservationTtlSeconds(selected),
+    reservationTtlSeconds(selected, settings),
     selected,
     purgeStockProductCache,
     undefined,
     consentFor(terms, accepted),
-    cfg.legal.vatRateBps,
+    vatTerms(cfg.legal),
+    null,
+    null,
+    comment.value,
+    discount,
+    null,
+    ageConfirmedAt(age, ageGiven),
   );
   if (!reserved) {
     await deleteGuestAccessIfUnsettled(env.DB, publicId);
+    const codeGone = discount != null && !(await discountStillHolds(env.DB, discount.id));
     return redirect(
-      `${errorPath}?error=${encodeURIComponent(t('checkout.error.stockGone'))}`,
+      `${errorPath}?error=${encodeURIComponent(t(codeGone ? 'discount.error.gone' : 'checkout.error.stockGone'))}`,
       303,
     );
   }
@@ -411,13 +584,14 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
         // Same image/placeholder resolution as the storefront, made absolute so
         // Stripe can fetch it (won't render from localhost).
         imageUrl: new URL(productImageUrl(l.product.image_key, cfg.images.baseUrl), origin).href,
+        description: customizationSummary(l.customization),
       })),
       successUrl: `${origin}/order/${accessToken}`,
       // Returning from a hosted checkout does not make that session unpayable,
       // so inventory remains held until its verified expiry/failure webhook.
       cancelUrl,
       shipping,
-      allowPromotionCodes: settings.discountsEnabled ?? cfg.discounts.enabled,
+      ...(discount && { discount: { code: discount.code, amountCents: discount.amountCents } }),
       automaticTax: settings.taxEnabled ?? cfg.tax.enabled,
       orderItemsJson: JSON.stringify(
         lines.map((l) => ({ id: l.product.id, q: l.qty, n: l.name, p: l.unitPriceCents, v: l.variantId })),
@@ -443,11 +617,19 @@ export const POST: APIRoute = async ({ request, cookies, url, redirect }) => {
 
 /**
  * Programmatic checkout for agents/tools. Body:
- *   { items: [{ product_id, quantity, variant_id?, extra_ids?: string[] }], method? }
+ *   { items: [{ product_id, quantity, variant_id?, extra_ids?: string[],
+ *               customization?: { "cfld_…": string } }], method?, comment?,
+ *     discount_code? }
+ * `comment` is the buyer's message on the order (ADR 0028), read only where
+ * the shop takes one (GET says so, with its ceiling) and refused elsewhere.
+ * `discount_code` is a code from Admin → Codes promo (ADR 0033), judged on the
+ * lines like the cart's and refused (400) where the shop takes none.
  * `product_id` is the prefixed public ID (`prod_…`) from the catalog; `slug` is
  * accepted as a documented convenience selector. `variant_id` (`var_…`) is
  * required for products that have a variant group; `extra_ids` (`xtra_…`) are
- * optional add-ons — all from the catalog (GET /api/products/:slug). Numeric
+ * optional add-ons — all from the catalog (GET /api/products/:slug), whose
+ * `customization_fields` say what `customization` must answer (a field with an
+ * `extra_id` is asked only when that extra is in `extra_ids`). Numeric
  * row IDs and the legacy numeric `extras` array are rejected with 400.
  * Resolves selectors → priced lines (variant/extra-aware), validates stock,
  * creates a hosted checkout session, and returns { checkout_url } as JSON — the
@@ -522,8 +704,32 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       400,
     );
   }
+  // An agent buying on a shop that sells alcohol says the buyer certified
+  // being of age, as it says the terms were accepted (ADR 0039).
+  const jsonAge = alcoholGate(cfg.legal);
+  const jsonAgeGiven = isAcceptance((body as { confirm_age?: unknown }).confirm_age);
+  if (ageRefused(jsonAge, jsonAgeGiven)) {
+    return cjson({ error: AGE_REFUSAL, reason: 'age_confirmation' }, 400);
+  }
+
+  // The buyer's comment (ADR 0028). Sent to a shop that takes none, it is
+  // refused rather than dropped: the merchant would never read what the agent
+  // was asked to pass on, an embroidered first name included.
+  const rawComment = (body as { comment?: unknown }).comment;
+  if (rawComment !== undefined && rawComment !== null && typeof rawComment !== 'string') {
+    return cjson({ error: '"comment" must be a string.' }, 400);
+  }
+  if (typeof rawComment === 'string' && rawComment.trim() !== '' && !jsonSettings.orderCommentEnabled) {
+    return cjson({ error: 'This store does not take an order comment.' }, 400);
+  }
+  const jsonComment = checkOrderComment(rawComment, jsonSettings.orderCommentEnabled);
+  if (!jsonComment.ok) {
+    return cjson({ error: jsonComment.error, comment_max_length: ORDER_COMMENT_MAX_LENGTH }, 400);
+  }
 
   const effectiveShipping = shippingFor(jsonSettings).config;
+  // The carrier's phone, asked as the browser checkout asks it (features/shipping/recipient.ts).
+  const askPhone = asksRecipientPhone(jsonSettings.configuredSecrets, vaultReady());
 
   // Resolve each { product_id | slug, quantity, variant_id?, extra_ids? } → a
   // priced line, validating active + variant choice + stock. All identifiers
@@ -532,6 +738,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   interface AgentLine extends LineDraft {
     variant: ProductVariant | null;
     extras: ProductExtra[];
+    customization: CustomizationEntry[];
   }
   const lines: AgentLine[] = [];
   for (const raw of rawItems) {
@@ -542,6 +749,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       variant_id?: unknown;
       extra_ids?: unknown;
       extras?: unknown;
+      customization?: unknown;
     };
     // The legacy numeric `extras` array is rejected outright, not silently read.
     if (r.extras !== undefined) {
@@ -620,6 +828,38 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       extras = wantExtras.length ? await getExtrasByPublicIds(env.DB, product.id, wantExtras) : [];
     }
 
+    // Personalisation: an object of `cfld_…` → text, judged as the product
+    // page's form is. Anything else is refused rather than read as "none".
+    if (
+      r.customization !== undefined &&
+      (r.customization === null ||
+        typeof r.customization !== 'object' ||
+        Array.isArray(r.customization) ||
+        Object.values(r.customization as Record<string, unknown>).some((v) => typeof v !== 'string'))
+    ) {
+      return cjson({ error: '"customization" must be an object of "cfld_…": string.' }, 400);
+    }
+    const fields = await listCustomFields(env.DB, product.id);
+    const custom = checkCustomization(fields, (r.customization as CustomValues | undefined) ?? {}, extras);
+    if (!custom.ok) {
+      return cjson(
+        {
+          error: custom.error,
+          product_id: product.public_id,
+          slug,
+          customization_fields: fields.map((f) => ({
+            id: f.public_id,
+            label: f.label,
+            help: f.help_text,
+            max_length: f.max_length,
+            required: f.required === 1,
+            extra_id: f.extra_public_id,
+          })),
+        },
+        400,
+      );
+    }
+
     const availableStock = variant ? variant.stock : product.stock;
     if (availableStock < qty) {
       const label = variant ? `${product.name} — ${variant.label}` : product.name;
@@ -641,32 +881,62 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         product.name +
         (variant ? ` — ${variant.label}` : '') +
         (extras.length ? ` (${extras.map((e) => e.label).join(', ')})` : ''),
-      unitPriceCents: lineUnitPriceCents(product.price_cents, variant, extras),
+      unitPriceCents: chargedUnitPriceCents(product, variant, extras, saleContext(jsonSettings).today),
       availableStock,
       variantId: variant?.id ?? null,
       variant,
       extras,
+      customization: custom.entries,
     });
   }
 
   const storeCurrency = cfg.currency;
   const subtotalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
+
+  // The discount code (ADR 0033), judged on these lines like the cart's.
+  // Sent to a shop that takes none, it is refused rather than dropped: the
+  // agent would report a price the shop never agreed to.
+  const rawCode = (body as { discount_code?: unknown }).discount_code;
+  if (rawCode !== undefined && rawCode !== null && typeof rawCode !== 'string') {
+    return cjson({ error: '"discount_code" must be a string.' }, 400);
+  }
+  let discount: AppliedDiscount | null = null;
+  if (typeof rawCode === 'string' && rawCode.trim() !== '') {
+    if (!discountsOn(jsonSettings)) {
+      return cjson({ error: 'This store does not take discount codes.', reason: 'discount_code' }, 400);
+    }
+    const judged = await checkDiscountCode(env.DB, rawCode, {
+      subtotalCents,
+      currency: storeCurrency,
+      timeZone: jsonSettings.timeZone ?? cfg.timeZone,
+    });
+    if (judged && !judged.ok) return cjson({ error: judged.message, reason: 'discount_code' }, 400);
+    discount = judged?.discount ?? null;
+  }
+  const discountCents = discount?.amountCents ?? 0;
+  const codeRefused = async (): Promise<boolean> =>
+    discount != null && !(await discountStillHolds(env.DB, discount.id));
+  const discountEcho = discount ? { discount: { code: discount.code, amount_cents: discount.amountCents } } : {};
+
   const shipCalc = createConfigRatesCalculator(effectiveShipping);
   const stripeFallbackCountry =
     stripeAllowedCountries(shipCalc.allowedCountries(), shipCalc.hasCatchAll())[0] ?? null;
   // Weight comes from the D1 rows resolved above; a request body never supplies it.
   const shipment = shipmentWeightFor(lines);
   const shippingOn = effectiveShipping.enabled && shipment.shippingRequired;
-  const quoteFor = (country: string) =>
+  // Stripe's hosted quote has no address yet, so a rate limited to postal
+  // codes stays out of it (ticket #317); an in-app rail quotes its ship_to's.
+  const quoteFor = (country: string, postalCode?: string) =>
     shipCalc.quoteFor({
       subtotalCents,
       country,
       itemWeightGrams: shipment.itemWeightGrams,
       missingWeight: shipment.missingWeight,
+      ...(postalCode && { postalCode }),
     });
   /** 422 with a reason an agent can act on, from the same quote the browser uses. */
   const productByRowId = new Map(lines.map((l) => [l.product.id, l.product]));
-  const shippingProblem = (country: string, quote: ReturnType<typeof quoteFor>) => {
+  const shippingProblem = (country: string, quote: ReturnType<typeof quoteFor>, postalCode?: string) => {
     if (quote.omitted.some((o) => o.reason === 'missing_weight')) {
       console.error(
         JSON.stringify({
@@ -698,6 +968,12 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
           reason: 'overweight',
           shipment_weight_grams: quote.shipmentWeightGrams,
         },
+        422,
+      );
+    }
+    if (postalCode && quote.omitted.some((o) => o.reason === 'postal_code')) {
+      return cjson(
+        { error: `This store does not deliver to postal code ${postalCode} in ${country.toUpperCase()}.`, reason: 'postal_code' },
         422,
       );
     }
@@ -761,6 +1037,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
           hasCatchAll: false,
           options: hostedQuote.options,
           shipmentWeightGrams: hostedQuote.shipmentWeightGrams,
+          collectPhone: askPhone,
         }
       : undefined;
 
@@ -769,26 +1046,26 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   // address, we price THAT country, and the chosen rate travels with the charge.
   // Without this, OpenNode and Demo reached their adapters with an unselected list
   // and charged nothing for shipping.
-  const IN_APP_JSON_RAILS = ['lightning', 'opennode', 'demo'];
+  const IN_APP_JSON_RAILS = ['lightning', 'opennode', 'demo', 'bank_transfer'];
   const needsShipTo = shippingOn && IN_APP_JSON_RAILS.includes(method);
   let shipTo: ReturnType<typeof parseShipTo> = null;
-  let chosen: { label: string; amountCents: number; pickup?: boolean } | undefined;
+  let chosen: ShippingOption | undefined;
   let inAppQuote: ReturnType<typeof quoteFor> | null = null;
 
   if (needsShipTo) {
-    shipTo = parseShipTo((body as { ship_to?: unknown }).ship_to);
+    shipTo = parseShipTo((body as { ship_to?: unknown }).ship_to, askPhone);
     if (!shipTo) {
       return cjson(
         {
-          error: `A shipped ${method} order needs a "ship_to" address: { email, name, line1, city, postal, country }.`,
+          error: `A shipped ${method} order needs a "ship_to" address: { email, name, line1, city, postal, country${askPhone ? ', phone' : ''} }.`,
           available_methods: available,
         },
         400,
       );
     }
-    inAppQuote = quoteFor(shipTo.country);
+    inAppQuote = quoteFor(shipTo.country, shipTo.postal);
     const shipOptions = inAppQuote.options;
-    if (shipOptions.length === 0) return shippingProblem(shipTo.country, inAppQuote);
+    if (shipOptions.length === 0) return shippingProblem(shipTo.country, inAppQuote, shipTo.postal);
     const wantLabel =
       typeof (body as { shipping_label?: unknown }).shipping_label === 'string'
         ? (body as { shipping_label: string }).shipping_label
@@ -798,11 +1075,20 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       return cjson(
         {
           error: `Unknown shipping_label "${wantLabel}".`,
-          shipping_options: shipOptions.map((o) => ({ label: o.label, amount_cents: o.amountCents })),
+          shipping_options: shipOptions.map((o) => ({
+            label: o.label,
+            amount_cents: o.amountCents,
+            ...(o.instructions && { instructions: o.instructions }),
+          })),
         },
         400,
       );
     }
+  }
+
+  // A basket the code pays in full, on a rail that cannot take nothing.
+  if (discount && !settlesNothingDue(method) && subtotalCents - discountCents + (chosen?.amountCents ?? 0) <= 0) {
+    return cjson({ error: t('discount.error.nothingToPay'), reason: 'discount_code', available_methods: available }, 400);
   }
 
   if (method === 'lightning' && shippingOn && shipTo && chosen && inAppQuote) {
@@ -811,15 +1097,22 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
       env.DB,
       lnPublicId,
       reservationItems(lines),
-      reservationTtlSeconds('lightning'),
+      reservationTtlSeconds('lightning', jsonSettings),
       'lightning',
       purgeStockProductCache,
       undefined,
       consentFor(jsonTerms, jsonAccepted),
-      cfg.legal.vatRateBps,
+      vatTerms(cfg.legal),
+      null,
+      null,
+      jsonComment.value,
+      discount,
+      null,
+      ageConfirmedAt(jsonAge, jsonAgeGiven),
     );
     if (!lnReserved) {
       await deleteGuestAccessIfUnsettled(env.DB, lnPublicId);
+      if (await codeRefused()) return cjson({ error: t('discount.error.gone'), reason: 'discount_code' }, 409);
       return cjson({ error: 'Some inventory just sold out. Refresh the catalog and retry.' }, 409);
     }
     try {
@@ -829,10 +1122,12 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         accessToken: lnAccessToken,
         currency: storeCurrency,
         subtotalCents,
+        discountCents,
         shippingCents: chosen.amountCents,
         shippingLabel: chosen.label,
+        shippingInstructions: chosen.instructions ?? null,
         shippingWeightGrams: inAppQuote.shipmentWeightGrams,
-        deliveryMethod: chosen.pickup ? 'pickup' : 'shipping',
+        deliveryMethod: deliveryMethodOf(chosen),
         itemsJson: JSON.stringify(
           lines.map((l) => ({ id: l.product.id, v: l.variantId, q: l.qty, n: l.name, p: l.unitPriceCents })),
         ),
@@ -845,6 +1140,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
           state: shipTo.state,
           postal: shipTo.postal,
           country: shipTo.country,
+          ...(shipTo.phone && { phone: shipTo.phone }),
         },
         reservationId: lnPublicId,
       });
@@ -865,16 +1161,20 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         order_public_id: lnPublicId,
         currency: storeCurrency.toUpperCase(),
         subtotal_cents: subtotalCents,
+        ...discountEcho,
         shipping_cents: chosen.amountCents,
         shipping_label: chosen.label,
-        total_cents: subtotalCents + chosen.amountCents,
+        ...(chosen.instructions && { shipping_instructions: chosen.instructions }),
+        total_cents: subtotalCents - discountCents + chosen.amountCents,
         ship_to: shipTo,
+        ...(jsonComment.value && { comment: jsonComment.value }),
         items: lines.map((l) => ({
           slug: l.product.slug,
           name: l.name,
           quantity: l.qty,
           variant: l.variant ? { id: l.variant.public_id, label: l.variant.label } : null,
           extras: l.extras.map((e) => ({ id: e.public_id, label: e.label })),
+          customization: l.customization,
           unit_price_cents: l.unitPriceCents,
           line_total_cents: l.unitPriceCents * l.qty,
         })),
@@ -906,15 +1206,22 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
     env.DB,
     publicId,
     items,
-    reservationTtlSeconds(method),
+    reservationTtlSeconds(method, jsonSettings),
     method,
     purgeStockProductCache,
     undefined,
     consentFor(jsonTerms, jsonAccepted),
-    cfg.legal.vatRateBps,
+    vatTerms(cfg.legal),
+    null,
+    null,
+    jsonComment.value,
+    discount,
+    null,
+    ageConfirmedAt(jsonAge, jsonAgeGiven),
   );
   if (!reserved) {
     await deleteGuestAccessIfUnsettled(env.DB, publicId);
+    if (await codeRefused()) return cjson({ error: t('discount.error.gone'), reason: 'discount_code' }, 409);
     return cjson({ error: 'Some inventory just sold out. Refresh the catalog and retry.' }, 409);
   }
 
@@ -927,6 +1234,7 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         currency: storeCurrency,
         quantity: l.qty,
         imageUrl: new URL(productImageUrl(l.product.image_key, cfg.images.baseUrl), origin).href,
+        description: customizationSummary(l.customization),
       })),
       successUrl: `${origin}/order/${accessToken}`,
       cancelUrl: `${origin}/`,
@@ -937,7 +1245,8 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
             label: chosen.label,
             amountCents: chosen.amountCents,
             weightGrams: inAppQuote?.shipmentWeightGrams ?? null,
-            deliveryMethod: chosen.pickup ? 'pickup' : 'shipping',
+            deliveryMethod: deliveryMethodOf(chosen),
+            instructions: chosen.instructions ?? null,
             address: {
               name: shipTo.name,
               line1: shipTo.line1,
@@ -946,11 +1255,12 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
               state: shipTo.state,
               postal: shipTo.postal,
               country: shipTo.country,
+              ...(shipTo.phone && { phone: shipTo.phone }),
             },
             email: shipTo.email,
           },
         }),
-      allowPromotionCodes: jsonSettings.discountsEnabled ?? cfg.discounts.enabled,
+      ...(discount && { discount: { code: discount.code, amountCents: discount.amountCents } }),
       automaticTax: jsonSettings.taxEnabled ?? cfg.tax.enabled,
       orderItemsJson: JSON.stringify(
         lines.map((l) => ({ id: l.product.id, q: l.qty, n: l.name, p: l.unitPriceCents, v: l.variantId })),
@@ -971,10 +1281,13 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
   // directly (no human, no /pay page). Settlement is confirmed by the existing
   // webhook → the order is recorded. Hosted providers expose checkout_url only.
   const ln = result.lightning;
+  // Bank transfer: the account and the reference, for the buyer to pay from
+  // their own bank. No order exists until the merchant records the transfer.
+  const transfer = result.bankTransfer;
   return cjson({
-    method, // the rail used: 'stripe' | 'lightning' | 'opennode'
+    method, // the rail used: 'stripe' | 'lightning' | 'opennode' | 'bank_transfer' | 'demo'
     available_methods: available, // what else this store offers
-    flow: ln ? 'invoice' : 'redirect',
+    flow: ln ? 'invoice' : transfer ? 'bank_transfer' : 'redirect',
     checkout_url: result.url, // human fallback (QR page for Lightning, hosted page otherwise)
     ...(lifecycleActive() ? { order_status_url: `${origin}/order/${accessToken}/status` } : {}),
     ...(ln && {
@@ -985,27 +1298,44 @@ async function handleJsonCheckout(request: Request, url: URL): Promise<Response>
         expires_at: ln.expiresAt,
       },
     }),
+    ...(transfer && {
+      bank_transfer: {
+        holder: transfer.holder,
+        iban: transfer.iban,
+        bic: transfer.bic,
+        reference: transfer.reference,
+        amount_cents: transfer.amountCents,
+        expires_at: transfer.expiresAt,
+      },
+    }),
     order_public_id: publicId,
     currency: storeCurrency.toUpperCase(),
     subtotal_cents: subtotalCents,
+    // What the code takes off the items (ADR 0033), whatever the rail.
+    ...discountEcho,
     // The rate this order was priced with, when the in-app step chose one —
     // the Lightning branch has always echoed it; demo/OpenNode should too.
     ...(chosen && {
       shipping_cents: chosen.amountCents,
       shipping_label: chosen.label,
-      total_cents: subtotalCents + chosen.amountCents,
+      ...(chosen.instructions && { shipping_instructions: chosen.instructions }),
+      total_cents: subtotalCents - discountCents + chosen.amountCents,
     }),
+    ...(jsonComment.value && { comment: jsonComment.value }),
     items: lines.map((l) => ({
       slug: l.product.slug,
       name: l.name,
       quantity: l.qty,
       variant: l.variant ? { id: l.variant.public_id, label: l.variant.label } : null,
       extras: l.extras.map((e) => ({ id: e.public_id, label: e.label })),
+      customization: l.customization,
       unit_price_cents: l.unitPriceCents,
       line_total_cents: l.unitPriceCents * l.qty,
     })),
     note: ln
       ? 'Pay the BOLT11 `lightning.invoice` from any Lightning wallet — no human needed; the order is recorded once settlement is confirmed. Or open checkout_url for the QR page.'
-      : 'Open checkout_url to complete payment. Shipping, tax, and discounts (if enabled) are applied on the hosted checkout page.',
+      : transfer
+        ? 'Transfer `bank_transfer.amount_cents` to the account in `bank_transfer`, with `bank_transfer.reference` as the label, before `bank_transfer.expires_at`. The order is recorded once the merchant receives the transfer; the stock is held until then.'
+        : 'Open checkout_url to complete payment. Shipping and tax (if enabled) are applied on the hosted checkout page; a discount_code is already applied.',
   });
 }

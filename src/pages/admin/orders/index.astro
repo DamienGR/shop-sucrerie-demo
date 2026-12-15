@@ -23,8 +23,12 @@ import {
   ORDER_STATUS_OPTIONS,
   ORDER_METHOD_OPTIONS,
 } from '../../../features/orders/filter';
+import { fulfillmentLabel } from '../../../features/orders/fulfillment';
 import { listUnmatchedRefundEvents } from '../../../features/refunds/db';
+import { isPurchaseStale, listLabelsNeedingAttention } from '../../../features/shipping/labelStore';
 import { t, tn, type MessageKey } from '../../../features/i18n';
+import { listAwaitedTransfers, transferOverdue } from '../../../features/payments/bankTransferStore';
+import { transferReference } from '../../../features/payments/bankTransfer';
 import {
   parseOrderOrLegacyPublicId,
   parsePublicId,
@@ -95,6 +99,12 @@ const arrow = (col: string) => (sort === col ? (dir === 'asc' ? ' ↑' : ' ↓')
 // they surface here rather than sitting silently in a table.
 const unmatched = await listUnmatchedRefundEvents(env.DB);
 const inventoryExceptions = await listUnresolvedInventoryExceptions(env.DB);
+// A label purchase whose outcome is unknown may have been billed: Boxtal can
+// neither replay it safely nor list it, so a human settles it, the same day
+// (ADR 0021). A purchase still inside its lease is in flight, not stuck.
+const labelsToSettle = (await listLabelsNeedingAttention(env.DB)).filter(
+  (label) => label.status === 'uncertain' || isPurchaseStale(label),
+);
 // The conflicting order for each matched event, so the warning can link and
 // label it by public ID + reference (never the row id). Bounded by the queue.
 const conflictOrders = new Map(
@@ -104,6 +114,26 @@ const conflictOrders = new Map(
       .map(async (e) => [e.order_id!, await getOrder(env.DB, e.order_id!)] as const),
   ),
 );
+// Transfers the shop waits for (ADR 0023): no order yet, only the merchant's
+// statement can say the money came. The oldest first, overdue ones included —
+// a late transfer is the merchant's call.
+const awaitedTransfers = (await listAwaitedTransfers(env.DB)).map((pending) => {
+  const reference = transferReference(pending.public_id);
+  const montant = formatPrice(pending.amount_total_cents, pending.currency);
+  const overdue = transferOverdue(pending);
+  return {
+    publicId: pending.public_id,
+    reference,
+    montant,
+    email: pending.email,
+    overdue,
+    created: formatDate(pending.created_at, undefined, timeZone),
+    due: formatDate(pending.expires_at, undefined, timeZone),
+    receivedConfirm: overdue
+      ? t('admin.orders.transfers.receivedLateConfirm', { reference, montant })
+      : t('admin.orders.transfers.receivedConfirm', { reference, montant }),
+  };
+});
 const listError = Astro.url.searchParams.get('error');
 // A conflicting event's last_error is a machine code; the known ones read as
 // French, anything newer falls back to the code with its underscores spaced.
@@ -124,6 +154,65 @@ const statusLabel = (status: string) =>
 
 <AdminLayout title={t('admin.orders.title')} active="orders">
   {
+    awaitedTransfers.length > 0 && (
+      <section id="bank-transfers" class="mb-8 scroll-mt-16 rounded-lg border border-amber-300 bg-amber-50 px-5 py-4">
+        <h2 class="text-sm font-medium text-amber-900">
+          {tn('admin.orders.transfers.heading.one', 'admin.orders.transfers.heading.other', awaitedTransfers.length)}
+        </h2>
+        <p class="mt-1 text-xs text-amber-800">{t('admin.orders.transfers.intro')}</p>
+        <ul class="mt-3 space-y-3 text-sm text-amber-900">
+          {awaitedTransfers.map((transfer) => (
+            <li
+              class="flex flex-wrap items-center gap-x-4 gap-y-2"
+              data-awaited-transfer={transfer.publicId}
+              data-overdue={transfer.overdue ? '1' : undefined}
+            >
+              <span class="font-mono font-semibold tracking-wider">{transfer.reference}</span>
+              <span class="tabular-nums font-medium">{transfer.montant}</span>
+              <span>{transfer.email ?? t('admin.orders.transfers.noEmail')}</span>
+              <span class="text-xs text-amber-800">{transfer.created}</span>
+              <span class:list={['text-xs', transfer.overdue ? 'font-medium text-red-700' : 'text-amber-800']}>
+                {transfer.overdue
+                  ? t('admin.orders.transfers.overdue', { date: transfer.due })
+                  : t('admin.orders.transfers.due', { date: transfer.due })}
+              </span>
+              <span class="flex gap-2">
+                <form
+                  method="POST"
+                  action="/api/admin/bank-transfers"
+                  onsubmit={`return confirm(${JSON.stringify(transfer.receivedConfirm)})`}
+                >
+                  <input type="hidden" name="_action" value="received" />
+                  <input type="hidden" name="transfer" value={transfer.publicId} />
+                  <button
+                    type="submit"
+                    class="rounded-md bg-brand px-3 py-1 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+                  >
+                    {t('admin.orders.transfers.received')}
+                  </button>
+                </form>
+                <form
+                  method="POST"
+                  action="/api/admin/bank-transfers"
+                  onsubmit={`return confirm(${JSON.stringify(t('admin.orders.transfers.abandonConfirm', { reference: transfer.reference }))})`}
+                >
+                  <input type="hidden" name="_action" value="abandon" />
+                  <input type="hidden" name="transfer" value={transfer.publicId} />
+                  <button
+                    type="submit"
+                    class="rounded-md border border-amber-300 bg-white px-3 py-1 text-xs font-medium uppercase tracking-wider hover:bg-amber-100"
+                  >
+                    {t('admin.orders.transfers.abandon')}
+                  </button>
+                </form>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )
+  }
+  {
     inventoryExceptions.length > 0 && (
       <section id="inventory-exceptions" class="mb-8 rounded-lg border border-red-300 bg-red-50 px-5 py-4">
         <h2 class="text-sm font-medium text-red-900">{tn('admin.orders.list.inventory.heading.one', 'admin.orders.list.inventory.heading.other', inventoryExceptions.length)}</h2>
@@ -135,6 +224,23 @@ const statusLabel = (status: string) =>
                 {t('admin.orders.reference', { numero: orderReference(entry.order_public_id, entry.order_id, onCfg) })}
               </a>{' '}
               — {tn('admin.orders.list.inventory.oversold.one', 'admin.orders.list.inventory.oversold.other', entry.shortfall_qty)}
+            </li>
+          ))}
+        </ul>
+      </section>
+    )
+  }
+  {
+    labelsToSettle.length > 0 && (
+      <section id="labels-to-settle" class="mb-8 rounded-lg border border-amber-300 bg-amber-50 px-5 py-4">
+        <h2 class="text-sm font-medium text-amber-900">{tn('admin.orders.list.labels.heading.one', 'admin.orders.list.labels.heading.other', labelsToSettle.length)}</h2>
+        <p class="mt-1 text-xs text-amber-800">{t('admin.orders.list.labels.intro')}</p>
+        <ul class="mt-3 space-y-2 text-sm text-amber-900">
+          {labelsToSettle.map((label) => (
+            <li>
+              <a class="font-medium underline" href={`/admin/orders/${label.order_public_id}`}>
+                {t('admin.orders.reference', { numero: orderReference(label.order_public_id, label.order_id, onCfg) })}
+              </a>
             </li>
           ))}
         </ul>
@@ -280,8 +386,8 @@ const statusLabel = (status: string) =>
         anyLabel: t('admin.orders.list.filter.anyFulfillment'),
         value: filters.fulfillment,
         options: [
-          { value: 'unfulfilled', label: t('admin.orders.fulfillment.unfulfilled') },
-          { value: 'fulfilled', label: t('admin.orders.fulfillment.fulfilled') },
+          { value: 'unfulfilled', label: t('admin.orders.list.filter.toProcess') },
+          { value: 'fulfilled', label: t('admin.orders.list.filter.processed') },
         ],
       },
       {
@@ -372,9 +478,7 @@ const statusLabel = (status: string) =>
                     : 'bg-white text-gray-500 ring-line'
                 }`}
               >
-                {o.fulfillment_status === 'fulfilled'
-                  ? t('admin.orders.fulfillment.fulfilled')
-                  : t('admin.orders.fulfillment.unfulfilled')}
+                {fulfillmentLabel(o)}
               </span>
             </td>
             <td data-label={t('admin.common.date')} class="py-3 text-gray-500">{formatDate(o.created_at, undefined, timeZone)}</td>

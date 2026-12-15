@@ -17,7 +17,8 @@ interface CacheStorage {
 // Astro 7 + @astrojs/cloudflare v14: bindings are accessed via
 //   import { env } from 'cloudflare:workers'
 // and `env` is typed as Cloudflare.Env. Declare the shape here.
-// Minimal shape of the Cloudflare Images binding — just what optimizeUpload uses.
+// Minimal shape of the Cloudflare Images binding — just what transformForStorage
+// uses (features/media/transform.ts: at upload, and « Optimiser » in Médias).
 interface ImagesBindingMin {
   input(stream: ReadableStream): {
     transform(opts: { width?: number; height?: number }): {
@@ -38,6 +39,10 @@ declare namespace App {
     /** Resolved header/footer navigation, batched with settings so uncached
      *  routes (/cart, /checkout, /account) pay no extra round trip. */
     menus?: import('./features/navigation/db').Menus;
+    /** What the merchant wrote over the theme's texts, read in the same batch
+     *  and only for a theme that declares some (ticket #225). Templates get
+     *  them resolved, through `requestThemeTexts()`. */
+    themeTexts?: Map<string, string>;
   }
 }
 
@@ -52,9 +57,11 @@ declare namespace Cloudflare {
     AUTH_RATE_LIMITER?: import('@cloudflare/workers-types').RateLimit;
     CHECKOUT_RATE_LIMITER?: import('@cloudflare/workers-types').RateLimit;
     SEARCH_RATE_LIMITER?: import('@cloudflare/workers-types').RateLimit;
-    // Optional: Cloudflare Images binding for upload optimization (needs
-    // Transformations enabled). Absent = uploads stored as-is (imageOptimize.ts
-    // guards + falls back), so the free-plan default config omits it.
+    CONTACT_RATE_LIMITER?: import('@cloudflare/workers-types').RateLimit;
+    // Cloudflare Images binding for upload optimization. wrangler.template.jsonc
+    // declares it on every shop; still optional here because a configuration can
+    // lack it (one rendered before the template declared it), and then uploads
+    // are stored as-is (imageOptimize.ts guards + falls back).
     IMAGES?: ImagesBindingMin;
     // Semantic search (config.search.provider='vector'). Present only when bound:
     // AI = Workers AI (embeddings); VECTORIZE = the Vectorize index. Both optional
@@ -66,11 +73,32 @@ declare namespace Cloudflare {
     STORE_NAME: string;
     // Fallback IANA time zone; setup/admin settings store the runtime override.
     TIME_ZONE?: string;
+    // The admin footer's help address (ticket #186), which `shopctl deploy`
+    // passes from the MINSHOP_SUPPORT_EMAIL of the environment that deploys; no
+    // file renders it. Absent = no help link, unless store.config.ts sets
+    // admin.supportEmail.
+    MINSHOP_SUPPORT_EMAIL?: string;
+    // 'on' switches relay points on when the shop's store.config.ts leaves
+    // config.features.relayPoints unset. Local runs and tests only: the wrangler
+    // template renders no such var, so a deployed environment takes the build's
+    // switch (plan §13.3, lot 6).
+    RELAY_POINTS?: string;
+    // 'on' switches the numbered invoice (ADR 0036) on when the shop's
+    // store.config.ts leaves config.invoicing.enabled unset. Tests of the built
+    // Worker only, like RELAY_POINTS: the wrangler template renders no such var.
+    INVOICING?: string;
+    // 'on' switches the sale of alcohol (ADR 0039) on when store.config.ts
+    // leaves config.legal.alcohol unset. Tests of the built Worker only.
+    ALCOHOL?: string;
     // Absolute base URL for product images (e.g. an R2 custom domain) so they
     // bypass the Worker's /images route. Absent = serve via /images.
     IMAGE_BASE_URL?: string;
     /** This store's MCP endpoint, advertised in llms.txt. Unset = not advertised. */
     MCP_URL?: string;
+    // The environment this Worker was rendered for — 'production', 'staging', or
+    // empty for a render that reaches no account. It decides which Stripe mode
+    // the shop takes payments in (features/payments/stripeMode.ts).
+    MINSHOP_ENV?: string;
     // Stable HTTPS origin for absolute URLs embedded in public cached responses.
     // Set when a custom domain is the sole ingress; fresh workers.dev instances
     // omit it and use their request origin until a custom domain is attached.

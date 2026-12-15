@@ -3,9 +3,12 @@ import { env } from 'cloudflare:workers';
 import AdminLayout from '../../../../layouts/AdminLayout.astro';
 import MediaPicker from '../../../../features/media/MediaPicker.astro';
 import ProductForm from '../../../../features/products/ProductForm.astro';
+import SectionIntro from '../../../../features/products/SectionIntro.astro';
 import { getProductByPublicId, listProductImages } from '../../../../features/products/db';
 import { parsePublicId } from '../../../../features/ids/publicId';
 import { listVariants, listExtras } from '../../../../features/products/variants';
+import { listCustomFields } from '../../../../features/products/customFields';
+import { CUSTOM_FIELD_MAX_LENGTH } from '../../../../features/products/customization';
 import {
   listCategories,
   buildTree,
@@ -16,7 +19,18 @@ import { toMajorUnits, minorUnitsPerMajor, getConfig } from '../../../../config'
 import { productImageSources } from '../../../../features/products/image';
 import { zonesRequireWeight } from '../../../../features/shipping/calculator';
 import { formatWeightValue } from '../../../../features/shipping/weight';
+import {
+  NET_UNITS,
+  netQuantityFieldValue,
+  rowNetQuantity,
+} from '../../../../features/products/netQuantity';
 import { shippingFor } from '../../../../features/shipping/effective';
+import { formatMoney } from '../../../../money';
+import { displayPrice } from '../../../../features/products/displayPrice';
+import { parsePriceHistory, soldProduct } from '../../../../features/products/sale';
+import { saleStatus } from '../../../../features/products/saleForm';
+import { readPriceHistory } from '../../../../features/products/saleDb';
+import { saleContext } from '../../../../features/products/saleContext';
 import { t } from '../../../../features/i18n';
 
 // The route param is the prod_ public ID; numeric row ids are not accepted.
@@ -28,13 +42,19 @@ if (!product) {
 }
 
 const categoryOptions = flattenTree(buildTree(await listCategories(env.DB)));
-const selectedCategoryIds = (await categoriesForProduct(env.DB, product.id)).map((c) => c.id);
+// Hidden ones included (ticket #240): the form writes back the whole set, so a
+// box missing here would take the product out of a hidden category on save.
+const selectedCategoryIds = (await categoriesForProduct(env.DB, product.id, { includeHidden: true })).map((c) => c.id);
 const images = await listProductImages(env.DB, product.id);
 const error = Astro.url.searchParams.get('error');
 
 // Variants + extras (show all, including any inactive, so the admin sees everything).
 const variants = await listVariants(env.DB, product.id, true);
 const extras = await listExtras(env.DB, product.id, true);
+// Personalisation fields (ticket #125): the free text the buyer types.
+const customFields = await listCustomFields(env.DB, product.id);
+// The extras a field may go with (migration 0064): those already saved.
+const savedExtras = extras.filter((ex): ex is typeof ex & { public_id: string } => ex.public_id !== null);
 // The product's main photo — a variant with no specific image falls back to this
 // (so new variants default to showing it rather than an empty box).
 const imgBase = getConfig().images.baseUrl;
@@ -58,6 +78,21 @@ const priceStep = 1 / minorUnitsPerMajor(product.currency);
 const major = (cents: number) => toMajorUnits(cents, product.currency);
 const weightUnit = Astro.locals.settings?.weightUnit ?? 'g';
 const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).config);
+// The reduction's preview (ticket #316): what the storefront shows today, by
+// the same rules, from the active variants as the storefront lists them.
+const sale = saleContext(Astro.locals.settings);
+const sold = soldProduct(
+  product,
+  variants.filter((variant) => variant.active === 1),
+  parsePriceHistory(await readPriceHistory(env.DB, product.id)),
+  sale,
+);
+const salePreview = {
+  status: saleStatus(product, sale.today),
+  soldPrice: formatMoney(displayPrice(sold.product, sold.variants).cents, product.currency),
+  compareAtPrice: sold.announcement ? formatMoney(sold.announcement.compareAtCents, product.currency) : null,
+  discountPercent: sold.announcement?.discountPercent ?? null,
+};
 ---
 
 <AdminLayout title={t('admin.products.edit.title', { nom: product.name })} active="products">
@@ -84,6 +119,7 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
     formId="product-form"
     weightUnit={weightUnit}
     weightRequired={weightRequired}
+    salePreview={salePreview}
   />
 
   <section id="gallery" class="mt-12 scroll-mt-20 border-t border-line pt-8">
@@ -249,16 +285,7 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
   <section id="options" class="mt-12 scroll-mt-20 border-t border-line pt-8">
     <div class="mb-5">
       <h2 class="text-xs uppercase tracking-widest text-gray-400">{t('admin.products.variants.title')}</h2>
-      <p class="mt-1 max-w-prose text-xs text-gray-500">
-        {t('admin.products.variants.intro.optional')}
-        <strong class="font-medium text-gray-700">{t('admin.products.variants.intro.variants')}</strong>
-        {t('admin.products.variants.intro.variantsText')}
-        <strong class="font-medium text-gray-700">{t('admin.products.variants.intro.extras')}</strong>
-        {t('admin.products.variants.intro.extrasText')}
-        {t('admin.products.variants.intro.saveBefore')}
-        <strong class="font-medium text-gray-700">{t('admin.products.edit.submit')}</strong>
-        {t('admin.products.variants.intro.saveAfter')}
-      </p>
+      <SectionIntro intro="admin.products.variants.intro" />
     </div>
 
     {/* Variant group label (e.g. "Size") — submits with the product form. */}
@@ -395,6 +422,9 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
                 value={v ? v.stock : 0}
                 class="w-20 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm tracking-normal text-gray-900 focus:border-brand focus:outline-none"
               />
+              {/* The stock as shown, '' on a new row (ticket #292). Every row
+                  emits it, so the array stays aligned with v_stock. */}
+              <input form="product-form" type="hidden" name="v_stock_seen" value={v ? v.stock : ''} />
             </label>
             <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
               {t('admin.products.form.sku')}
@@ -424,6 +454,42 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
                 class="w-24 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
               />
             </label>
+            {/* The variant's own net quantity (ticket #310); blank inherits the
+                product's. Every row emits both fields, so the arrays stay aligned. */}
+            {(() => {
+              const own = v ? rowNetQuantity(v) : null;
+              const inherited = rowNetQuantity(product);
+              return (
+                <div class="flex items-end gap-1">
+                  <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+                    {t('admin.products.form.netQuantity')}
+                    <input
+                      form="product-form"
+                      type="text"
+                      name="v_net_quantity"
+                      inputmode="decimal"
+                      value={netQuantityFieldValue(own)}
+                      placeholder={inherited ? netQuantityFieldValue(inherited) : t('admin.products.variants.netInherits')}
+                      title={t('admin.products.variants.netHint')}
+                      class="w-20 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+                    />
+                  </label>
+                  <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+                    {t('admin.products.form.netUnit')}
+                    <select
+                      form="product-form"
+                      name="v_net_unit"
+                      class="rounded-md border border-line bg-transparent px-2 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+                    >
+                      <option value="" selected={!own}>—</option>
+                      {NET_UNITS.map((unit) => (
+                        <option value={unit} selected={own?.unit === unit}>{unit}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              );
+            })()}
             {/* Remove: a text link for both new and existing rows. Existing rows
                 carry a hidden checkbox the link checks (→ deleted on save); new
                 rows are just dropped from the DOM. */}
@@ -504,6 +570,132 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
 
     {/* Submits the product form too (via form="product-form"), so changes here can
         be saved without scrolling back to the top. */}
+    <div class="mt-8 border-t border-line pt-5">
+      <button
+        type="submit"
+        form="product-form"
+        class="rounded-md bg-brand px-5 py-2 font-medium text-white hover:bg-brand-hover"
+      >
+        {t('admin.products.edit.submit')}
+      </button>
+    </div>
+  </section>
+
+  <section id="personnalisation" class="mt-12 scroll-mt-20 border-t border-line pt-8">
+    <div class="mb-5">
+      <h2 class="text-xs uppercase tracking-widest text-gray-400">{t('admin.products.customization.title')}</h2>
+      <SectionIntro intro="admin.products.customization.intro" />
+    </div>
+
+    {/* Same single-save pattern as the variants: one inline blank row (no-JS
+        adds one field per save), "+ Add" clones it. Every row posts every
+        field, so the arrays stay aligned — hence a select, not a checkbox. */}
+    <h3 class="mb-3 text-sm font-medium">{t('admin.products.customization.heading')}</h3>
+    {savedExtras.length > 0 && <p class="mb-3 max-w-2xl text-xs text-gray-500">{t('admin.products.customization.extraHint')}</p>}
+    <div data-custom-rows data-default-max="30" class="space-y-3">
+      {
+        [...customFields, null].map((field) => (
+          <div data-custom-row data-blank={field ? undefined : ''} class="flex flex-wrap items-end gap-3 border-b border-line pb-3">
+            <input form="product-form" type="hidden" name="c_id" value={field?.public_id ?? ''} />
+            <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+              {t('admin.products.customization.label')}
+              <input
+                form="product-form"
+                type="text"
+                name="c_label"
+                value={field?.label ?? ''}
+                maxlength="80"
+                placeholder={t('admin.products.customization.labelPlaceholder')}
+                class="w-48 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+              {t('admin.products.customization.help')}
+              <input
+                form="product-form"
+                type="text"
+                name="c_help"
+                value={field?.help_text ?? ''}
+                maxlength="200"
+                placeholder={t('admin.products.customization.helpPlaceholder')}
+                class="w-64 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+              {t('admin.products.customization.maxLength')}
+              <input
+                form="product-form"
+                type="number"
+                name="c_max"
+                min="1"
+                max={CUSTOM_FIELD_MAX_LENGTH}
+                step="1"
+                value={field?.max_length ?? 30}
+                class="w-24 rounded-md border border-line bg-transparent px-3 py-1.5 text-sm tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+              {t('admin.products.customization.required')}
+              <select
+                form="product-form"
+                name="c_required"
+                class="rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+              >
+                <option value="1" selected={!field || field.required === 1}>
+                  {t('admin.products.customization.required.yes')}
+                </option>
+                <option value="0" selected={field?.required === 0}>
+                  {t('admin.products.customization.required.no')}
+                </option>
+              </select>
+            </label>
+            {/* The extra the field goes with (migration 0064): it shows on the
+                product page only once that box is ticked. Saved extras only —
+                a new one has no public ID until the save. Without any extra
+                the row still posts one empty entry, so the arrays stay aligned. */}
+            {savedExtras.length > 0 ? (
+              <label class="flex flex-col gap-1 text-[10px] uppercase tracking-widest text-gray-400">
+                {t('admin.products.customization.extra')}
+                <select
+                  form="product-form"
+                  name="c_extra"
+                  class="max-w-[14rem] rounded-md border border-line bg-transparent px-3 py-1.5 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+                >
+                  <option value="" selected={!field?.extra_public_id}>
+                    {t('admin.products.customization.extra.always')}
+                  </option>
+                  {savedExtras.map((ex) => (
+                    <option value={ex.public_id} selected={field?.extra_public_id === ex.public_id}>
+                      {t('admin.products.customization.extra.with', { option: ex.label })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <input form="product-form" type="hidden" name="c_extra" value="" />
+            )}
+            {field && (
+              <input form="product-form" type="checkbox" name="c_remove" value={field.public_id} class="hidden" data-remove-mark />
+            )}
+            <button
+              type="button"
+              data-remove-row
+              class="hidden pb-1.5 text-xs uppercase tracking-widest text-red-600 hover:underline"
+            >
+              {t('admin.common.remove')}
+            </button>
+          </div>
+        ))
+      }
+    </div>
+    <button
+      type="button"
+      data-add-custom
+      class="mt-3 hidden rounded-md border border-line px-4 py-2 text-xs font-medium uppercase tracking-wider text-gray-700 hover:border-brand hover:text-brand"
+    >
+      + {t('admin.products.customization.add')}
+    </button>
+
     <div class="mt-8 border-t border-line pt-5">
       <button
         type="submit"
@@ -675,7 +867,7 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
         }
         const rm = el.closest('[data-remove-row]');
         if (rm) {
-          const row = rm.closest('[data-variant-row], [data-extra-row]');
+          const row = rm.closest('[data-variant-row], [data-extra-row], [data-custom-row]');
           if (!row) return;
           // Existing rows: check the hidden flag and hide (deleted on save).
           // New rows: just drop them.
@@ -690,6 +882,7 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
       });
 
       const defaultPrice = rows.dataset.defaultPrice || '';
+      const defaultMax = rows.dataset.defaultMax || '';
       addBtn.addEventListener('click', () => {
         const clone = blank.cloneNode(true);
         clone.removeAttribute('data-blank');
@@ -698,7 +891,13 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
           else if (el instanceof HTMLInputElement) {
             // New variants default their price to the main product price.
             el.value =
-              el.name.endsWith('_stock') ? '0' : el.name === 'v_price' ? defaultPrice : '';
+              el.name.endsWith('_stock')
+                ? '0'
+                : el.name === 'v_price'
+                  ? defaultPrice
+                  : el.name === 'c_max'
+                    ? defaultMax
+                    : '';
           }
         }
         selectThumb(clone, ''); // new variants default to the main product photo
@@ -709,6 +908,7 @@ const weightRequired = zonesRequireWeight(shippingFor(Astro.locals.settings).con
     };
     setupRows('[data-variant-rows]', '[data-add-variant]');
     setupRows('[data-extra-rows]', '[data-add-extra]');
+    setupRows('[data-custom-rows]', '[data-add-custom]');
 
     // Click outside any photo trigger/palette closes the open palette.
     document.addEventListener('click', (e) => {

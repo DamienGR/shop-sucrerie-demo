@@ -12,11 +12,12 @@
  * them, and the shape of a generated tree is already pinned by jalon 2's suite.
  */
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { stripAnsi } from '../../shopctl/src/cloudflare.mjs';
+import { OPERATOR_ENV } from './operator-env.mjs';
+import { scratchDir } from './scratch.mjs';
 
 const CORE = new URL('../../', import.meta.url).pathname;
 const BIN = resolve(CORE, 'shopctl/bin/shopctl.mjs');
@@ -56,6 +57,8 @@ export const OTHER_ACCOUNT = { id: '0123456789abcdef0123456789abcdef', name: 'Co
  * @param options.cloudflare further fields of the generated manifest's
  *   `cloudflare` section, by name — a production on its own account, a staging
  *   preview — for the suites whose subject is one of them.
+ * @param options.invoiceStrategy the manifest's `commerce.invoiceStrategy`:
+ *   `invoice` for a shop that issues the numbered invoice (ADR 0036).
  */
 export function shop({
   accountId = ACCOUNT.id,
@@ -67,8 +70,9 @@ export function shop({
   manifest: manifestYaml = null,
   account: sharedState = null,
   forgeAccount: sharedForge = null,
+  invoiceStrategy = 'pending-validation',
 } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'shopctl-provision-'));
+  const root = scratchDir('shopctl-provision-');
   const core = JSON.parse(readFileSync(resolve(CORE, 'package.json'), 'utf8'));
   if (manifestYaml) slug = manifestYaml.match(/^\s{2}slug:\s*(\S+)/m)?.[1] ?? slug;
   // A build reads the selected theme's directory; a provisioned shop never
@@ -108,7 +112,7 @@ export function shop({
       '  pricesIncludeTax: true',
       '  checkoutMode: guest',
       '  defaultVatRate: 20',
-      '  invoiceStrategy: pending-validation',
+      `  invoiceStrategy: ${invoiceStrategy}`,
       'features:',
       '  customerAccounts: false',
       '  semanticSearch: false',
@@ -170,7 +174,7 @@ export function shop({
     writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node\nimport('${GH_DOUBLE}');\n`);
     chmodSync(join(bin, 'gh'), 0o755);
 
-    remote = mkdtempSync(join(tmpdir(), 'shopctl-remote-'));
+    remote = scratchDir('shopctl-remote-');
     const git = (args, cwd = root) => spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } });
     git(['init', '--quiet', '--initial-branch=main']);
     git(['config', 'user.name', 'Minshop Tests']);
@@ -237,9 +241,10 @@ export function shop({
         rmSync(file, { force: true });
       }
     },
-    /** One query's rows, as the double's D1 answers them. */
-    query(sql) {
-      const result = this.wrangler(['d1', 'execute', 'DB', '--remote', '--json', '--command', sql]);
+    /** One query's rows, as the double's D1 answers them. `database` is the
+     *  binding, or the id of a database the configuration does not point at. */
+    query(sql, database = 'DB') {
+      const result = this.wrangler(['d1', 'execute', database, '--remote', '--json', '--command', sql]);
       if (result.status !== 0) throw new Error(`query failed: ${result.stderr || result.stdout}`);
       const start = result.stdout.search(/[[{]/);
       return JSON.parse(result.stdout.slice(start))[0].results;
@@ -251,25 +256,27 @@ export function shop({
       writeFileSync(ghState, JSON.stringify({ ...current, ...patch }, null, 2));
       return current;
     },
-    run(args, env = {}) {
+    /** `input`, when given, is the command's standard input — how a
+     *  password reaches `shopctl admin password`, never through an argument. */
+    run(args, env = {}, input = undefined) {
       const result = spawnSync('node', [BIN, ...args], {
         cwd: root,
         encoding: 'utf8',
+        input,
         env: {
           ...process.env,
           ...GIT_ENV,
           WRANGLER_DOUBLE_STATE: statePath,
           GH_DOUBLE_STATE: ghState,
-          CLOUDFLARE_ACCOUNT_ID: '',
-          CLOUDFLARE_API_TOKEN: '',
+          ...OPERATOR_ENV,
           ...(forge ? { PATH: `${bin}:${process.env.PATH}` } : {}),
           ...env,
         },
       });
       return { ...result, stdout: stripAnsi(result.stdout ?? ''), stderr: stripAnsi(result.stderr ?? '') };
     },
-    json(args, env = {}) {
-      const result = this.run([...args, '--json'], env);
+    json(args, env = {}, input = undefined) {
+      const result = this.run([...args, '--json'], env, input);
       return { ...result, report: result.stdout.trim() ? JSON.parse(result.stdout) : null };
     },
   };
@@ -281,4 +288,7 @@ export const names = (slug, env) => ({
   images: `minshop-${slug}-${env}-images`,
   files: `minshop-${slug}-${env}-files`,
   backups: `minshop-${slug}-${env}-backups`,
+  // Never rendered by the shop: wrangler provisions it at the first deploy,
+  // from the SESSION binding the Astro adapter adds to the built configuration.
+  sessions: `minshop-${slug}-${env}-session`,
 });

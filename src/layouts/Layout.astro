@@ -6,22 +6,59 @@ import { normalizeSearchQuery } from '../features/search/query';
 import { EMPTY_MENUS, visibleItems } from '../features/navigation/db';
 import { getEmailProvider } from '../features/email';
 import { buildShellModel } from '../features/storefront/shell';
+import { requestThemeTexts } from '../features/themeTexts/request';
+import { storefrontIndexable } from '../features/storefront/indexable';
+import { vaultReady } from '../features/secrets/store';
 import { LANG, LOCALE, t } from '../features/i18n';
+import { documentTitle, META_DESCRIPTION_MAX } from '../features/seo/meta';
+import { documentIndexing } from '../features/seo/indexing';
+import { umamiTag } from '../features/audience/umami';
+import UmamiTracker from '../features/audience/UmamiTracker.astro';
+import { deliveryCountries, jsonLdText, storeGraph } from '../features/seo/structuredData';
+import { shippingFor } from '../features/shipping/effective';
+import { mediaUrl } from '../features/media/url';
+import { activeThemeFontPreloads } from '../features/themeFonts/active';
 import StoreHeader from '#theme/Header.astro';
 import StoreFooter from '#theme/Footer.astro';
+import AlcoholBanner from '../features/legal/AlcoholBanner.astro';
+import HealthMessage from '../features/legal/HealthMessage.astro';
 import '../styles/global.css';
 
 interface Props {
   title?: string;
+  /** The title the merchant wrote for search engines (ticket #216). Used as it
+   *  stands, without the « — {boutique} » suffix `title` takes; null or empty
+   *  leaves the title derived from `title`. */
+  seoTitle?: string | null;
   description?: string;
   /** Root-relative or absolute image for social cards (made absolute below). */
   image?: string;
   /** Override the canonical URL. Used where two routes render the same content
    *  — the catalog is at both / and /products — so only one is indexable. */
   canonical?: string;
+  /** Keep this page out of search indexes (ticket #275): the cart, the search
+   *  results, the page not found. It then says `noindex, follow` and names no
+   *  canonical, `canonical` included (features/seo/indexing.ts). */
+  noindex?: boolean;
+  /** This page carries the banner of the arrêté du 17 octobre 2016 on a shop
+   *  that sells alcohol (ADR 0039): the home page and the pages that lead to
+   *  payment. The health message stands on every page regardless. */
+  alcoholBanner?: boolean;
 }
 
-const { title, description, image, canonical: canonicalOverride } = Astro.props;
+const {
+  title,
+  seoTitle,
+  description,
+  image,
+  canonical: canonicalOverride,
+  noindex = false,
+  alcoholBanner = false,
+} = Astro.props;
+// The home carries the banner whatever draws it: `/` rewritten to a page or a
+// product (Admin → Réglages, « Page d'accueil ») renders that route's layout,
+// which does not pass the prop, so the request's own path decides too.
+const showsAlcoholBanner = alcoholBanner || Astro.originPathname === '/';
 const config = getConfig();
 const { features } = config;
 // Runtime override (set by the setup wizard) wins over the build-time default.
@@ -57,20 +94,57 @@ const accountsOn =
 // escapes both values on render, so admin-entered text can't inject markup.
 const announcement = Astro.locals.settings?.announcement ?? '';
 const announcementHref = Astro.locals.settings?.announcementHref ?? '';
-const pageTitle = title ? `${title} — ${storeName}` : storeName;
+const pageTitle = documentTitle({ seoTitle, title, storeName });
 const query =
   Astro.url.pathname === '/search'
     ? normalizeSearchQuery(Astro.url.searchParams.get('q') ?? '')
     : '';
 
-const desc = (description ?? t('shell.meta.description', { boutique: storeName })).slice(0, 160);
+// A description the merchant wrote arrives here as `description`, already
+// held to the same 160 characters by its form (features/seo/fields.ts). Cut
+// by characters, not UTF-16 units: an emoji counted twice would cost the
+// written description its last letter.
+const desc = [...(description ?? t('shell.meta.description', { boutique: storeName }))]
+  .slice(0, META_DESCRIPTION_MAX)
+  .join('');
 const origin = publicOrigin(Astro.url.origin, env.CANONICAL_ORIGIN);
-const canonical = canonicalOverride ?? new URL(Astro.url.pathname, origin).href;
 const ogImage = image ? new URL(image, origin).href : undefined;
+// Closed until it can take an order: a production is built in public, and a
+// half-entered catalogue indexed now is the one search results keep showing.
+const indexable = storefrontIndexable(Astro.locals.settings, vaultReady());
+// A page may also keep itself out (ticket #275): it then names no canonical.
+const indexing = documentIndexing({ storefrontIndexable: indexable, noindex });
+const canonical = indexing.canonical
+  ? (canonicalOverride ?? new URL(Astro.url.pathname, origin).href)
+  : undefined;
+// Umami, when the shop measures its audience (ADR 0034). The page's own
+// frontmatter has run by now, so a token page has already said `no-referrer`
+// on Astro.response — and keeps its URL from Umami as from any other site.
+const audience = umamiTag(Astro.locals.settings?.umami, {
+  pathname: Astro.url.pathname,
+  referrerPolicy: Astro.response.headers.get('referrer-policy'),
+  canonicalHost: env.CANONICAL_ORIGIN ? new URL(origin).hostname : null,
+});
+
+// Who sells, on every page (ticket #279): the shop and its site, its logo, its
+// pages elsewhere and what it takes back — the last only once the merchant
+// has said, and for the countries it delivers to.
+const returnPolicy = Astro.locals.settings?.returnPolicy ?? null;
+const storeData = jsonLdText(
+  storeGraph({
+    origin,
+    storeName,
+    logoUrl: logoImageKey ? new URL(mediaUrl(logoImageKey, config.images.baseUrl), origin).href : null,
+    sameAs: Astro.locals.settings?.sameAs ?? [],
+    returnPolicy,
+    countries: returnPolicy ? deliveryCountries(shippingFor(Astro.locals.settings).config) : [],
+  }),
+);
 
 // The header and footer are store-owned, so they receive a model rather than
 // request context. Built from values middleware already loaded — no extra D1
-// read, on routes (checkout, pay) least able to afford one.
+// read, on routes (checkout, pay) least able to afford one. The theme's texts
+// came in that same batch (ticket #225).
 const shell = buildShellModel({
   storeName,
   logoImageKey,
@@ -82,6 +156,7 @@ const shell = buildShellModel({
   searchQuery: query,
   cartEnabled,
   accountsEnabled: accountsOn,
+  texts: requestThemeTexts(Astro.locals),
 });
 ---
 
@@ -110,21 +185,30 @@ const shell = buildShellModel({
         the branded 404 page. The files are also present as static assets, which
         answers the agents that probe regardless without invoking the Worker. */}
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    {/* The theme's own fonts, served by the shop (ticket #321): fetched with the
+        stylesheet rather than once a title needs them. `crossorigin` even on
+        the same origin: a font is always fetched in CORS mode, and a preload
+        made without it is fetched twice. */}
+    {activeThemeFontPreloads.map((href) => (
+      <link rel="preload" href={href} as="font" type="font/woff2" crossorigin />
+    ))}
     <title>{pageTitle}</title>
     <meta name="description" content={desc} />
-    <link rel="canonical" href={canonical} />
+    {canonical && <link rel="canonical" href={canonical} />}
+    {indexing.robots && <meta name="robots" content={indexing.robots} />}
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content={storeName} />
     <meta property="og:title" content={pageTitle} />
     <meta property="og:description" content={desc} />
-    <meta property="og:url" content={canonical} />
+    {canonical && <meta property="og:url" content={canonical} />}
     {ogImage && <meta property="og:image" content={ogImage} />}
 
     <meta name="twitter:card" content={ogImage ? 'summary_large_image' : 'summary'} />
     <meta name="twitter:title" content={pageTitle} />
     <meta name="twitter:description" content={desc} />
     {ogImage && <meta name="twitter:image" content={ogImage} />}
+    <script is:inline type="application/ld+json" set:html={storeData} />
 
     {/* Progressive image reveal, site-wide. The marker class is added in <head>,
         before any image markup is parsed, so incomplete images start on their
@@ -142,14 +226,17 @@ const shell = buildShellModel({
       document.addEventListener('load', finishImageFade, true);
       document.addEventListener('error', finishImageFade, true);
     </script>
+    {audience && <UmamiTracker tag={audience} />}
   </head>
   <body class="flex min-h-screen flex-col bg-paper text-ink antialiased">
     <StoreHeader model={shell} />
+    {showsAlcoholBanner && <AlcoholBanner />}
 
     <main class="page-shell">
       <slot />
     </main>
 
+    <HealthMessage />
     <StoreFooter model={shell} />
 
     {/* Slide-out cart drawer. Progressive enhancement: hidden + inert until JS
@@ -167,7 +254,7 @@ const shell = buildShellModel({
         class="absolute right-0 top-0 flex h-full w-full max-w-md translate-x-full flex-col bg-paper shadow-xl transition-transform duration-300"
       >
         <div class="flex items-center justify-between border-b border-line px-6 py-5">
-          <h2 class="font-serif text-2xl tracking-tight">{t('shell.cart.label')}</h2>
+          <h2 class="font-serif text-2xl tracking-tight">{t('cart.title')}</h2>
           {/* 44px box, not a bare glyph: the hit area was only as big as the
               × itself, which is well under the 44×44 minimum for a touch target
               — and this is the primary way out of a full-height mobile drawer.
@@ -177,7 +264,7 @@ const shell = buildShellModel({
             type="button"
             data-cart-close
             aria-label={t('shell.cart.close')}
-            class="-mr-2 flex h-11 w-11 items-center justify-center rounded-md text-3xl leading-none text-faint transition-colors hover:bg-surface hover:text-brand"
+            class="-mr-2 flex h-11 w-11 items-center justify-center rounded-md text-3xl leading-none text-faint transition-colors hover:bg-surface hover:text-accent"
           >
             &times;
           </button>
@@ -283,11 +370,17 @@ const shell = buildShellModel({
             return;
           if (location.pathname === '/cart') return;
           e.preventDefault();
-          await fetch('/api/cart', {
+          const response = await fetch('/api/cart', {
             method: 'POST',
             headers: { 'X-Partial': '1' },
             body: new URLSearchParams(new FormData(form)),
           });
+          // Refused with a reason (a personalisation text, a full cart): post
+          // again as a page, which shows it. submit() fires no second event.
+          if (response.status === 422) {
+            form.submit();
+            return;
+          }
           await refresh();
           open();
         });

@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { renderMarkdown, markdownExcerpt, extractMediaKeys } from './markdown';
+import {
+  renderMarkdown,
+  markdownExcerpt,
+  extractMediaKeys,
+  placeMapBlocks,
+  placeMapProblems,
+  placeMapsDrawTile,
+  usesLightbox,
+} from './markdown';
 
 describe('renderMarkdown — structure', () => {
   it('renders headings, lists, links, and emphasis', () => {
@@ -133,6 +141,203 @@ describe('renderMarkdown — images', () => {
   });
 });
 
+describe('renderMarkdown — a photo beside its text (ticket #195)', () => {
+  const photo = (title: string) => `![Mes mains à l’atelier](/images/media/a.webp "${title}")`;
+
+  it('marks the paragraph of a photo titled « gauche » with its side', () => {
+    const html = renderMarkdown(`${photo('gauche')}\n\nLe texte qui l’accompagne.`);
+    expect(html).toContain('<p class="markdown-media markdown-media--left"><img');
+    expect(html).toContain('<p>Le texte qui l’accompagne.</p>');
+  });
+
+  it('and « droite » with the other side', () => {
+    expect(renderMarkdown(photo('droite'))).toContain('<p class="markdown-media markdown-media--right"><img');
+  });
+
+  it('reads the word whatever its case or spaces', () => {
+    expect(renderMarkdown(photo(' Gauche '))).toContain('markdown-media--left');
+  });
+
+  it('never writes the word out: no tooltip reading « gauche »', () => {
+    const html = renderMarkdown(photo('gauche'));
+    expect(html).not.toContain('title=');
+    expect(html).not.toContain('gauche');
+  });
+
+  it('keeps any other title a title, the paragraph a plain photo', () => {
+    const html = renderMarkdown(photo('À gauche de la porte'));
+    expect(html).toContain('title="À gauche de la porte"');
+    expect(html).toContain('<p class="markdown-media"><img');
+    expect(html).not.toContain('markdown-media--');
+  });
+
+  it('marks a photo with no title as a photo, so the CSS starts it below a side one', () => {
+    expect(renderMarkdown('![Photo](/images/media/a.webp)')).toContain('<p class="markdown-media"><img');
+  });
+
+  it('moves nothing in a row of photos (#194), and still drops the word', () => {
+    const html = renderMarkdown(`${photo('gauche')}\n![Autre](/images/media/b.webp)`);
+    expect(html).not.toContain('markdown-media');
+    expect(html).not.toContain('title=');
+  });
+
+  it('moves nothing inside a sentence', () => {
+    const html = renderMarkdown(`Voici ${photo('droite')} dans le texte.`);
+    expect(html).toMatch(/^<p>Voici <img/);
+    expect(html).not.toContain('title=');
+  });
+
+  it('moves nothing inside a list or a quote: only a photo of the body itself', () => {
+    expect(renderMarkdown(`- ${photo('gauche')}`)).not.toContain('markdown-media');
+    expect(renderMarkdown(`> ${photo('gauche')}`)).not.toContain('markdown-media');
+  });
+
+  it('keeps the class beside the editor’s source lines', () => {
+    const html = renderMarkdown(photo('gauche'), { sourceMap: true });
+    expect(html).toContain('<p class="markdown-media markdown-media--left" data-source-line="1"');
+  });
+
+  it('writes the class from its closed list, never from the title', () => {
+    const html = renderMarkdown(photo('gauche" onerror="alert(1)'));
+    expect(html).not.toContain('markdown-media--');
+    expect(html).not.toContain('onerror="');
+  });
+});
+
+describe('renderMarkdown — a row of photos (ticket #194)', () => {
+  const img = (name: string, title = '') =>
+    `![Photo ${name}](/images/media/${name}.webp${title ? ` "${title}"` : ''})`;
+
+  it('marks images written one under the other, with no blank line, as a row', () => {
+    const html = renderMarkdown([img('a'), img('b'), img('c')].join('\n'));
+    expect(html).toMatch(/^<p class="markdown-gallery"><img src="\/images\/media\/a\.webp"/);
+    expect(html.match(/<img /g)).toHaveLength(3);
+    expect(html).not.toContain('markdown-media');
+  });
+
+  it('takes images on one line, separated by spaces, as a row too', () => {
+    expect(renderMarkdown(`${img('a')} ${img('b')}`)).toContain('<p class="markdown-gallery">');
+  });
+
+  it('writes no <br> among the photos, whatever ends the line', () => {
+    const html = renderMarkdown(`${img('a')}  \n${img('b')}\\\n${img('c')}`);
+    expect(html).toContain('<p class="markdown-gallery">');
+    expect(html).not.toContain('<br');
+    expect(html.match(/<img /g)).toHaveLength(3);
+  });
+
+  it('makes two rows of two paragraphs: a blank line starts the next row', () => {
+    const html = renderMarkdown(`${img('a')}\n${img('b')}\n\n${img('c')}\n${img('d')}`);
+    expect(html.match(/<p class="markdown-gallery">/g)).toHaveLength(2);
+  });
+
+  it('leaves a sentence with two images a sentence', () => {
+    const html = renderMarkdown(`Avant ${img('a')} et après ${img('b')}.`);
+    expect(html).toMatch(/^<p>Avant <img/);
+    expect(html).not.toContain('markdown-gallery');
+  });
+
+  it('leaves images that are links where they are', () => {
+    const html = renderMarkdown(`[${img('a')}](/products)\n[${img('b')}](/products)`);
+    expect(html).not.toContain('markdown-gallery');
+  });
+
+  it('makes no row inside a list or a quote', () => {
+    expect(renderMarkdown(`- ${img('a')}\n  ${img('b')}`)).not.toContain('markdown-gallery');
+    expect(renderMarkdown(`> ${img('a')}\n> ${img('b')}`)).not.toContain('markdown-gallery');
+  });
+
+  it('keeps a side word out of the row, and out of the page', () => {
+    const html = renderMarkdown(`${img('a', 'gauche')}\n${img('b', 'droite')}`);
+    expect(html).toContain('<p class="markdown-gallery">');
+    expect(html).not.toContain('markdown-media');
+    expect(html).not.toContain('title=');
+  });
+
+  it('keeps the class beside the editor’s source lines', () => {
+    const html = renderMarkdown(`${img('a')}\n${img('b')}`, { sourceMap: true });
+    expect(html).toContain('<p class="markdown-gallery" data-source-line="1" data-source-end="3">');
+  });
+
+  it('keeps each photo’s reserved size', () => {
+    const dimensions = new Map([
+      ['media/a.webp', { width: 1200, height: 1600 }],
+      ['media/b.webp', { width: 1600, height: 1200 }],
+    ]);
+    const html = renderMarkdown(`${img('a')}\n${img('b')}`, { dimensions });
+    expect(html).toContain('width="1200" height="1600"');
+    expect(html).toContain('width="1600" height="1200"');
+  });
+});
+
+describe('renderMarkdown — the lightbox of a row (ticket #205)', () => {
+  const img = (name: string) => `![Photo ${name}](/images/media/${name}.webp)`;
+  const row = [img('a'), img('b'), img('c')].join('\n');
+
+  it('links nothing without the option: a product description keeps its pictures', () => {
+    const html = renderMarkdown(row);
+    expect(html).not.toContain('<a ');
+    expect(usesLightbox(html)).toBe(false);
+  });
+
+  it('links each photo of a row to itself', () => {
+    const html = renderMarkdown(row, { lightbox: true });
+    expect(html).toMatch(
+      /^<p class="markdown-gallery"><a href="\/images\/media\/a\.webp" data-lightbox><img src="\/images\/media\/a\.webp" alt="Photo a"/,
+    );
+    expect(html.match(/<a href="[^"]+" data-lightbox><img /g)).toHaveLength(3);
+    expect(html.match(/<\/a>/g)).toHaveLength(3);
+    expect(usesLightbox(html)).toBe(true);
+  });
+
+  it('links a photo alone, a photo beside its text or in a sentence to nothing', () => {
+    const html = renderMarkdown(
+      [img('a'), '', '![Photo b](/images/media/b.webp "gauche")', '', `Avant ${img('c')} et ${img('d')}.`].join('\n'),
+      { lightbox: true },
+    );
+    expect(html).not.toContain('<a ');
+    expect(usesLightbox(html)).toBe(false);
+  });
+
+  it('links to the image origin a shop serves its photos from', () => {
+    const html = renderMarkdown(row, { lightbox: true, baseUrl: 'https://images.exemple.test' });
+    expect(html).toContain('<a href="https://images.exemple.test/media/a.webp" data-lightbox>');
+  });
+
+  it('links an image from elsewhere to its own address, escaped', () => {
+    const html = renderMarkdown(`${img('a')}\n![Ailleurs](https://exemple.test/x.png?a=1&b=2)`, {
+      lightbox: true,
+    });
+    expect(html).toContain('<a href="https://exemple.test/x.png?a=1&amp;b=2" data-lightbox>');
+  });
+
+  it('gives the photos of a row their lighter sources, and the link the original', () => {
+    const rowImageSources = (key: string) => ({
+      src: `/cdn-cgi/image/width=384/${key}`,
+      srcset: `/cdn-cgi/image/width=384/${key} 384w, /cdn-cgi/image/width=768/${key} 768w`,
+      sizes: '(min-width: 640px) 30rem, 50vw',
+    });
+    const html = renderMarkdown(`${row}\n\n${img('d')}`, { lightbox: true, rowImageSources });
+    expect(html).toContain(
+      '<a href="/images/media/a.webp" data-lightbox><img src="/cdn-cgi/image/width=384/media/a.webp"',
+    );
+    expect(html).toContain('srcset="/cdn-cgi/image/width=384/media/a.webp 384w, /cdn-cgi/image/width=768/media/a.webp 768w"');
+    expect(html).toContain('sizes="(min-width: 640px) 30rem, 50vw"');
+    // A photo alone keeps its original: it is shown large already.
+    expect(html).toContain('<p class="markdown-media"><img src="/images/media/d.webp"');
+  });
+
+  it('keeps the original where no lighter source exists', () => {
+    const html = renderMarkdown(row, { lightbox: true, rowImageSources: () => null });
+    expect(html).toContain('<img src="/images/media/a.webp"');
+    expect(html).not.toContain('srcset');
+  });
+
+  it('is not fooled by a merchant writing the attribute as text', () => {
+    expect(usesLightbox(renderMarkdown('Un mot : data-lightbox> en texte.', { lightbox: true }))).toBe(false);
+  });
+});
+
 describe('renderMarkdown — escaped alt text', () => {
   // The editor escapes \ [ and ] when inserting an image. These assert what
   // that escaping has to survive: the result must stay ONE image with the
@@ -192,6 +397,38 @@ describe('renderMarkdown — source map', () => {
   });
 });
 
+describe('renderMarkdown — heading ids (admin guide, ticket #188)', () => {
+  it('gives each heading the id the caller names, from its plain text and level', () => {
+    const seen: [string, number][] = [];
+    const html = renderMarkdown('## Les **commandes**\n\n### Rembourser `vite`', {
+      headingId: (text, level) => {
+        seen.push([text, level]);
+        return `guide-${level}`;
+      },
+    });
+    expect(seen).toEqual([
+      ['Les commandes', 2],
+      ['Rembourser vite', 3],
+    ]);
+    expect(html).toContain('<h2 id="guide-2">Les <strong>commandes</strong></h2>');
+    expect(html).toContain('<h3 id="guide-3">Rembourser <code>vite</code></h3>');
+  });
+
+  it('leaves a heading without an id when the caller returns none', () => {
+    expect(renderMarkdown('## Titre', { headingId: () => undefined })).toBe('<h2>Titre</h2>\n');
+  });
+
+  it('escapes the id like any attribute', () => {
+    const html = renderMarkdown('## Titre', { headingId: () => '"><script>' });
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('id="&quot;&gt;&lt;script&gt;"');
+  });
+
+  it('renders a page body without ids: a merchant heading claims none', () => {
+    expect(renderMarkdown('## Livraison')).toBe('<h2>Livraison</h2>\n');
+  });
+});
+
 describe('extractMediaKeys', () => {
   it('finds root-relative references', () => {
     expect(extractMediaKeys('![a](/images/media/a.webp)')).toEqual(['media/a.webp']);
@@ -234,6 +471,14 @@ describe('markdownExcerpt', () => {
     expect(excerpt).toBe('Returns We accept returns within 30 days.');
   });
 
+  it('keeps a space where the source wraps a line', () => {
+    // A wrapped paragraph's line break is a softbreak token, not text: dropped,
+    // it glued "parcours de\ncertification" into "decertification" on a store.
+    const excerpt = markdownExcerpt('Ce site sert à éprouver le parcours de\ncertification du socle.');
+    expect(excerpt).toBe('Ce site sert à éprouver le parcours de certification du socle.');
+    expect(markdownExcerpt('Première ligne  \nseconde ligne')).toBe('Première ligne seconde ligne');
+  });
+
   it('truncates on a word boundary with an ellipsis', () => {
     const excerpt = markdownExcerpt('word '.repeat(60), 40);
     expect(excerpt.length).toBeLessThanOrEqual(40);
@@ -253,5 +498,141 @@ describe('renderMarkdown — block extent', () => {
     const html = renderMarkdown('Alpha\nstill alpha\n\nBeta.', { sourceMap: true });
     expect(html).toMatch(/<p [^>]*data-source-line="1"[^>]*data-source-end="3"/);
     expect(html).toMatch(/<p [^>]*data-source-line="4"[^>]*data-source-end="5"/);
+  });
+});
+
+describe('renderMarkdown — the map of a place (```carte, ADR 0029)', () => {
+  const MAPS = {
+    tileUrl: (tile: { z: number; x: number; y: number }) => `/map-tiles/ou-me-trouver/${tile.z}/${tile.x}/${tile.y}`,
+    attribution: { text: 'les contributeurs d’OpenStreetMap', href: 'https://www.openstreetmap.org/copyright' },
+  };
+  const BLOCK = [
+    'Le samedi matin :',
+    '',
+    '```carte',
+    'lieu: Marché de Vannes',
+    'adresse: Place du Poids public',
+    'adresse: 56000 Vannes',
+    'position: 47.6582, -2.7608',
+    '```',
+    '',
+    'Et le reste de la semaine à l’atelier.',
+  ].join('\n');
+
+  it('stays a code block for a renderer that was not asked for maps', () => {
+    const html = renderMarkdown(BLOCK);
+    expect(html).toContain('<pre><code class="language-carte">');
+    expect(html).not.toContain('place-map');
+  });
+
+  it('draws the place: tiles from the page’s relay, a pin, the credit, the caption', () => {
+    const html = renderMarkdown(BLOCK, { placeMaps: MAPS });
+    expect(html).not.toContain('<pre>');
+    expect(html).toContain('<figure class="place-map">');
+    expect(html).toContain('role="img" aria-label="Carte : Marché de Vannes"');
+    const tiles = [...html.matchAll(/<img src="\/map-tiles\/ou-me-trouver\/16\/(\d+)\/(\d+)"/g)];
+    expect(tiles.length).toBeGreaterThanOrEqual(6);
+    expect(tiles.length).toBeLessThanOrEqual(12);
+    expect(html).toContain('alt="" width="256" height="256" loading="lazy" decoding="async"');
+    expect(html).toContain('class="place-map__pin"');
+    expect(html).toContain(
+      '© <a href="https://www.openstreetmap.org/copyright">les contributeurs d’OpenStreetMap</a>',
+    );
+    expect(html).toContain('<strong class="place-map__name">Marché de Vannes</strong>');
+    expect(html).toContain('Place du Poids public<br>56000 Vannes');
+    // The text around the block is untouched.
+    expect(html).toContain('<p>Le samedi matin :</p>');
+    expect(html).toContain('<p>Et le reste de la semaine à l’atelier.</p>');
+  });
+
+  it('links the place at OpenStreetMap and Google Maps, with its ampersands escaped', () => {
+    const html = renderMarkdown(BLOCK, { placeMaps: MAPS });
+    expect(html).toContain(
+      'href="https://www.openstreetmap.org/?mlat=47.6582&amp;mlon=-2.7608#map=16/47.6582/-2.7608"',
+    );
+    expect(html).toContain('href="https://www.google.com/maps/search/?api=1&amp;query=47.6582%2C-2.7608"');
+    expect(html).toContain('>Voir sur OpenStreetMap</a>');
+    expect(html).toContain('>Voir sur Google Maps</a>');
+  });
+
+  it('escapes what the merchant wrote: the block cannot carry markup (invariant 11)', () => {
+    const html = renderMarkdown(
+      '```carte\nlieu: <script>alert(1)</script>\nadresse: "><img src=x onerror=alert(1)>\nposition: 47, -2\n```',
+      { placeMaps: MAPS },
+    );
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('<img src=x');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).toContain('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;');
+  });
+
+  it('names an unnamed place generically', () => {
+    const html = renderMarkdown('```carte\nposition: 47.6582, -2.7608\n```', { placeMaps: MAPS });
+    expect(html).toContain('aria-label="Carte de l’emplacement"');
+    expect(html).not.toContain('place-map__name');
+  });
+
+  it('draws nothing on the storefront for a block it cannot read', () => {
+    const html = renderMarkdown('Avant.\n\n```carte\nlieu: Halles\n```\n\nAprès.', { placeMaps: MAPS });
+    expect(html).toBe('<p>Avant.</p>\n<p>Après.</p>\n');
+  });
+
+  it('tells the preview what is wrong, line by line in the page', () => {
+    const html = renderMarkdown('Avant.\n\n```carte\nlieu: Halles\nzoom: 40\n```', {
+      placeMaps: { ...MAPS, showErrors: true },
+    });
+    expect(html).toContain('<div class="place-map-error">');
+    expect(html).toContain('ligne 5 : le zoom est un nombre entier de 3 à 19');
+    expect(html).toContain('ligne 6 : il manque la position du lieu');
+  });
+
+  it('stamps the preview’s source lines on the map, like on every other block', () => {
+    const html = renderMarkdown(BLOCK, { placeMaps: MAPS, sourceMap: true });
+    expect(html).toContain('<figure class="place-map" data-source-line="3" data-source-end="9">');
+  });
+
+  it('leaves every other fence to markdown-it', () => {
+    const html = renderMarkdown('```js\nconst a = "<b>";\n```', { placeMaps: MAPS });
+    expect(html).toContain('<pre><code class="language-js">const a = &quot;&lt;b&gt;&quot;;\n</code></pre>');
+  });
+
+  it('draws no map from a block written as an indented code block', () => {
+    const html = renderMarkdown('    ```carte\n    position: 47, -2\n    ```', { placeMaps: MAPS });
+    expect(html).not.toContain('place-map');
+    expect(placeMapBlocks('    ```carte\n    position: 47, -2\n    ```')).toEqual([]);
+  });
+});
+
+describe('placeMapProblems', () => {
+  it('is empty for a body whose maps all draw, or that has none', () => {
+    expect(placeMapProblems('Rien ici.')).toEqual([]);
+    expect(placeMapProblems('```carte\nposition: 47, -2\n```')).toEqual([]);
+  });
+
+  it('numbers each problem by its line in the body', () => {
+    expect(placeMapProblems('# Où\n\n```carte\nlieu: Halles\n```\n\n```carte\nposition: Vannes\n```')).toEqual([
+      'ligne 5 : il manque la position du lieu, par exemple « position : 47.6582, -2.7608 »',
+      'ligne 8 : la position donne la latitude puis la longitude, par exemple « 47.6582, -2.7608 » (clic droit sur le lieu dans OpenStreetMap ou Google Maps)',
+    ]);
+  });
+});
+
+describe('placeMapsDrawTile', () => {
+  const body = 'Texte.\n\n```carte\nposition: 47.6582, -2.7608\nzoom: 16\n```';
+  const drawn = [...renderMarkdown(body, {
+    placeMaps: { tileUrl: (tile) => `/t/${tile.z}/${tile.x}/${tile.y}`, attribution: { text: 'x', href: 'https://x.example' } },
+  }).matchAll(/src="\/t\/(\d+)\/(\d+)\/(\d+)"/g)].map(([, z, x, y]) => ({ z: +z, x: +x, y: +y }));
+
+  it('says yes to every tile the page draws', () => {
+    expect(drawn.length).toBeGreaterThan(0);
+    for (const tile of drawn) expect(placeMapsDrawTile(body, tile)).toBe(true);
+  });
+
+  it('says no to a neighbour, the same tile at another zoom, and any tile of a broken block', () => {
+    const xs = drawn.map((tile) => tile.x);
+    expect(placeMapsDrawTile(body, { z: 16, x: Math.max(...xs) + 1, y: drawn[0].y })).toBe(false);
+    expect(placeMapsDrawTile(body, { ...drawn[0], z: 15 })).toBe(false);
+    expect(placeMapsDrawTile('```carte\nposition: 47.6582, -2.7608\nzoom: 99\n```', { ...drawn[0] })).toBe(false);
+    expect(placeMapsDrawTile('Pas de carte.', drawn[0])).toBe(false);
   });
 });

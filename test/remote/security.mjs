@@ -20,8 +20,9 @@
  *   - no page of the shop's own asking for a card: the purchase is paid on the
  *     provider's page, and no form field here is shaped to take a card.
  *
- * With `--limiteurs`, it also trips the three rate limiters once each — search
- * and checkout by a flood, the admin login by a patient guesser — and expects a
+ * With `--limiteurs`, it also trips the four rate limiters once each — search,
+ * checkout and the contact form by a flood, the admin login by a patient
+ * guesser — and expects a
  * 429 that says when to come back. Opt-in and never in the nightly run: the
  * address that runs it waits a minute before it can check out again and a
  * quarter of an hour before it can log in, and on a real shop that is its owner.
@@ -41,6 +42,7 @@ import { parseArgs } from 'node:util';
 import { adminRoutes } from '../helpers/admin-routes.mjs';
 import { LOGIN_ATTEMPT_LIMIT, LOGIN_WINDOW_SECONDS } from '../../src/features/auth/loginThrottle.ts';
 import { generateAccessToken } from '../../src/features/ids/token.ts';
+import { fr } from '../../src/features/i18n/messages.ts';
 import { fetchAs, isAccessChallenge, remoteTarget } from './target.mjs';
 
 const { values: options } = parseArgs({ options: { limiteurs: { type: 'boolean', default: false } } });
@@ -116,7 +118,7 @@ await check(`${routes.length} routes d'administration dérivées des fichiers, r
       const refused =
         status === 403 ||
         (path.startsWith('/api/') && status === 401) ||
-        (path === '/admin/login' && status === 200) ||
+        ((path === '/admin/login' || path === '/admin/token') && status === 200) ||
         (!path.startsWith('/api/') && status === 303 && locationPath(response) === '/admin/login');
       if (!refused) wrong.push(`${verb} ${path} → ${status}`);
     }
@@ -154,7 +156,7 @@ section('L\'origine des formulaires');
 
 await check('un POST d\'une autre origine, ou sans origine, est refusé', async () => {
   const wrong = [];
-  for (const path of ['/admin/login', '/account/login', '/api/cart', '/cart']) {
+  for (const path of ['/admin/login', '/admin/token', '/account/login', '/api/cart', '/cart']) {
     for (const headers of [{ origin: 'https://evil.example', 'content-type': FORM }, { 'content-type': FORM }]) {
       const response = await get(path, { method: 'POST', headers, body: 'password=x' });
       if (response.status !== 403) wrong.push(`${path} ${headers.origin ? 'evil.example' : 'sans Origin'} → ${response.status}`);
@@ -263,13 +265,27 @@ await check('aucun champ de carte sur les pages de la boutique, du catalogue au 
   });
   const cookie = added.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ');
   const wrong = [];
+  // A shop with no payment method yet — a production before Stripe, whose
+  // demo checkout provisioning switched off — has no express page: the cart
+  // says the order is unavailable, and /express sends the buyer back where
+  // they came from (src/pages/express.astro). That is the closed door, not a
+  // failure, and it is said rather than counted as having looked at a page
+  // that was never served (certification step 9, rehearsal of 2026-10-20).
+  let checkoutClosed = false;
+  const closed = [];
+  const backTo = { [`/express?product_id=${product.id}`]: `/products/${product.slug}`, '/express': '/cart' };
   for (const path of ['/', `/products/${product.slug}`, '/cart', `/express?product_id=${product.id}`, '/express']) {
     const response = await get(path, { headers: { cookie } });
     const html = await response.text();
-    if (response.status !== 200) wrong.push(`${path} → ${response.status}`);
+    if (path === '/cart' && response.status === 200) checkoutClosed = html.includes(fr['cart.unavailable']);
+    if (checkoutClosed && path in backTo && response.status === 303 && locationPath(response) === backTo[path]) closed.push(path);
+    else if (response.status !== 200) wrong.push(`${path} → ${response.status}`);
     else if (CARD_FIELD.test(html)) wrong.push(`${path} porte un champ de carte`);
   }
   expect(wrong.length === 0, wrong.join(', '));
+  if (closed.length > 0) {
+    return `aucun moyen de paiement configuré : ${closed.join(' et ')} renvoient vers la boutique ; à rejouer une fois Stripe configuré`;
+  }
 });
 
 /* ---------------------------------------------------------------- headers */
@@ -377,6 +393,13 @@ if (options.limiteurs) {
   await check('le checkout répond 429 sous une inondation (limite de 20 par minute), sans rien réserver', async () => {
     // An empty order: refused by the route, counted by the limiter before it.
     return flooded('du checkout', 20, await flood(20, () => get('/api/checkout', { method: 'POST', headers: { origin: target.origin, 'content-type': 'application/json' }, body: '{}' })));
+  });
+
+  await check('le formulaire de contact répond 429 sous une inondation (limite de 5 par minute), sans rien envoyer', async () => {
+    // A page that does not exist: no form, no e-mail, and still counted — the
+    // limiter answers every POST /pages/* before the route (ADR 0025).
+    const page = `/pages/porte-distante-${Date.now().toString(36)}`;
+    return flooded('du formulaire de contact', 5, await flood(5, () => get(page, { method: 'POST', headers: { origin: target.origin, 'content-type': FORM }, body: 'message=porte-distante' })));
   });
 
   // The admin login is counted exactly, in the shop's own database

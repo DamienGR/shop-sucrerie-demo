@@ -67,6 +67,10 @@ recours, pas la source. Une bifurcation, un miroir ou un chemin local passé à
 | `shopctl core upgrade --to <tag>` | 9 | Fusionne un tag du socle sur une branche et ouvre sa pull request. |
 | `shopctl fleet status \| verify \| report` | 9 | L'état de la flotte déclarée, en table, en verdict ou en JSON. |
 | `shopctl fleet upgrade --to <tag>` | 9 | La même mise à niveau, boutique par boutique, sans jamais déployer. |
+| `shopctl fleet init \| repo` | après le pilote | Le dépôt de flotte du compte mutualisé (ADR 0019) : ses workflows, puis le dépôt GitHub et ses secrets. |
+| `shopctl fleet usage` | après le pilote | La consommation du compte mutualisé : la facture projetée en Workers Paid, les quotas du jour en Workers Free. |
+| `shopctl certify --env production` | après le pilote | Juge, en lecture seule, si la boutique est certifiable ; `--write` écrit le rapport. |
+| `shopctl report --env production` | après le pilote | Le rapport trimestriel au commerçant : ventes, évolutions, Google, audience, dans une issue du dépôt de la boutique. |
 
 ## `shopctl new`
 
@@ -114,9 +118,26 @@ nom tombe sur celui d'un témoin — le témoin lui-même, ou `<témoin>-staging
 
 Elle clone **un tag**, **avec son historique**, renomme le remote du socle en
 `core`, crée la branche de travail, écrit le manifeste et le thème de la
-boutique, rend `wrangler.jsonc` depuis le manifeste, exécute les portes que la
-boutique transporte, commite, installe les dépendances, puis liste les actions
-suivantes.
+boutique, sa page d'accueil GitHub (`.github/README.md`), rend `wrangler.jsonc`
+depuis le manifeste et les fichiers générés pour une boutique, exécute les
+portes que la boutique transporte, commite, installe les dépendances, puis liste
+les actions suivantes.
+
+**Dependabot n'ouvre aucune pull request dans une boutique** (ticket #81).
+`.github/dependabot.yml` est généré (`scripts/dependabot.mjs`) : celui du socle
+propose les montées chaque semaine, celui d'une boutique met
+`open-pull-requests-limit` à 0, car `package.json` et `package-lock.json` sont
+des fichiers du cœur qui bougent avec `core upgrade`. `new` et `core upgrade`
+le rendent ; la première mise à niveau d'une boutique plus ancienne le lui
+donne. Les alertes de vulnérabilité restent ; laisser « Dependabot security
+updates » éteint dans les réglages du dépôt, pour la même raison.
+
+**La page d'accueil du dépôt est celle de la boutique** (ticket #83). GitHub
+affiche `.github/README.md` avant le `README.md` racine, qui reste la
+documentation du socle. Ce fichier appartient à la boutique : le socle n'en
+livre aucun, donc aucune mise à niveau n'y entre en conflit, et la porte de
+neutralité, qui ne lit que les fichiers du cœur, le laisse nommer la boutique.
+Une boutique plus ancienne peut l'ajouter à la main, une fois montée.
 
 Trois propriétés valent d'être connues avant de lire le code.
 
@@ -141,6 +162,7 @@ de version de schéma ([ADR 0008](../docs/architecture/decisions/0008-format-du-
 ```sh
 npm run shopctl -- repo --reviewer <login>
 npm run shopctl -- new <slug> --account <id> --create-repo --reviewer <login>
+npm run shopctl -- repo --no-environments   # boutique sans compte Cloudflare
 ```
 
 Le dépôt est **déduit** quand rien ne le nomme : `<owner>/shop-<slug>`, sous le
@@ -156,6 +178,15 @@ Crée ou confirme, de façon rejouable : le dépôt GitHub (**privé** par défa
 la branche sur le remote, les environnements `staging` et `production`, et leurs
 secrets `CLOUDFLARE_API_TOKEN` et `CLOUDFLARE_ACCOUNT_ID`. Une nouvelle boutique
 passe ainsi de neuf gestes à trois commandes.
+
+**Sans compte Cloudflare, le dépôt seul** (ticket #82). Les secrets nomment le
+compte de chaque environnement : sans `cloudflare.accountId` au manifeste (ni
+`CLOUDFLARE_ACCOUNT_ID`), la commande refuse avant de rien créer. Une maquette
+ou une démonstration qu'aucun compte ne porte encore prend `--no-environments`
+(ou `new … --create-repo --no-environments`) : le dépôt est créé selon les mêmes
+règles, la branche poussée, et ni environnement ni secret n'est posé. Relancée
+sans l'option une fois le compte déclaré, la commande reprend le dépôt tel quel
+et crée le reste.
 
 **Elle enveloppe `gh`, et c'est forcé plutôt que préféré.** Un secret
 d'environnement GitHub se chiffre en sealed box libsodium — X25519, Blake2b,
@@ -198,7 +229,7 @@ l'ordre du plan §5.5 : ressources, configuration, `npm run verify`, bookmark
 Time Travel en production, migrations, build, téléversement, secrets différés,
 test de fumée.
 
-Quatre propriétés valent d'être connues.
+Cinq propriétés valent d'être connues.
 
 **Rien qui touche un compte n'a de valeur par défaut.** `--env` est obligatoire,
 `--yes` l'est en production, et le compte Cloudflare attendu doit être nommé —
@@ -233,10 +264,33 @@ revenir plutôt que de revenir tout seul : un rollback automatique se
 déclencherait aussi sur un contrôle qui a échoué parce que le réseau n'atteignait
 pas le site.
 
+**L'adresse du support vient de l'environnement qui déploie.** Le pied de page
+de l'administration propose d'écrire au support (ticket #186), à l'adresse de
+`MINSHOP_SUPPORT_EMAIL` : celle de l'agence, la même pour toute sa flotte, qui
+n'est écrite dans aucun fichier, ni du socle ni de la boutique. `deploy` la passe au Worker
+(`wrangler deploy --var`, jamais `wrangler.jsonc`, qui est suivi) et dit
+laquelle il a posée ; sans elle, il avertit que le lien d'aide disparaît, et
+il refuse une valeur qui n'est pas une seule adresse. Pour les workflows Deploy,
+c'est une variable GitHub du même nom, sur l'organisation qui porte les
+boutiques et sur le dépôt de flotte. Sur le poste de l'agence, `deploy` lit la
+même : absente du shell, il la demande à `gh` au dépôt de la boutique (son
+`origin`), la variable du dépôt d'abord, puis celle de l'organisation partagée
+avec lui. Le scope `repo` de `gh auth login` suffit. Exportée dans le shell,
+elle l'emporte et rien n'est demandé ; dans un workflow, rien n'est demandé non
+plus, `vars` a déjà répondu. Sans `gh`, sans session ou sans origine GitHub,
+l'avertissement dit pourquoi. Une boutique que quelqu'un d'autre aide déclare la
+sienne dans `src/store.config.ts` (`admin.supportEmail`), qui l'emporte.
+
 ## Le cycle de vie d'une boutique
 
-Quatre étapes, et la frontière entre le compte de l'agence et celui du client
-tombe entre la deuxième et la troisième
+Par défaut depuis le 2026-10-27, la boutique se construit directement en
+production sur le compte du client, fermée jusqu'à l'ouverture (mot de passe
+posé avant le premier déploiement, démonstration coupée, `noindex` tant
+qu'aucun moyen de paiement réel n'est ouvert), puis se certifie par
+`shopctl certify` ([parcours court](../docs/certification/par-boutique.md)).
+La preview privée sur le compte de l'agence est facultative. Avec elle, quatre
+étapes, et la frontière entre le compte de l'agence et celui du client tombe
+entre la deuxième et la troisième
 ([ADR 0015](../docs/architecture/decisions/0015-cycle-de-vie-d-une-boutique.md)) :
 
 | | Où | Commande |
@@ -271,6 +325,28 @@ sur celui de l'agence — le dispositif de la certification —,
 `--env production` le visent, et `shopctl repo` le pose dans l'environnement
 GitHub `production`.
 
+## `shopctl certify`
+
+```sh
+npm run shopctl -- certify --env production            # juge, n'écrit rien
+npm run shopctl -- certify --env production --write    # et écrit le rapport
+```
+
+Le parcours court d'une boutique après le pilote
+([certification par boutique](../docs/certification/par-boutique.md)). Elle
+lit sept groupes — socle, arbre, compte, base, vitrine publique, dépôt,
+attestations — **sans rien écrire sur un compte** : `provision` en simulation,
+un `SELECT` qui masque les secrets dans la requête même, les commandes de
+lecture de `gh`. Chaque contrôle est la porte qui existe déjà ; chaque verdict
+est une fonction pure de `src/certify/judge.mjs`.
+
+Certifiable : aucun échec, rien à attester, rien de sauté. Sinon code 6, après
+le rapport. `--write` pose `client/certification/<date>/certify.json` et
+`certify.md`, versés par une pull request de la boutique, et le modèle de
+`client/certification/attestations.yaml` s'il manque. Le rapport ne porte
+aucune donnée personnelle, et les attestations refusent toute valeur qui
+contient « @ ».
+
 ## `shopctl destroy`
 
 ```sh
@@ -296,6 +372,8 @@ place est un teardown qui supprime ce que personne ne voulait perdre.
 ```sh
 npm run shopctl -- backup keygen                       # une fois, avant tout
 npm run shopctl -- backup --env production
+npm run shopctl -- backup --env production --upload    # copie aussi dans -backups
+npm run shopctl -- backup pull <id> --env production   # la rapatrie, ou la complète
 npm run shopctl -- backup list
 npm run shopctl -- backup verify <id>
 npm run shopctl -- backup prune --keep 30 --keep-days 90
@@ -332,6 +410,17 @@ sans être restaurée** — `backup list` et `backup verify` lisent le manifeste
 sans déchiffrer cent corps pour trouver le bon — et elle se **relit sans
 Cloudflare**, donc dans un autre compte, ce qui est la condition d'une sortie
 propre du client.
+
+**Dans le bucket `-backups`, un média n'est copié qu'une fois**
+([ADR 0019](../docs/architecture/decisions/0019-compte-cloudflare-mutualise.md)).
+`--upload` scelle chaque objet dans le pool du bucket (`pool/`), et les
+archives suivantes nomment cette copie au lieu de relire l'objet : la
+sauvegarde d'une boutique inchangée ne lit ni n'écrit plus aucun média. Le
+bucket expire ses archives à 90 jours et son pool à 180, et une copie n'est
+reprise que si elle survit à l'archive qui la nomme. Une archive prise avec
+`--upload` ne porte donc localement que ce qu'elle a lu : `backup pull <id>`
+la complète depuis le pool, et `restore` le demande avant d'écrire quoi que ce
+soit.
 
 **Le manifeste en clair est authentifié avec le corps.** Il est passé à AES-GCM
 comme donnée additionnelle : une archive ne peut pas être ré-étiquetée pour
@@ -426,7 +515,8 @@ deux ne coïncident plus — un manifeste édité à la main, une fusion prise s
 bump qui va avec.
 
 **Une mise à niveau propose, elle ne déploie pas.** Elle récupère le tag, crée
-`socle/<tag>`, fusionne, met `coreVersion` à jour, rend les fichiers générés,
+`socle/<tag>`, fusionne, met `coreVersion` à jour, rend les fichiers générés
+(`wrangler.jsonc`, `.github/dependabot.yml`),
 exécute les portes que la boutique transporte — celles de la **nouvelle**
 version — et, avec `--open-pr`, pousse et ouvre la pull request. Elle n'appelle
 jamais `shopctl deploy` et ne fusionne aucune pull request : la mise en
@@ -437,6 +527,16 @@ version antérieure, une version qui réécrit une migration déjà publiée
 (ADR 0006). **Un conflit** est nommé fichier par fichier avec la propriété de
 chacun et **laissé dans l'arbre** — le résoudre est un travail git à cet
 endroit ; `--abort-on-conflict` défait la fusion pour l'appelant qui préfère.
+
+**La porte de la pull request est jugée avant elle** (ticket #86). Un fichier du
+cœur que la boutique avait modifié et que la version modifie aussi fusionne
+sans conflit, mais n'est plus la copie exacte ni de l'une ni de l'autre : le
+job « File ownership » demandera une nouvelle approbation. La mise à niveau
+lance donc aussi le `check-paths.mjs --changed` de la boutique contre la
+branche de départ, nomme ces fichiers avec la marche à suivre — l'étiquette
+`core-change` sur la pull request, ou un commit portant le trailer
+`Approves-core-change: <raison>` — et, avec `--open-pr`, les liste dans la
+pull request. C'est un avertissement : la fusion est saine.
 
 **La flotte est déclarée**, jamais découverte. `fleet.json`, dans l'espace de
 travail de l'agence, à côté des boutiques :
@@ -455,6 +555,111 @@ travail de l'agence, à côté des boutiques :
 Une boutique que personne n'y a inscrite n'est pas dans la flotte : la commande
 qui lit cette liste écrit. Une boutique en défaut n'arrête pas les autres — son
 échec est rapporté contre elle, et le code de sortie est non nul à la fin.
+
+**Sur le compte Cloudflare mutualisé** (ADR 0019), le répertoire de `fleet.json`
+devient un dépôt à part entière, le **dépôt de flotte**, et chaque boutique qu'il
+déploie y porte son dépôt GitHub : `"repository": "agence/shop-premiere-boutique"`.
+Aucun jeton Cloudflare ne se limite à la base d'une boutique ; les jetons vivent
+donc là, et nulle part ailleurs :
+
+```sh
+npm run shopctl -- fleet init                         # workflows Deploy, Nightly et Quarterly report
+git add -A && git commit -m "Flotte"
+npm run shopctl -- fleet repo --reviewer <login>      # dépôt public, environnements, secrets
+npm run shopctl -- repo --fleet agence/minshop-fleet  # depuis chaque boutique
+```
+
+`fleet init` écrit `.github/workflows/deploy.yml`, `.github/workflows/nightly.yml`,
+`.github/workflows/report.yml` et `.github/fleet/shops.mjs` depuis les modèles de
+`shopctl/templates/fleet/` ;
+relancé, il les réécrit. Le Deploy du parc extrait la boutique choisie et y lance
+`shopctl provision` puis `shopctl deploy`, avec le shopctl de **son** socle ; le
+Nightly sauvegarde la production de chaque boutique deux fois par jour, une à la
+fois, la vérifie, et la surveille. Une boutique sous le socle v0.3.32, qui ne
+marque pas sa base, est refusée avant `npm ci`.
+
+`fleet repo` crée le dépôt **public** par défaut (`--private` sinon) : sous
+GitHub Free, seul un dépôt public a des secrets d'environnement et des relecteurs
+obligatoires. Les jetons viennent de l'environnement — `CLOUDFLARE_API_TOKEN`
+(ou `_STAGING`, `_PRODUCTION`), `CLOUDFLARE_API_TOKEN_BACKUP`,
+`CLOUDFLARE_API_TOKEN_MONITOR`, `SHOPCTL_BACKUP_KEY`, et `SHOPS_READ_TOKEN` quand
+les dépôts de boutique sont privés —, le compte des manifestes des boutiques
+inscrites, qui doivent tous nommer le même. Le jeton de surveillance va dans
+l'environnement `monitor`, limité à la branche par défaut comme `backup` : son
+« D1 en lecture » lit les bases de toutes les boutiques. Resté en secret du
+dépôt, posé par un socle plus ancien, il est nommé avec le `gh secret delete`
+qui le retire, jamais supprimé.
+
+Le dépôt étant public, ses journaux se lisent sans compte et ses artefacts se
+téléchargent avec n'importe lequel. Les workflows du parc gardent donc chaque
+rapport de shopctl sur le runner, JSON et texte : le journal et l'artefact
+n'en reçoivent que le résumé que tire `.github/fleet/shops.mjs report` — l'issue,
+les contrôles en échec, l'archive, le bookmark Time Travel et la version de
+retour d'un déploiement, et, quand la commande échoue, son erreur et ses lignes
+✗ et !. Un rapport de sauvegarde compte les lignes de chaque table, `orders`
+comprise, deux fois par nuit et par boutique : il ne sort pas. Les jetons ne
+sont donnés qu'aux étapes qui lancent shopctl, `npm ci` tourne sans les scripts
+d'installation des dépendances et aucun checkout ne garde son jeton dans la
+configuration git.
+
+`repo --fleet` pose la variable `MINSHOP_FLEET` dans le dépôt de la boutique et
+aucun environnement : le Deploy de la boutique refuse alors de tourner, son
+Nightly saute ce qui demande un jeton, et un jeton resté d'avant est nommé avec
+la commande qui le retire.
+
+Sur Workers Paid, les volumes inclus sont ceux du **compte**, partagés par toutes
+ses boutiques : aucune n'a plus de quota à elle. `fleet usage` pose la question
+au compte entier, avec le jeton de surveillance :
+
+```sh
+CLOUDFLARE_API_TOKEN=… npm run shopctl -- fleet usage --account <id> --budget 20
+```
+
+Chaque volume facturé (requêtes et CPU des Workers, lignes et stockage D1,
+opérations et stockage R2, opérations KV, noms d'hôte SaaS estimés à un par
+Worker de production) est comparé à ce que le plan inclut, projeté sur le mois,
+puis chiffré. La commande échoue (code 6) si la facture projetée dépasse
+`--budget`, ou si le compte porte deux cents Workers, le jour d'ouvrir le
+suivant, avant le plafond de 250 crons. Un volume au-delà de l'inclus est
+signalé, pas en échec : il est facturé, pas bloqué. Le Nightly de la flotte la
+lance chaque nuit ; le budget est la variable `MINSHOP_MONTHLY_BUDGET` du dépôt
+de flotte, posée à la main :
+`gh variable set MINSHOP_MONTHLY_BUDGET --body 20 -R <propriétaire/flotte>`.
+
+Un compte qui démarre en Workers Free, le temps d'une ou deux très petites
+boutiques, n'a pas de facture mais des quotas quotidiens, et ce sont ceux du
+compte : `fleet usage --plan free` additionne les boutiques du jour UTC le plus
+chargé contre 100 000 requêtes, 5 millions de lignes D1 lues et 100 000
+écrites, et échoue à 70 % de l'un d'eux, sur une invocation arrêtée, sur une
+base proche de ses 500 Mo, ou à cinq Workers (les cinq crons du plan). Le
+Nightly de la flotte prend le plan dans la variable `MINSHOP_ACCOUNT_PLAN`
+(`paid` si elle est absente) ; `--budget` n'a pas de sens au plan gratuit, et
+la commande le refuse.
+
+**Le rapport trimestriel** (ADR 0035) est le workflow « Quarterly report » du
+dépôt de flotte : le 5 janvier, avril, juillet et octobre, `shopctl report --env
+production --publish` pour chaque boutique suivie de `fleet.json`, avec le shopctl de
+son socle (v0.13.3 au moins), sur le trimestre écoulé. Ventes lues dans la base
+de production (des agrégats seulement), évolutions tirées de l'historique git
+de la boutique et des notes des versions du socle franchies, référencement par
+Google Search Console, fréquentation par Umami ; une source illisible ou non
+raccordée est dite, et le rapport sort avec les autres. Il va dans l'issue
+« Rapport trimestriel — <trimestre> » du dépôt de la boutique, qui doit être
+privé et avoir ses issues : la commande refuse les autres avant de rien lire.
+L'agence relit l'issue et envoie elle-même le message qui la termine. Seules
+les boutiques dont `fleet.json` dit le début du suivi, `"reportSince":
+"AAAA-MM-JJ"`, reçoivent un rapport.
+`fleet repo` pose l'environnement `report` : le jeton de surveillance,
+`REPORT_ISSUES_TOKEN` et, s'ils sont exportés, `GSC_SERVICE_ACCOUNT_JSON` et
+`UMAMI_API_KEY`. La mise en place et chaque trimestre :
+[`docs/operations/rapport-trimestriel.md`](../docs/operations/rapport-trimestriel.md).
+
+En local, sur une boutique :
+
+```sh
+CLOUDFLARE_API_TOKEN=… npm run shopctl -- report --env production --out /tmp/rapport           # trimestre écoulé
+CLOUDFLARE_API_TOKEN=… npm run shopctl -- report --env production --current --out /tmp/rapport # aperçu
+```
 
 **Côté socle**, publier une version passe par une porte :
 
@@ -521,7 +726,8 @@ vrai `shopctl new` depuis un socle réel tagué deux fois : thème et manifeste
 inchangés (hors `coreVersion`), conflit volontaire signalé fichier par fichier,
 migration additive appliquée aux quarante-trois vraies migrations et écriture de
 l'ancienne version toujours acceptée par le nouveau schéma. `release.test.mjs`
-tient la porte de publication.
+tient la porte de publication. `fleet-repository.test.mjs` écrit et relit les
+workflows du dépôt de flotte et pose ses secrets contre le double de `gh`.
 
 `test/scripts/repo.test.mjs`, `provision.test.mjs` et `deploy.test.mjs`
 installent `test/fixtures/wrangler-double.mjs` et `test/fixtures/gh-double.mjs`

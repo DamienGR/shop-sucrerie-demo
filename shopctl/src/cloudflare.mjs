@@ -22,8 +22,9 @@
  */
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { capture } from './process.mjs';
+import { capture, describe } from './process.mjs';
 import { externalError, preconditionError } from './errors.mjs';
+import { redact } from './secrets.mjs';
 import { environmentAccount } from '../../scripts/manifest.mjs';
 
 /**
@@ -67,7 +68,21 @@ let pinnedAccount = null;
 export function wrangler(args, { cwd = process.cwd(), input, allowFailure = false, env = process.env, maxBuffer } = {}) {
   const { command, prefix } = wranglerCommand(cwd);
   const childEnv = pinnedAccount ? { ...env, CLOUDFLARE_ACCOUNT_ID: pinnedAccount } : env;
-  return capture(command, [...prefix, ...args], { cwd, input, allowFailure, env: childEnv, maxBuffer });
+  const argv = [...prefix, ...args];
+  const result = capture(command, argv, { cwd, input, allowFailure: true, env: childEnv, maxBuffer });
+  if (result.status !== 0 && !allowFailure) {
+    // The reason, not the announcement: wrangler opens with "[ERROR] … was only
+    // partially updated:" and puts the API's sentence, with its code and often
+    // its remedy, lines below (certification step 8, a cron refused for want
+    // of a workers.dev subdomain).
+    const reason = refusal(result);
+    throw externalError(`${describe(command, argv)} exited with status ${result.status}.`, reason ? redact(reason) : null, {
+      command,
+      args: argv,
+      status: result.status,
+    });
+  }
+  return result;
 }
 
 /**
@@ -129,6 +144,15 @@ export function accountLabel(name) {
 export function whoami({ cwd } = {}) {
   const result = wrangler(['whoami', '--json'], { cwd, allowFailure: true });
   if (result.status !== 0) {
+    // A token wrangler refuses is not a session to log back into: `whoami`
+    // reads the user and its memberships, which a token scoped to its command's
+    // own rights cannot (certification step 8, the monitor's analytics token).
+    if (process.env.CLOUDFLARE_API_TOKEN) {
+      throw preconditionError(
+        'wrangler refuse le jeton CLOUDFLARE_API_TOKEN.',
+        'Pour reconnaître un jeton, wrangler lit l\'utilisateur et ses comptes : ajoutez-lui « Account Settings : Read », et côté utilisateur « Memberships : Read » et « User Details : Read », en plus des droits de la commande. Vérifiez aussi qu\'il n\'a pas expiré.',
+      );
+    }
     throw preconditionError(
       'wrangler n\'est pas authentifié auprès de Cloudflare.',
       'npx wrangler login — ou, sous WSL2 avec un navigateur Windows, node scripts/wrangler-login-wsl.mjs. En CI, posez CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.',
@@ -254,9 +278,11 @@ export function createDatabase(name, { cwd, jurisdiction }) {
 }
 
 /** What the account says about one database. Its shape follows the D1 API, so
- *  fields come and go with the platform rather than with this CLI. */
-export function databaseInfo(name, { cwd }) {
-  const result = wrangler(['d1', 'info', name, '--json'], { cwd, allowFailure: true });
+ *  fields come and go with the platform rather than with this CLI. `id`, when
+ *  the caller has it, is what is asked: a name goes through the tree's
+ *  `wrangler.jsonc` first (`readOwner` in owner.mjs says why that matters). */
+export function databaseInfo(name, { cwd, id = name }) {
+  const result = wrangler(['d1', 'info', id, '--json'], { cwd, allowFailure: true });
   if (result.status !== 0) return null;
   return extractJson(result.stdout, `d1 info ${name}`);
 }
@@ -383,7 +409,7 @@ export function workerExists(worker, { cwd }) {
  * that has to be re-run because one resource was missing is a teardown people
  * stop finishing, and a half-torn-down environment is worse than either state.
  * A REAL failure — a non-empty bucket, a permission the token lacks — is
- * reported with wrangler's own first line, because those two have different
+ * reported with wrangler's own refusal, because those two have different
  * remedies and the operator has to be able to tell them apart.
  */
 function removal(result, name) {
@@ -392,37 +418,162 @@ function removal(result, name) {
   if (/not found|does not exist|Couldn't find|could not resolve|no such/i.test(text)) {
     return { name, removed: false, reason: 'absent' };
   }
-  return { name, removed: false, reason: firstLine(text) ?? 'échec' };
+  return { name, removed: false, reason: refusal(result) ?? 'échec' };
+}
+
+/**
+ * Why wrangler refused, read from STDERR first. Stdout opens with what it was
+ * about to do — "Deleting bucket <name> (eu)." — and a report that relays that
+ * line says nothing about the refusal (étape 7 of the certification, both
+ * buckets). The API's own sentence carries its code; the `[ERROR]` line around
+ * it only says that a request failed.
+ */
+function refusal(result) {
+  const stderr = stripAnsi(result.stderr ?? '');
+  const coded = stderr
+    .split('\n')
+    .map((line) => line.trim().replace(/^- /, ''))
+    .find((line) => /\[code: \d+\]/.test(line));
+  return coded ?? firstLine(stderr) ?? firstLine(stripAnsi(result.stdout ?? ''));
 }
 
 export function deleteWorker(worker, { cwd }) {
   return removal(wrangler(['delete', '--name', worker], { cwd, allowFailure: true }), worker);
 }
 
-export function deleteDatabase(name, { cwd }) {
-  return removal(wrangler(['d1', 'delete', name, '--skip-confirmation'], { cwd, allowFailure: true }), name);
+/** By `id` when the caller has it, for `databaseInfo`'s reason. */
+export function deleteDatabase(name, { cwd, id = name }) {
+  return removal(wrangler(['d1', 'delete', id, '--skip-confirmation'], { cwd, allowFailure: true }), name);
 }
 
-/** The lifecycle rule that bounds a backups bucket. Named, so a second
- *  provisioning finds it rather than adding a twin. */
+/**
+ * KV namespaces on the account, as `{ id, title }`.
+ *
+ * A shop owns exactly one, and never asked for it: the Astro adapter adds a
+ * `SESSION` binding to the built configuration, and wrangler provisions it at
+ * the first deploy as `<worker>-session`. Nothing renders it, so only the
+ * account knows its id — and `wrangler delete` leaves it behind with the
+ * Worker gone.
+ */
+export function listKvNamespaces({ cwd }) {
+  const result = wrangler(['kv', 'namespace', 'list'], { cwd });
+  const document = extractJson(result.stdout, 'kv namespace list');
+  return Array.isArray(document) ? document : (document.result ?? []);
+}
+
+export function deleteKvNamespace(namespace, { cwd }) {
+  return removal(
+    wrangler(['kv', 'namespace', 'delete', '--namespace-id', namespace.id, '--skip-confirmation'], { cwd, allowFailure: true }),
+    namespace.title,
+  );
+}
+
+/** The lifecycle rules that bound a backups bucket: its archives, by their
+ *  prefix, and its media pool (backup/pool.mjs). Named, so a second
+ *  provisioning finds them rather than adding twins. */
 export const RETENTION_RULE = 'shopctl-retention';
+export const POOL_RULE = 'shopctl-pool';
 
 /**
- * Does this bucket already expire its objects under our rule?
+ * A bucket's lifecycle rules, as `{ name, enabled, prefix, days }`.
  *
  * `null` when the account could not be asked: "unknown" is reported as such and
  * never read as "absent", which would add a rule on every run, or as "present",
- * which would leave a bucket that keeps customer data forever.
+ * which would leave a bucket that keeps customer data forever — and, since
+ * v0.3.32, as "no media pool": a backup that cannot read the rules reuses
+ * nothing.
  */
-export function hasRetentionRule(name, { cwd, jurisdiction }) {
+export function lifecycleRules(name, { cwd, jurisdiction }) {
   const result = wrangler(['r2', 'bucket', 'lifecycle', 'list', name, '-J', jurisdiction], { cwd, allowFailure: true });
   if (result.status !== 0) return null;
-  return stripAnsi(`${result.stdout}\n${result.stderr}`).includes(RETENTION_RULE);
+  return parseLifecycleRules(stripAnsi(`${result.stdout}\n${result.stderr}`));
 }
 
-export function addRetentionRule(name, days, { cwd, jurisdiction }) {
+/** wrangler has no --json for this listing: one block of `label: value` lines
+ *  per rule, the prefix spelled "(all prefixes)" when there is none. */
+export function parseLifecycleRules(text) {
+  const rules = [];
+  for (const line of String(text).split('\n')) {
+    const match = /^\s*(name|enabled|prefix|action):\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, field, value] = match;
+    if (field === 'name') {
+      rules.push({ name: value, enabled: true, prefix: '', days: null });
+      continue;
+    }
+    const rule = rules.at(-1);
+    if (!rule) continue;
+    if (field === 'enabled') rule.enabled = value === 'Yes';
+    if (field === 'prefix') rule.prefix = value === '(all prefixes)' ? '' : value;
+    if (field === 'action') {
+      const days = /Expire objects after (\d+(?:\.\d+)?) days/.exec(value);
+      rule.days = days ? Number(days[1]) : null;
+    }
+  }
+  return rules;
+}
+
+export function addLifecycleRule(bucket, { name, prefix, days }, { cwd, jurisdiction }) {
   wrangler(
-    ['r2', 'bucket', 'lifecycle', 'add', name, RETENTION_RULE, '--expire-days', String(days), '-J', jurisdiction, '--force'],
+    ['r2', 'bucket', 'lifecycle', 'add', bucket, name, ...(prefix ? [prefix] : []), '--expire-days', String(days), '-J', jurisdiction, '--force'],
+    { cwd },
+  );
+}
+
+/** wrangler's `add` appends: a rule is changed by removing it and adding it
+ *  again. Between the two the bucket keeps its other rule, and for those few
+ *  seconds nothing expires early — only late. */
+export function removeLifecycleRule(bucket, name, { cwd, jurisdiction }) {
+  wrangler(['r2', 'bucket', 'lifecycle', 'remove', bucket, '--name', name, '-J', jurisdiction], { cwd });
+}
+
+/** The lock rule that keeps a shop's invoices for ten years (ADR 0036):
+ *  the PDFs and documents the Worker archives under `invoices/` in the files
+ *  bucket, of a production that issues invoices. */
+export const INVOICE_LOCK_RULE = 'shopctl-invoices';
+export const INVOICE_LOCK_PREFIX = 'invoices/';
+/** Ten years and the leap days they may hold (art. L. 123-22 du Code de commerce). */
+export const INVOICE_LOCK_DAYS = 3653;
+
+/**
+ * A bucket's lock rules, as `{ name, enabled, prefix, days }` — `days` null for
+ * a rule kept indefinitely or until a date. `null` when the account could not
+ * be asked, which is reported as such and never read as "absent".
+ */
+export function lockRules(name, { cwd, jurisdiction }) {
+  const result = wrangler(['r2', 'bucket', 'lock', 'list', name, '-J', jurisdiction], { cwd, allowFailure: true });
+  if (result.status !== 0) return null;
+  return parseLockRules(stripAnsi(`${result.stdout}\n${result.stderr}`));
+}
+
+/** The same `label: value` blocks as the lifecycle listing; the condition
+ *  reads « after N days », « on YYYY-MM-DD » or « indefinitely ». */
+export function parseLockRules(text) {
+  const rules = [];
+  for (const line of String(text).split('\n')) {
+    const match = /^\s*(name|enabled|prefix|condition):\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, field, value] = match;
+    if (field === 'name') {
+      rules.push({ name: value, enabled: true, prefix: '', days: null });
+      continue;
+    }
+    const rule = rules.at(-1);
+    if (!rule) continue;
+    if (field === 'enabled') rule.enabled = value === 'Yes';
+    if (field === 'prefix') rule.prefix = value === '(all prefixes)' ? '' : value;
+    if (field === 'condition') {
+      const days = /after (\d+(?:\.\d+)?) days?/.exec(value);
+      rule.days = days ? Number(days[1]) : null;
+    }
+  }
+  return rules;
+}
+
+/** Adds a lock rule. Never removed by this CLI: loosening a lock is a human's decision. */
+export function addLockRule(bucket, { name, prefix, days }, { cwd, jurisdiction }) {
+  wrangler(
+    ['r2', 'bucket', 'lock', 'add', bucket, name, prefix, '--retention-days', String(days), '-J', jurisdiction, '--force'],
     { cwd },
   );
 }

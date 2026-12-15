@@ -3,7 +3,10 @@ import type { ProductDetailModel, ProductPurchaseModel } from '../../features/st
 import ProductCard from './ProductCard.astro';
 import ProductGallery from '../../features/storefront/controls/ProductGallery.astro';
 import ProductPurchaseForm from '../../features/storefront/controls/ProductPurchaseForm.astro';
+import UnitPriceLine from '../../features/storefront/controls/UnitPriceLine.astro';
+import SalePrice from '../../features/storefront/controls/SalePrice.astro';
 import { t } from '../../features/i18n';
+import { productFields } from './productFields';
 
 /**
  * Atelier — la fiche d'atelier.
@@ -23,6 +26,10 @@ import { t } from '../../features/i18n';
  * LCP de la première vue ; le formulaire possède les noms de champs, les états
  * épuisés et `data-fullpage`, sans lequel « Acheter maintenant » est intercepté
  * par le tiroir du panier au lieu de naviguer.
+ *
+ * `lightbox` (ticket #320) : un objet d'atelier se regarde de près, la trame
+ * d'un lin, le grain d'une planche. Chaque photo s'ouvre en grand, avec les
+ * autres ; sans script, elle s'ouvre seule et Retour ramène à la fiche.
  */
 interface Props {
   model: ProductDetailModel;
@@ -30,6 +37,13 @@ interface Props {
 }
 
 const { model, purchase } = Astro.props;
+
+// La fiche technique (ticket #309) : les champs déclarés dans productFields.ts,
+// dans leur ordre, ceux que le marchand a remplis seulement. Rien ne s'affiche
+// pour un produit qui n'en a aucun.
+const sheet = productFields
+  .map((field) => ({ label: field.label, value: model.fields[field.key] }))
+  .filter((row) => row.value && row.value.text !== '');
 ---
 
 <a href={model.backHref} class="inline-block pt-2 text-[11px] uppercase tracking-[0.18em] text-faint hover:text-brand">
@@ -48,7 +62,7 @@ const { model, purchase } = Astro.props;
 
 <div class="mt-6 grid gap-x-14 gap-y-10 pb-4 lg:grid-cols-12">
   <div class="reveal lg:col-span-7">
-    <ProductGallery images={model.images} hero={model.heroImage} soldOut={model.soldOut} />
+    <ProductGallery images={model.images} hero={model.heroImage} soldOut={model.soldOut} lightbox />
   </div>
 
   <div class="reveal lg:col-span-4 lg:col-start-9" style="animation-delay:90ms">
@@ -85,6 +99,8 @@ const { model, purchase } = Astro.props;
       {model.priceVaries && <span class="text-sm text-faint">{t('product.priceFrom')}</span>}
       {model.formattedPrice}
     </p>
+    <SalePrice price={model} variants={purchase.variants} class="mt-1 text-sm" />
+    <UnitPriceLine model={model} purchase={purchase} class="mt-1 text-sm text-faint" />
 
     {
       /* `data-low-stock` est le contrat, pas la formulation. Reformuler et
@@ -102,6 +118,26 @@ const { model, purchase } = Astro.props;
         <div class="atelier-rule mt-6 pb-6">
           <div class="markdown-content max-w-[38ch] text-[0.95rem]" set:html={model.descriptionHtml} />
         </div>
+      )
+    }
+
+    {
+      sheet.length > 0 && (
+        <section class="atelier-rule mt-6 pb-6" data-product-sheet>
+          <h2 class="text-[11px] uppercase tracking-[0.28em] text-faint">{t('product.fields')}</h2>
+          <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-6 gap-y-3 text-[0.95rem]">
+            {sheet.map((row) => (
+              <>
+                <dt class="pt-[0.2em] text-[11px] uppercase tracking-[0.18em] text-faint">{row.label}</dt>
+                {row.value.html ? (
+                  <dd class="markdown-content" set:html={row.value.html} />
+                ) : (
+                  <dd>{row.value.text}</dd>
+                )}
+              </>
+            ))}
+          </dl>
+        </section>
       )
     }
 

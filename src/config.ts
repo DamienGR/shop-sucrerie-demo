@@ -3,6 +3,9 @@ import { storeOverrides } from './store.config';
 import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE } from './features/i18n/locale.ts';
 import { formatDateTime } from './features/i18n/format.ts';
 import type { ShippingConfig } from './features/shipping/calculator';
+import { DEFAULT_VAT_RATE_BPS, type VatExemption } from './features/legal/vat.ts';
+import { ALCOHOL_BANNER_DEFAULT } from './features/legal/alcohol.ts';
+import { OPEN_AI_POLICY, type AiPolicy } from './features/seo/robots.ts';
 
 /**
  * Site-wide settings SCHEMA + DEFAULTS. This file is upstream-owned: to change
@@ -34,6 +37,20 @@ export interface SiteConfig {
      * + session cookie) AND email configured (to send the link). See README → Accounts.
      */
     accounts: boolean;
+    /**
+     * Relay-point delivery (ADR 0020): the shipping editor offers relay rates,
+     * each naming a Boxtal relay offer, and /checkout lets the shopper pick a
+     * point. Off by default, switched on shop by shop once the core tag
+     * carrying it has been certified. A relay rate is offered at checkout only
+     * while the Boxtal keys are in the vault.
+     *
+     * The `RELAY_POINTS` var (`on`) is the default under a store.config.ts
+     * that does not set it, for a run whose vars are written by hand: `wrangler
+     * dev` with `.dev.vars`, or a test that boots the built Worker. The wrangler
+     * template renders no such var, so a deployed staging rehearses the option
+     * with the build that production will run (plan §13.3, lot 6).
+     */
+    relayPoints: boolean;
   };
   /**
    * Terms of sale, and the consent an order records.
@@ -61,20 +78,73 @@ export interface SiteConfig {
      * One rate for the whole catalogue, not one per product — see ADR 0010.
      * The agency's record of it is `commerce.defaultVatRate` in the client
      * manifest; this is the value the running store computes with, and the two
-     * must agree.
+     * must agree — `npm run config:validate` refuses a shop where they do not.
      *
      * Prices are TTC, so this describes the tax ALREADY INSIDE a price, never a
      * surcharge. 0 disables the split (an order then records no VAT rather than
      * a fabricated one).
      */
     vatRateBps: number;
+    /**
+     * Why the shop charges no VAT at all, or null (ADR 0024). `'franchise'` is
+     * the franchise en base of art. 293 B du CGI: the rate above is then
+     * ignored, every order records a rate and an amount of 0 with the
+     * exemption, and the order page and its e-mails print « TVA non
+     * applicable, art. 293 B du CGI ».
+     *
+     * The manifest's `commerce.vatExemption` is the agency's record of it, as
+     * `commerce.defaultVatRate` is of the rate; `npm run config:validate`
+     * refuses a shop whose manifest and build disagree on either.
+     */
+    vatExemption: VatExemption | null;
+    /**
+     * The shop sells alcohol (ADR 0039): the cart, /checkout and Buy now ask
+     * the buyer to certify being of age and the server refuses without it,
+     * every storefront page prints the health message, and the home and
+     * payment pages the banner of the arrêté du 17 octobre 2016.
+     *
+     * The manifest's `commerce.alcohol` is the agency's record of it;
+     * `npm run config:validate` refuses a shop whose manifest and build
+     * disagree, or whose build has no banner file. The `ALCOHOL` var (`on`)
+     * is the default under a store.config.ts that does not set it, for a test
+     * that boots the built Worker, as `INVOICING` is; the wrangler template
+     * renders no such var.
+     */
+    alcohol: boolean;
+    /** The official banner, a root-relative file of the shop's `public/`. */
+    alcoholBanner: string;
+  };
+  /**
+   * The numbered invoice (ADR 0036): every paid order gets its invoice, issued
+   * and numbered in the batch that records it, and every refund its credit
+   * note. OFF by default, switched on shop by shop by the agency, with the
+   * merchant's accountant: the manifest's `commerce.invoiceStrategy: invoice`
+   * is the agency's record of it, and `npm run config:validate` refuses a shop
+   * whose manifest and build disagree. Not an admin toggle: switching a
+   * shop's invoicing on or off in the middle of a year is its accountant's
+   * decision, read in a pull request.
+   *
+   * Switched on, the module is in service once the seller's identity is
+   * complete in Admin → Réglages → Facturation; until then the shop sells
+   * without invoicing, and every admin screen says so.
+   *
+   * The `INVOICING` var (`on`) is the default under a store.config.ts that
+   * does not set it, for a test that boots the built Worker, as `RELAY_POINTS`
+   * is for relay points. The wrangler template renders no such var: a
+   * deployed shop runs what its store.config.ts says.
+   */
+  invoicing: {
+    enabled: boolean;
   };
   /**
    * Downscale + recompress uploaded product images to WebP on upload via the
-   * Cloudflare Images binding. OFF by default. Free up to 5,000 transforms/mo
-   * (one per uploaded image), then usage-billed — separate from the Workers plan,
-   * works on Workers Free. Transforms in local dev too (miniflare's offline binding
-   * handles width + format; verified). On = smaller images served from R2.
+   * Cloudflare Images binding, which wrangler.template.jsonc declares on every
+   * shop. OFF by default; Admin → Réglages → Général overrides this per
+   * environment. One unique transformation per uploaded image: 5,000 a month on
+   * the Images Free plan, which refuses the next one (the original is then
+   * stored) and bills nothing — separate from the Workers plan. Transforms in
+   * local dev too (miniflare's offline binding handles width + format; verified).
+   * On = smaller images served from R2.
    */
   images: {
     optimizeOnUpload: boolean;
@@ -85,11 +155,15 @@ export interface SiteConfig {
     baseUrl: string;
   };
   /**
-   * Customer-facing order number, derived from the internal id (the id stays the
-   * key; this is just the friendly receipt number). `offset` sets the start;
-   * `step` spaces consecutive orders; `randomStep` adds a deterministic per-order
-   * jitter in [0, randomStep] so the number doesn't read as a raw count. Keep
-   * step > randomStep so numbers stay unique. Security is the random public_id.
+   * LEGACY receipt number, for orders that predate prefixed public IDs only
+   * (ticket #85). An order shows its `ord_` reference (`orderReference()` in
+   * features/orders/number.ts), and every order this core records has one, so
+   * on a shop created by `shopctl new` these values change nothing at all:
+   * "start numbering at 1000" is not something this setting can do. They
+   * stay because an order whose public_id is a bare 0005 hex value keeps the
+   * number its buyer was already given, computed from the internal id:
+   * `offset` sets the start, `step` spaces consecutive orders, `randomStep`
+   * adds a deterministic jitter in [0, randomStep]. Keep step > randomStep.
    */
   orderNumber: {
     offset: number;
@@ -101,15 +175,18 @@ export interface SiteConfig {
    * features/shipping/calculator) — the same engine feeds Stripe Checkout's
    * options AND the own-checkout total used by Lightning, so every rail charges
    * the same shipping. A zone matches by country ('*' = catch-all); `freeOverCents`
-   * adds a $0 option once the subtotal qualifies. Note: Stripe Checkout shows a
+   * adds a $0 option once the subtotal qualifies, and a rate's own `freeOverCents`
+   * prices that rate 0 from then on (ticket #220). Note: Stripe Checkout shows a
    * STATIC option list (no address yet), so it uses the first zone's rates;
    * zone-accurate shipping applies on the own-checkout (Lightning) path.
    */
   shipping: ShippingConfig;
   /**
-   * Discount codes. When enabled, hosted checkout shows a promo-code field. The
-   * codes themselves are created + managed in the Stripe Dashboard
-   * (Products → Coupons → Promotion codes); the applied discount lands on the order.
+   * Discount codes (ADR 0033): the default of Admin → Réglages → « Codes
+   * promo ». When enabled, the cart, Buy now and /checkout show a code field
+   * as soon as one code is switched on in Admin → Codes promo; the code
+   * applies whatever the payment method (Stripe receives its amount as a
+   * one-off coupon) and lands on the order.
    */
   discounts: {
     enabled: boolean;
@@ -188,6 +265,50 @@ export interface SiteConfig {
     /** Store-owner address for a "new order" notification ('' = don't notify). */
     notifyTo: string;
   };
+  /**
+   * The map of a place in a page (a ```carte block, ADR 0029). The shop relays
+   * the tiles from this server, so a visitor's browser never calls it.
+   *
+   * `tileUrl` is a `{z}/{x}/{y}` template, keyless: an API key would be a
+   * credential in a committed file. The default is OpenStreetMap's own server,
+   * whose usage policy the relay follows (operations.osmfoundation.org/policies/tiles):
+   * a User-Agent naming the shop, its caching headers honoured. Another
+   * server takes its own `attribution`, printed on every map.
+   */
+  maps: {
+    tileUrl: string;
+    attribution: { text: string; href: string };
+  };
+  /**
+   * The Admin's footer (ticket #186). `supportEmail` is where its « Vous
+   * rencontrez un problème ou une difficulté ? » writes: whoever supports the
+   * shop. By default the MINSHOP_SUPPORT_EMAIL var, which `shopctl deploy`
+   * passes from the environment that deploys: the agency's address, the same
+   * for its whole fleet and written in no file, this one least of all (a core
+   * that knows one agency cannot be sold to a second). A shop someone else
+   * supports sets its own in store.config.ts. Never in Admin → Réglages: a
+   * merchant asking for help does not get to choose who answers. '' = no link.
+   */
+  admin: {
+    supportEmail: string;
+  };
+  /**
+   * What AI robots may do with the shop (ticket #281): `answerEngines`, the
+   * engines that read it to answer a question and the assistants that fetch a
+   * page for their user; `training`, the crawlers that collect its text and
+   * photos for a model; `agentCheckout`, an agent buying through the JSON
+   * checkout or the MCP endpoint. All three open by default.
+   *
+   * robots.txt and llms.txt follow it (features/seo/robots.ts): a group that
+   * shuts out each family refused, a `Content-Signal` line, and no « For
+   * agents » section in llms.txt when agents may not buy. Build-time, never in
+   * Admin → Réglages: Cloudflare's AI Crawl Control, which only the agency
+   * sets, has to say the same at the door, so the two change together, at a
+   * Deploy (docs/operations/mise-en-ligne.md, section 4). The JSON checkout
+   * stays served whatever this says, since the remote gates buy through it:
+   * `agentCheckout: false` asks robots, it locks no door.
+   */
+  ai: AiPolicy;
 }
 
 /**
@@ -228,21 +349,30 @@ function defaultConfig(): SiteConfig {
     timeZone: env.TIME_ZONE ?? DEFAULT_TIME_ZONE, // setup/admin settings can override this at runtime
     features: {
       accounts: false, // magic-link customer login; needs AUTH_SECRET + email
+      relayPoints: env.RELAY_POINTS === 'on', // relay rates and /checkout's point step; needs the Boxtal keys
     },
     legal: {
       termsSlug: 'conditions-generales-de-vente',
       termsVersion: '1', // bump on every change a customer would have to re-accept
-      vatRateBps: 2000, // 20 % — the French standard rate
+      vatRateBps: DEFAULT_VAT_RATE_BPS, // 20 % — the French standard rate
+      vatExemption: null, // 'franchise' for a seller under art. 293 B du CGI
+      alcohol: env.ALCOHOL === 'on', // ADR 0039: with commerce.alcohol in the manifest
+      alcoholBanner: ALCOHOL_BANNER_DEFAULT, // the official banner, in the shop's public/
+    },
+    invoicing: {
+      enabled: env.INVOICING === 'on', // the numbered invoice (ADR 0036): with invoiceStrategy: invoice in the manifest
     },
     images: {
-      optimizeOnUpload: false, // set true after enabling Transformations (free ≤5k/mo)
+      optimizeOnUpload: false, // the IMAGES binding is declared; a shop opts in here or in Admin
       maxWidth: 1000,
       baseUrl: (env.IMAGE_BASE_URL ?? '').replace(/\/+$/, ''),
     },
+    // Legacy orders only (see SiteConfig.orderNumber): a new order shows its
+    // ord_ reference whatever these say.
     orderNumber: {
-      offset: 1000, // first order shows as #1000
-      step: 1, // 1 = sequential; raise to spread numbers out
-      randomStep: 0, // 0 = none; up to (step - 1) to jitter and obscure the count
+      offset: 1000,
+      step: 1,
+      randomStep: 0,
     },
     shipping: {
       enabled: true,
@@ -260,7 +390,7 @@ function defaultConfig(): SiteConfig {
       ],
     },
     discounts: {
-      enabled: true, // show the promo-code field; create codes in the Stripe Dashboard
+      enabled: true, // show the code field once a code exists in Admin → Codes promo
     },
     tax: {
       enabled: false, // true ONLY after activating Stripe Tax in the Dashboard
@@ -294,6 +424,17 @@ function defaultConfig(): SiteConfig {
       fromName: env.STORE_NAME ?? 'Ma boutique',
       notifyTo: '', // owner "new order" notification — set yours in store.config.ts ('' = off)
     },
+    maps: {
+      tileUrl: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      attribution: {
+        text: 'les contributeurs d’OpenStreetMap',
+        href: 'https://www.openstreetmap.org/copyright',
+      },
+    },
+    admin: {
+      supportEmail: env.MINSHOP_SUPPORT_EMAIL ?? '', // the footer's help link, from the deploy ('' = none)
+    },
+    ai: { ...OPEN_AI_POLICY }, // answer engines, training, agent checkout: all open
   };
 }
 

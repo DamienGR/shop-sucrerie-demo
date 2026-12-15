@@ -9,13 +9,53 @@ import { deflateSync } from 'node:zlib';
 import { dirname, join, resolve } from 'node:path';
 
 import { CsvError, parseCsv, parseCsvRecords, sniffDelimiter } from '../../shopctl/src/catalog/csv.mjs';
-import { COLUMNS, buildCatalogue, parseCount, parsePrice, slugify, templateHeader } from '../../shopctl/src/catalog/contract.mjs';
-import { MAX_BYTES, readCatalogImage, resolveCatalogueImages, sniffType } from '../../shopctl/src/catalog/media.mjs';
-import { planImport } from '../../shopctl/src/catalog/plan.mjs';
+import {
+  COLUMNS,
+  NET_UNITS,
+  buildCatalogue,
+  normalizeTags,
+  parseCount,
+  parseNetQuantity,
+  parsePrice,
+  seoText,
+  slugify,
+  templateHeader,
+} from '../../shopctl/src/catalog/contract.mjs';
+import { MAX_BYTES, readCatalogImage, resolveCatalogueImages, sniffType, stripImageMetadata } from '../../shopctl/src/catalog/media.mjs';
+import { planImport, readFields, serializeFields } from '../../shopctl/src/catalog/plan.mjs';
+import { themeProductFields } from '../../shopctl/src/catalog/themeFields.mjs';
 import { integer, text } from '../../shopctl/src/catalog/sql.mjs';
-import { assertWranglerNamesShop, extractJson, imagesBucket } from '../../shopctl/src/catalog/store.mjs';
+import { assertWranglerNamesShop, extractJson, imagesBucket, putObject } from '../../shopctl/src/catalog/store.mjs';
 import { importsReadme } from '../../shopctl/src/commands/new.mjs';
+import { MEDIA_MOVE_SQL, REFERENCE_MOVE_SQL } from '../../src/features/media/optimize.ts';
+import { stripImageMetadata as storeStripImageMetadata } from '../../src/features/media/metadata.ts';
+import { REAL_IMAGES } from '../helpers/image-bytes.mjs';
+import {
+  JPEG_16X8,
+  PNG_16X8,
+  TELLTALES,
+  WEBP_16X8,
+  brokenImages,
+  containsText,
+  exifOnlyJpeg,
+  jpegOrientation,
+  phoneJpeg,
+  phonePng,
+  phoneWebp,
+} from '../helpers/image-metadata.mjs';
 import { slugify as storeSlugify } from '../../src/features/products/slug.ts';
+import { normalizeTags as storeNormalizeTags } from '../../src/features/products/tags.ts';
+import { seoText as storeSeoText } from '../../src/features/seo/fields.ts';
+import {
+  NET_UNITS as STORE_NET_UNITS,
+  parseNetQuantity as storeParseNetQuantity,
+} from '../../src/features/products/netQuantity.ts';
+import {
+  judgeProductFieldValue as storeJudgeProductFieldValue,
+  readStoredFields as storeReadStoredFields,
+  serializeStoredFields as storeSerializeStoredFields,
+  validProductFields as storeValidProductFields,
+} from '../../src/features/productFields/fields.ts';
 
 const ROOT = new URL('../../', import.meta.url).pathname;
 const WITNESS = resolve(ROOT, 'test/fixtures/clients/pilot-fr/catalogue/catalog.csv');
@@ -34,7 +74,9 @@ vi.setConfig({ testTimeout: 60_000 });
  * lower half of the certified Node line — see test/helpers/catalog-sqlite.mjs.
  */
 function scenario(input) {
-  const result = spawnSync('node', ['--experimental-sqlite', '--no-warnings', RUNNER], {
+  // Type stripping for a scenario with a technical sheet, judged by the
+  // Worker's own src/features/productFields/fields.ts (ticket #309).
+  const result = spawnSync('node', ['--experimental-sqlite', '--experimental-strip-types', '--no-warnings', RUNNER], {
     input: JSON.stringify(input),
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -304,6 +346,72 @@ describe('les images sont jugées sur leurs octets', () => {
     expect(readCatalogImage('a.png', { root: directory }).media.dimensions).toEqual({ width: 64, height: 32 });
     cleanup();
   });
+
+  // Ticket #291: the store keeps a photo without the position a phone wrote
+  // in it. The key stays the hash of the file as received, so a catalogue
+  // imported before the cleaning still recognises its photos.
+  it('envoie la photo sans sa position, sous la clé du fichier reçu', () => {
+    const phone = phoneJpeg({ orientation: 6 });
+    const { directory, cleanup } = catalogue([], { images: { 'telephone.jpg': phone, 'propre.jpg': JPEG_16X8 } });
+    const { media } = readCatalogImage('telephone.jpg', { root: directory });
+    expect(media.key).toBe(readCatalogImage('telephone.jpg', { root: directory }).media.key);
+    expect(media.key).not.toBe(readCatalogImage('propre.jpg', { root: directory }).media.key);
+    for (const word of TELLTALES) expect(containsText(media.bytes, word), word).toBe(false);
+    expect(jpegOrientation(media.bytes)).toBe(6);
+    expect(containsText(media.bytes, 'ICC_PROFILE')).toBe(true);
+    expect(media.size_bytes).toBe(media.bytes.length);
+    expect(media.size_bytes).toBeLessThan(phone.length);
+    expect(media.dimensions).toEqual({ width: 16, height: 8 });
+    cleanup();
+  });
+
+  it('relancé sur une photo de téléphone, l\'import n\'envoie rien', () => {
+    const phone = phoneJpeg();
+    const { file, cleanup } = catalogue([row({ images: 'photos/telephone.jpg' })], { images: { 'photos/telephone.jpg': phone } });
+    try {
+      const result = scenario({ csv: file, runs: 2 });
+      expect(result.runs[0].uploads).toHaveLength(1);
+      expect(result.runs[1].uploads).toHaveLength(0);
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.state.media).toHaveLength(1);
+      expect(result.state.media[0].size_bytes).toBe(stripImageMetadata(phone).bytes.length);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('refuse une photo tronquée ou abîmée plutôt que de l\'envoyer avec sa position', () => {
+    const broken = brokenImages();
+    const names = Object.keys(broken).map((what, n) => [what, `photo-${n}.${what.startsWith('JPEG') ? 'jpg' : what.startsWith('PNG') ? 'png' : 'webp'}`]);
+    const { directory, cleanup } = catalogue([], { images: Object.fromEntries(names.map(([what, name]) => [name, broken[what]])) });
+    for (const [what, name] of names) {
+      expect(readCatalogImage(name, { root: directory }), what).toMatchObject({ ok: false, error: expect.stringMatching(/ne se lit pas jusqu'au bout/) });
+    }
+    cleanup();
+  });
+
+  it('envoie à R2 les octets nettoyés, jamais le fichier du catalogue', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'shopctl-put-'));
+    try {
+      // A wrangler that keeps the file it is handed, and the arguments.
+      mkdirSync(join(directory, 'node_modules/.bin'), { recursive: true });
+      const fake = join(directory, 'node_modules/.bin/wrangler');
+      writeFileSync(
+        fake,
+        `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nfs.copyFileSync(args[args.indexOf('--file') + 1], ${JSON.stringify(join(directory, 'sent'))});\nfs.writeFileSync(${JSON.stringify(join(directory, 'args'))}, JSON.stringify(args));\n`,
+        { mode: 0o755 },
+      );
+      const cleaned = stripImageMetadata(phoneJpeg()).bytes;
+      putObject({ key: 'media/abc.jpg', path: '/catalogue/telephone.jpg', bytes: cleaned, mime_type: 'image/jpeg' }, { cwd: directory, bucket: 'minshop-atelier-images' });
+      expect(Buffer.from(readFileSync(join(directory, 'sent')))).toEqual(Buffer.from(cleaned));
+      const args = JSON.parse(readFileSync(join(directory, 'args'), 'utf8'));
+      expect(args.slice(0, 4)).toEqual(['r2', 'object', 'put', 'minshop-atelier-images/media/abc.jpg']);
+      expect(args).not.toContain('/catalogue/telephone.jpg');
+      expect(() => putObject({ key: 'media/abc.jpg', path: '/catalogue/telephone.jpg', mime_type: 'image/jpeg' }, { cwd: directory, bucket: 'b' })).toThrow(/cleaned bytes/);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Markdown hostile', () => {
@@ -427,6 +535,39 @@ describe('un import réel, contre les migrations du dépôt', () => {
     }
   });
 
+  it('renomme un produit sans abîmer l’index de recherche (migrations 0003 et 0067)', () => {
+    // The date of last change (migration 0067) is written by a trigger that
+    // updates the product again from inside the update that renamed it. The
+    // search index's own trigger used to fire for that nested update too,
+    // before it had seen the new name, and SQLite refused the rename — the
+    // admin's, the import's, any: « database disk image is malformed ».
+    const rename = (name) => ({ sql: "UPDATE products SET name = ? WHERE sku = 'LAMP-01'", params: [name] });
+    const file = catalogue([row({ sku: 'LAMP-01', name: 'Lampe', slug: 'lampe', description: 'Une lampe de chevet.' })]);
+    try {
+      const result = scenario({
+        imports: [
+          { csv: file.file, options: {} },
+          { csv: file.file, options: {}, before: [rename('Renommée après la sauvegarde'), rename('Lampe zigzag')] },
+        ],
+        queries: {
+          integrity: "INSERT INTO products_fts(products_fts) VALUES ('integrity-check')",
+          back: "SELECT rowid FROM products_fts WHERE products_fts MATCH 'lampe'",
+          gone: "SELECT rowid FROM products_fts WHERE products_fts MATCH 'zigzag OR sauvegarde'",
+          dated: "SELECT updated_at FROM products WHERE sku = 'LAMP-01'",
+        },
+      });
+
+      // The import puts the file's name back: a third rename, through the index.
+      expect(result.runs[1].summary).toMatchObject({ productsUpdated: 1 });
+      expect(result.catalogue[0].name).toBe('Lampe');
+      expect(result.queries.back).toHaveLength(1);
+      expect(result.queries.gone).toHaveLength(0);
+      expect(result.queries.dated[0].updated_at).toMatch(/^\d{4}-\d{2}-\d{2} /);
+    } finally {
+      file.cleanup();
+    }
+  });
+
   it('reprend après une interruption et converge sur le même catalogue', () => {
     const complete = scenario({ csv: WITNESS, options: { createCategories: true } });
     // Cut the first run a third of the way through its statements: some rows are
@@ -441,6 +582,102 @@ describe('un import réel, contre les migrations du dépôt', () => {
       .toEqual(complete.catalogue.map((product) => [product.sku, product.price_cents, product.stock, product.images.length]));
     expect(resumed.state.media).toHaveLength(complete.state.media.length);
     expect(resumed.state.products).toHaveLength(20);
+  });
+
+  // Ticket #255: « Optimiser » in Médias moves a photo to a new key and keeps
+  // in `media.source_key` the one this file derives from the original's bytes.
+  // Without that, a re-import would send the heavy original again and rebuild
+  // the gallery, clearing the photo of every variant that pointed at it.
+  it('reconnaît une photo allégée dans Médias, et ne la renvoie pas (ticket #255)', () => {
+    const { products } = read(WITNESS);
+    const keyOf = (sku) => products.find((product) => product.sku === sku).media[0].key;
+    const cabas = keyOf('CAB-LIN');
+    const tee = keyOf('TEE');
+    const lighter = { cabas: 'media/0123456789abcdef0123.webp', tee: 'media/fedcba98765432100123.webp' };
+    // What optimizeStoredMedia() writes, statement for statement.
+    const optimize = (oldKey, newKey) => [
+      { sql: MEDIA_MOVE_SQL, params: [oldKey, newKey, 'image/webp', 41_250, 1000, 667] },
+      ...REFERENCE_MOVE_SQL.map((sql) => ({ sql, params: [oldKey, newKey] })),
+    ];
+    // The same catalogue, the linen tote given a second photo: its gallery is
+    // rebuilt, and must name the lighter file, whose original is gone.
+    const edited = join(dirname(WITNESS), 'catalog.optimized.csv');
+    writeFileSync(
+      edited,
+      readFileSync(WITNESS, 'utf8').replace('maison|textile;photos/cabas-lin.png', 'maison|textile;photos/cabas-lin.png|photos/mug-gres.png'),
+    );
+    try {
+      const result = scenario({
+        imports: [
+          { csv: WITNESS, options: { createCategories: true } },
+          {
+            csv: WITNESS,
+            options: { createCategories: true },
+            before: [
+              // A size of the T-shirt shows its photo, as the admin sets it.
+              {
+                sql: `UPDATE product_variants SET image_id = (SELECT id FROM product_images WHERE image_key = ?1) WHERE sku = 'TEE-M'`,
+                params: [tee],
+              },
+              ...optimize(cabas, lighter.cabas),
+              ...optimize(tee, lighter.tee),
+            ],
+          },
+          { csv: edited, options: { createCategories: true } },
+        ],
+      });
+
+      // The store already holds every photo: nothing to send, nothing to write.
+      expect(result.runs[1].uploads).toHaveLength(0);
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.runs[1].summary).toMatchObject({ productsUnchanged: 20, mediaUploaded: 0, mediaReused: 8 });
+
+      // The third run rebuilds one gallery, from the photos the store holds.
+      expect(result.runs[2].uploads).toHaveLength(0);
+      expect(result.runs[2].summary).toMatchObject({ productsUnchanged: 19, mediaUploaded: 0 });
+      const mug = keyOf('MUG-GRE');
+      expect(result.catalogue.find((product) => product.sku === 'CAB-LIN')).toMatchObject({
+        image_key: lighter.cabas,
+        images: [lighter.cabas, mug],
+      });
+      expect(result.catalogue.find((product) => product.sku === 'NAP-LIN').images).toEqual([lighter.cabas]);
+
+      const shirt = result.catalogue.find((product) => product.sku === 'TEE');
+      expect(shirt.images).toEqual([lighter.tee]);
+      const medium = shirt.variants.find((variant) => variant.sku === 'TEE-M');
+      expect(result.state.productImages.find((image) => image.id === medium.image_id)?.image_key).toBe(lighter.tee);
+
+      expect(result.state.media).toHaveLength(8);
+      expect(result.state.media.find((media) => media.image_key === lighter.cabas)).toMatchObject({ source_key: cabas });
+      expect(result.state.media.some((media) => media.image_key === cabas || media.image_key === tee)).toBe(false);
+    } finally {
+      rmSync(edited, { force: true });
+    }
+  });
+
+  // Ticket #228: the rule of the admin, written a second time in the CLI's
+  // INSERT (nextPositionSql() in src/features/categories/db.ts).
+  it('place une catégorie créée comme l\'admin : en dernier au premier niveau rangé, à sa place alphabétique sinon', () => {
+    const queries = { top: 'SELECT slug, position FROM categories WHERE parent_id IS NULL ORDER BY position, slug' };
+
+    const unranged = scenario({ csv: WITNESS, options: { createCategories: true }, queries });
+    expect(unranged.queries.top.map((category) => category.position)).toEqual([0, 0, 0, 0]);
+
+    const ranged = scenario({
+      seed: [
+        `INSERT INTO categories (name, slug, public_id, position)
+           VALUES ('Zéro déchet', 'zero-dechet', 'cat_k7m2qx8vn1', 1), ('Cadeaux', 'cadeaux', 'cat_k7m2qx8vn2', 2)`,
+      ],
+      csv: WITNESS,
+      options: { createCategories: true },
+      runs: 2,
+      queries,
+    });
+    // Last, in the order the file first names them; the second run adds none.
+    expect(ranged.queries.top.map((category) => [category.slug, category.position])).toEqual([
+      ['zero-dechet', 1], ['cadeaux', 2], ['maison', 3], ['textile', 4], ['papeterie', 5], ['soins', 6],
+    ]);
+    expect(ranged.runs[1].statements).toBe(0);
   });
 
   it('importe cent produits', () => {
@@ -526,6 +763,374 @@ describe('les changements destructifs sont refusés, pas devinés', () => {
   });
 });
 
+describe('les étiquettes que le thème lit (ticket #159)', () => {
+  /** The same row without the `tags` column: a catalogue written before it existed. */
+  function withoutTags(cells) {
+    const kept = COLUMNS.filter((column) => column.name !== 'tags');
+    const header = kept.map((column) => column.name).join(',');
+    const line = row(cells).split(',');
+    const index = COLUMNS.findIndex((column) => column.name === 'tags');
+    // row() quotes the price, so a naive split would cut "19,90" in two: drop
+    // the tags cell by position from the END, where nothing is quoted.
+    const fromEnd = COLUMNS.length - index;
+    line.splice(line.length - fromEnd, 1);
+    return `${header}\n${line.join(',')}\n`;
+  }
+
+  it('normalise la colonne, la vide, et refuse une étiquette sans lettre', () => {
+    const tagged = catalogue([row({ tags: 'Non cousu|Nouveau|non-cousu' })]);
+    expect(read(tagged.file).products[0].tags).toBe('non-cousu,nouveau');
+    tagged.cleanup();
+
+    const empty = catalogue([row({ tags: '' })]);
+    expect(read(empty.file).products[0]).toHaveProperty('tags', null);
+    empty.cleanup();
+
+    const bad = catalogue([row({ tags: 'nouveau|!!!' })]);
+    expect(messages(read(bad.file).issues)).toMatch(/« !!! » n'est pas une étiquette/);
+    bad.cleanup();
+  });
+
+  it('une colonne absente ne dit rien des étiquettes', () => {
+    const { file, cleanup } = catalogue(withoutTags({}));
+    const [product] = read(file).products;
+    expect(product.name).toBe('Cabas');
+    expect(product).not.toHaveProperty('tags');
+    cleanup();
+  });
+
+  it('un fichier sans la colonne garde les étiquettes posées, un fichier qui la vide les retire', () => {
+    const tagged = catalogue([row({ tags: 'Non cousu|Nouveau' })]);
+    const untagged = catalogue(withoutTags({}));
+    const cleared = catalogue([row({ tags: '' })]);
+    try {
+      const result = scenario({
+        imports: [{ csv: tagged.file }, { csv: untagged.file }, { csv: cleared.file }],
+      });
+      expect(result.runs[0].summary.productsCreated).toBe(1);
+      // Without the column there is nothing to compare: the product is unchanged
+      // and no statement runs, so the admin's tags survive a pre-#159 file.
+      expect(result.runs[1].summary).toMatchObject({ productsUpdated: 0, productsUnchanged: 1 });
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.runs[2].summary.productsUpdated).toBe(1);
+      expect(result.catalogue[0].tags).toBeNull();
+
+      const kept = scenario({ imports: [{ csv: tagged.file }, { csv: untagged.file }] });
+      expect(kept.catalogue[0].tags).toBe('non-cousu,nouveau');
+    } finally {
+      tagged.cleanup();
+      untagged.cleanup();
+      cleared.cleanup();
+    }
+  });
+});
+
+describe('le titre et la description pour Google (ticket #216)', () => {
+  /** row()'s row in a file without these columns: a catalogue written before them. */
+  function withoutSeo(overrides = {}) {
+    const kept = COLUMNS.filter((column) => !column.name.startsWith('seo_'));
+    const cells = { ...Object.fromEntries(COLUMNS.map((column) => [column.name, ''])), sku: 'TOTE-01', name: 'Cabas', price: '19,90', stock: '3', weight_grams: '240', ...overrides };
+    const line = kept.map((column) => {
+      const value = cells[column.name] ?? '';
+      return /[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+    });
+    return `${kept.map((column) => column.name).join(',')}\n${line.join(',')}\n`;
+  }
+
+  it('lit les deux colonnes sur une ligne, les vide, et refuse une description trop longue', () => {
+    const written = catalogue([row({ seo_title: ' Cabas en lin\n lavé ', seo_description: 'Un cabas, cousu main.' })]);
+    expect(read(written.file).products[0]).toMatchObject({ seo_title: 'Cabas en lin lavé', seo_description: 'Un cabas, cousu main.' });
+    written.cleanup();
+
+    const empty = catalogue([row({ seo_title: '', seo_description: '' })]);
+    expect(read(empty.file).products[0]).toMatchObject({ seo_title: null, seo_description: null });
+    empty.cleanup();
+
+    // Counted as characters, like the admin: 160 accented letters pass.
+    const atLimit = catalogue([row({ seo_description: 'é'.repeat(160) })]);
+    expect(read(atLimit.file).issues).toEqual([]);
+    atLimit.cleanup();
+
+    const long = catalogue([row({ seo_description: 'é'.repeat(161) })]);
+    const { issues } = read(long.file);
+    expect(issues.map((found) => found.column)).toEqual(['seo_description']);
+    expect(messages(issues)).toMatch(/161 caractères ; 160 au plus/);
+    long.cleanup();
+  });
+
+  it('des colonnes absentes ne disent rien', () => {
+    const { file, cleanup } = catalogue(withoutSeo());
+    const { products, issues } = read(file);
+    expect(issues).toEqual([]);
+    expect(products[0]).not.toHaveProperty('seo_title');
+    expect(products[0]).not.toHaveProperty('seo_description');
+    cleanup();
+  });
+
+  it('un fichier sans elles garde les valeurs saisies, un fichier qui les vide les retire', () => {
+    const written = catalogue([row({ seo_title: 'Cabas en lin lavé', seo_description: 'Un cabas.' })]);
+    const silent = catalogue(withoutSeo());
+    const cleared = catalogue([row({ seo_title: '', seo_description: '' })]);
+    try {
+      const result = scenario({
+        imports: [{ csv: written.file }, { csv: written.file }, { csv: silent.file }, { csv: cleared.file }],
+      });
+      expect(result.runs[0].summary.productsCreated).toBe(1);
+      // Idempotent once written; without the columns, nothing to compare.
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.runs[2].statements).toBe(0);
+      expect(result.runs[3].summary.productsUpdated).toBe(1);
+      expect(result.catalogue[0]).toMatchObject({ seo_title: null, seo_description: null });
+
+      // Written in the admin, then a file that predates the columns.
+      const admin = scenario({
+        seed: [
+          `INSERT INTO products (name, slug, sku, price_cents, currency, stock, active, requires_shipping, seo_title, seo_description, public_id)
+             VALUES ('Cabas', 'cabas', 'TOTE-01', 990, 'eur', 1, 1, 1, 'Écrit dans l''admin', 'Saisie à la main.', 'prod_k7m2qx8vn6')`,
+        ],
+        imports: [{ csv: silent.file }],
+      });
+      expect(admin.runs[0].summary.productsUpdated).toBe(1);
+      expect(admin.catalogue[0]).toMatchObject({
+        price_cents: 1990,
+        seo_title: 'Écrit dans l\'admin',
+        seo_description: 'Saisie à la main.',
+      });
+    } finally {
+      written.cleanup();
+      silent.cleanup();
+      cleared.cleanup();
+    }
+  });
+});
+
+describe('la fiche technique que déclare le thème (ticket #309)', () => {
+  const SHEET = {
+    fields: storeValidProductFields([
+      { key: 'dimensions', label: 'Dimensions', format: 'text', maxLength: 20 },
+      { key: 'allergenes', label: 'Allergènes', format: 'markdown', maxLength: 200 },
+    ]),
+    judge: storeJudgeProductFieldValue,
+  };
+
+  /** A file with the contract's columns and the sheet columns given. */
+  function withSheet(rows, columns = ['field.dimensions', 'field.allergenes']) {
+    const header = [...COLUMNS.map((column) => column.name), ...columns];
+    const quote = (value) => (/[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
+    const lines = rows.map((cells) => {
+      const all = { sku: 'TOTE-01', name: 'Cabas', price: '19,90', stock: '3', weight_grams: '240', ...cells };
+      return header.map((name) => quote(all[name] ?? '')).join(',');
+    });
+    return `${header.join(',')}\n${lines.join('\n')}\n`;
+  }
+
+  const readSheet = (file, productFields = SHEET) =>
+    buildCatalogue(parseCsvRecords(readFileSync(file, 'utf8')), { currency: 'EUR', productFields });
+
+  it('lit une colonne par champ, et une cellule vide retire la valeur', () => {
+    const { file, cleanup } = catalogue(withSheet([{ 'field.dimensions': ' 32 ×\n 24 cm ', 'field.allergenes': '' }]));
+    const { products, issues } = readSheet(file);
+    expect(issues).toEqual([]);
+    expect(products[0].fields).toEqual({ dimensions: '32 × 24 cm', allergenes: null });
+    cleanup();
+  });
+
+  it('un fichier sans colonne de fiche ne dit rien de la fiche', () => {
+    const { file, cleanup } = catalogue([row({})]);
+    expect(read(file).products[0]).not.toHaveProperty('fields');
+    cleanup();
+  });
+
+  it('refuse une colonne que le thème ne déclare pas, en nommant celles qu\'il déclare', () => {
+    const { file, cleanup } = catalogue(withSheet([{}], ['field.dimensions', 'field.cepage']));
+    const { issues } = readSheet(file);
+    expect(issues).toEqual([
+      expect.objectContaining({ column: 'field.cepage', hint: expect.stringMatching(/field\.dimensions, field\.allergenes/) }),
+    ]);
+    // A theme without a sheet: every such column is unknown.
+    expect(readSheet(file, { fields: [], judge: SHEET.judge }).issues.map((found) => found.hint)).toEqual([
+      expect.stringMatching(/ne déclare pas de fiche technique/),
+      expect.stringMatching(/ne déclare pas de fiche technique/),
+    ]);
+    cleanup();
+  });
+
+  it('juge chaque valeur comme l\'administration : sa longueur, pas d\'image en Markdown', () => {
+    const { file, cleanup } = catalogue(
+      withSheet([{ 'field.dimensions': 'x'.repeat(21), 'field.allergenes': '![lait](/images/lait.jpg)' }]),
+    );
+    const { issues } = readSheet(file);
+    expect(issues.map((found) => found.column)).toEqual(['field.dimensions', 'field.allergenes']);
+    expect(messages(issues)).toMatch(/21 caractères pour 20 au plus/);
+    cleanup();
+  });
+
+  it('une colonne de fiche est de portée produit', () => {
+    const { file, cleanup } = catalogue(withSheet([
+      { sku: 'TOTE-S', product: 'TOTE', variant_group: 'Taille', variant: 'S', 'field.dimensions': '30 cm' },
+      { sku: 'TOTE-M', product: 'TOTE', variant: 'M', 'field.dimensions': '40 cm' },
+    ]));
+    expect(messages(readSheet(file).issues)).toMatch(/deux valeurs pour « field\.dimensions »/);
+    cleanup();
+  });
+
+  it('écrit la fiche, s\'en tient là au réimport, et ne touche que les colonnes du fichier', () => {
+    const full = catalogue(withSheet([{ 'field.dimensions': '32 cm', 'field.allergenes': 'Contient du **lait**.' }]));
+    const silent = catalogue([row({ price: '19,90' })]);
+    const one = catalogue(withSheet([{ 'field.dimensions': '40 cm' }], ['field.dimensions']));
+    const cleared = catalogue(withSheet([{ 'field.allergenes': '' }], ['field.allergenes']));
+    try {
+      const result = scenario({
+        productFields: SHEET.fields,
+        imports: [{ csv: full.file }, { csv: full.file }, { csv: silent.file }, { csv: one.file }, { csv: cleared.file }],
+      });
+      expect(result.runs.map((run) => run.issues ?? [])).toEqual([[], [], [], [], []]);
+      expect(result.runs[0].summary.productsCreated).toBe(1);
+      // Idempotent once written; a file without the columns says nothing.
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.runs[2].statements).toBe(0);
+      expect(result.runs[3].summary.productsUpdated).toBe(1);
+      expect(result.runs[4].summary.productsUpdated).toBe(1);
+      // The admin's spelling: keys sorted, an emptied field gone.
+      expect(result.catalogue[0].fields).toBe('{"dimensions":"40 cm"}');
+
+      // Written in the admin, a key the theme has since dropped included: the
+      // file's columns go over it, the rest stays.
+      const admin = scenario({
+        productFields: SHEET.fields,
+        seed: [
+          `INSERT INTO products (name, slug, sku, price_cents, currency, stock, active, requires_shipping, fields, public_id)
+             VALUES ('Cabas', 'cabas', 'TOTE-01', 1990, 'eur', 3, 1, 1, '{"allergenes":"Lait","ancien":"gardé"}', 'prod_k7m2qx8vn6')`,
+        ],
+        imports: [{ csv: one.file }],
+      });
+      expect(admin.catalogue[0].fields).toBe('{"allergenes":"Lait","ancien":"gardé","dimensions":"40 cm"}');
+    } finally {
+      full.cleanup();
+      silent.cleanup();
+      one.cleanup();
+      cleared.cleanup();
+    }
+  });
+
+  // The admin and the import write one spelling, or every re-import of a
+  // sheet saved in the admin reports a change.
+  it('la fiche s\'écrit de la même façon des deux côtés', () => {
+    const corpus = [
+      null, '', '{oops', '[]', '"texte"', '{}', '{"a":""}', '{"b":"2","a":"1"}', '{"a":1,"b":"x"}',
+      '{"Z":"1","a":"2","é":"3","_":"4"}', JSON.stringify({ allergenes: 'Lait\n- œuf', dimensions: '32 cm' }),
+    ];
+    for (const stored of corpus) {
+      expect([stored, [...readFields(stored)]]).toEqual([stored, [...storeReadStoredFields(stored)]]);
+      expect([stored, serializeFields(readFields(stored))]).toEqual([stored, storeSerializeStoredFields(storeReadStoredFields(stored))]);
+    }
+  });
+
+  it('lit la déclaration du thème actif par le module du cœur', () => {
+    const previous = process.env.THEME;
+    process.env.THEME = 'atelier';
+    try {
+      const sheet = themeProductFields(ROOT, [{ key: 'dimensions', value: ' 32 ×  24 cm ' }, { key: 'matieres', value: 'x'.repeat(241) }]);
+      expect(sheet.theme).toBe('atelier');
+      expect(sheet.fields.map((field) => field.key)).toEqual(['dimensions', 'matieres']);
+      expect(sheet.judge({ key: 'dimensions' }, ' 32 ×  24 cm ')).toEqual({ value: '32 × 24 cm' });
+      expect(sheet.judge({ key: 'matieres' }, 'x'.repeat(241))).toHaveProperty('error');
+      process.env.THEME = 'default';
+      expect(themeProductFields(ROOT, []).fields).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.THEME;
+      else process.env.THEME = previous;
+    }
+  });
+});
+
+describe('la quantité nette, d’où la boutique tire le prix au kilo (ticket #310)', () => {
+  /** Rows written by row(), without the two net quantity columns: a pre-#310 file. */
+  function withoutNet(lines) {
+    const kept = COLUMNS.filter((column) => !column.name.startsWith('net_'));
+    const quote = (value) => (/[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
+    const body = lines.map((line) => {
+      const { cells } = parseCsvRecords(`${templateHeader().trim()}\n${line}\n`).rows[0];
+      return kept.map((column) => quote(cells[column.name] ?? '')).join(',');
+    });
+    return `${kept.map((column) => column.name).join(',')}\n${body.join('\n')}\n`;
+  }
+
+  it('lit la paire sur une ligne simple, et sur chaque variante', () => {
+    const simple = catalogue([row({ net_quantity: '190', net_unit: 'g' })]);
+    expect(read(simple.file).products[0]).toMatchObject({ net_quantity: 190, net_unit: 'g' });
+    simple.cleanup();
+
+    const sizes = catalogue([
+      row({ sku: 'CONF-190', product: 'CONF', name: 'Confiture', variant_group: 'Format', variant: '190 g', net_quantity: '190', net_unit: 'g' }),
+      row({ sku: 'CONF-350', product: 'CONF', name: 'Confiture', variant_group: 'Format', variant: '350 g', price: '14,00', net_quantity: '0,35', net_unit: 'KG' }),
+    ]);
+    const [product] = read(sizes.file).products;
+    expect(product).toMatchObject({ net_quantity: null, net_unit: null });
+    expect(product.variants.map((variant) => [variant.net_quantity, variant.net_unit])).toEqual([
+      [190, 'g'],
+      [0.35, 'kg'],
+    ]);
+    sizes.cleanup();
+  });
+
+  it('refuse une quantité sans unité, une unité inconnue, et une unité sans sa colonne', () => {
+    const bad = catalogue([
+      row({ sku: 'A', net_quantity: '190', net_unit: '' }),
+      row({ sku: 'B', net_quantity: '2', net_unit: 'pièce' }),
+      row({ sku: 'C', net_quantity: 'beaucoup', net_unit: 'g' }),
+    ]);
+    const found = messages(read(bad.file).issues);
+    expect(found).toMatch(/la quantité nette « 190 » n'a pas d'unité/);
+    expect(found).toMatch(/« pièce » n'est pas une unité de quantité nette/);
+    expect(found).toMatch(/« beaucoup » n'est pas une quantité nette/);
+    bad.cleanup();
+
+    const header = COLUMNS.filter((column) => column.name !== 'net_quantity').map((column) => column.name);
+    const unitOnly = parseCsvRecords(`${header.join(',')}\nTOTE-01,,Cabas,,,,,"19,90",3,240,g,,,,,,,\n`);
+    expect(messages(buildCatalogue(unitOnly, { currency: 'EUR' }).issues)).toMatch(/« net_unit » sans « net_quantity »/);
+  });
+
+  it('un fichier sans les colonnes garde la quantité posée, un fichier qui la vide la retire', () => {
+    const jar = catalogue([row({ net_quantity: '190', net_unit: 'g' })]);
+    const before = catalogue(withoutNet([row({})]));
+    const cleared = catalogue([row({ net_quantity: '', net_unit: '' })]);
+    try {
+      const result = scenario({ imports: [{ csv: jar.file }, { csv: jar.file }, { csv: before.file }, { csv: cleared.file }] });
+      expect(result.runs[0].summary.productsCreated).toBe(1);
+      // The same file again writes nothing: 190 reads back as 190.
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.runs[2].summary).toMatchObject({ productsUpdated: 0, productsUnchanged: 1 });
+      expect(result.runs[3].summary.productsUpdated).toBe(1);
+      expect(result.catalogue[0]).toMatchObject({ net_quantity: null, net_unit: null });
+
+      const kept = scenario({ imports: [{ csv: jar.file }, { csv: before.file }] });
+      expect(kept.catalogue[0]).toMatchObject({ net_quantity: 190, net_unit: 'g' });
+    } finally {
+      jar.cleanup();
+      before.cleanup();
+      cleared.cleanup();
+    }
+  });
+
+  it('écrit la paire de chaque variante, et ne la récrit pas', () => {
+    const sizes = catalogue([
+      row({ sku: 'CONF-190', product: 'CONF', name: 'Confiture', variant_group: 'Format', variant: '190 g', net_quantity: '190', net_unit: 'g' }),
+      row({ sku: 'CONF-350', product: 'CONF', name: 'Confiture', variant_group: 'Format', variant: '350 g', price: '14,00', net_quantity: '350', net_unit: 'g' }),
+    ]);
+    try {
+      const result = scenario({ imports: [{ csv: sizes.file }, { csv: sizes.file }] });
+      expect(result.runs[1].statements).toBe(0);
+      expect(result.catalogue[0].variants.map((variant) => [variant.sku, variant.net_quantity, variant.net_unit])).toEqual([
+        ['CONF-190', 190, 'g'],
+        ['CONF-350', 350, 'g'],
+      ]);
+    } finally {
+      sizes.cleanup();
+    }
+  });
+});
+
 describe('les règles partagées avec le cœur ne dérivent pas', () => {
   // Two copies of one pure rule exist on purpose (a Worker bundle and a
   // build-free CLI). Pinning them against a shared corpus is what turns a
@@ -535,8 +1140,86 @@ describe('les règles partagées avec le cœur ne dérivent pas', () => {
     'a'.repeat(120), '---', '   ', 'Größe M', '100 % coton', 'Été/Hiver', 'œuf & cie', 'Ⅳ chiffres romains',
   ];
 
+  // A net quantity typed in the admin and the same one imported must be one
+  // pair, refused for one reason (ticket #310).
+  it('la quantité nette est lue de la même façon des deux côtés', () => {
+    const pairs = [
+      ['190', 'g'], ['0,75', 'l'], ['1.5', 'KG'], ['1 000', 'ml'], ['1 000', 'cl'], ['', 'g'], ['  ', ''],
+      ['0', 'g'], ['-5', 'g'], ['abc', 'g'], ['1,2,3', 'g'], ['.5', 'g'], ['0,1255', 'kg'], ['0,1250', 'kg'],
+      ['100000', 'g'], ['100001', 'g'], ['190', ''], ['2', 'pièce'], ['2', ' L '], ['3e2', 'g'],
+    ];
+    for (const [quantity, unit] of pairs) {
+      expect([quantity, unit, parseNetQuantity(quantity, unit)]).toEqual([quantity, unit, storeParseNetQuantity(quantity, unit)]);
+    }
+    expect(NET_UNITS).toEqual([...STORE_NET_UNITS]);
+  });
+
   it('slugify est le même des deux côtés', () => {
     for (const input of CORPUS) expect([input, slugify(input)]).toEqual([input, storeSlugify(input)]);
+  });
+
+  // A tag typed in the admin and the same tag imported must be one string, or a
+  // theme matching `non-cousu` sees one product and misses the other (#159).
+  // The messages differ on purpose (an operator's report, a merchant's form),
+  // so what is pinned is the tags kept, and whether the list was refused.
+  it('les étiquettes sont normalisées de la même façon des deux côtés', () => {
+    const lists = [
+      ...CORPUS.map((input) => [input]),
+      ['Non cousu', 'non-cousu', 'NON COUSU', 'Nouveau'],
+      ['Pièce unique', ' ', '', 'Été'],
+      ['a'.repeat(40)], ['a'.repeat(41)], ['!!!'],
+      Array.from({ length: 20 }, (_, n) => `t${n}`),
+      Array.from({ length: 21 }, (_, n) => `t${n}`),
+      Array.from({ length: 25 }, () => 'même'),
+    ];
+    const shape = (result) => ('error' in result ? { refused: true } : { tags: result.tags });
+    for (const list of lists) {
+      expect([list, shape(normalizeTags(list))]).toEqual([list, shape(storeNormalizeTags(list))]);
+    }
+  });
+
+  // A title written in the admin and the same title imported must be one
+  // string, or every re-import of the file reports a change (#216).
+  it('le texte pour Google est plié de la même façon des deux côtés', () => {
+    const texts = [
+      ...CORPUS, '', 'a\n\nb', '\t Titre  \r\n long ', 'a\u00a0b', 'é'.repeat(161),
+      'Une question\u202f? Écrivez-moi', '«\u00a0Lin lavé\u00a0»', 'Prix\u2007: 12\u00a0€',
+      ' \u00a0Titre\u202f:\r\n\tlong\u00a0', 'a \u00a0 b',
+    ];
+    for (const input of texts) expect([input, seoText(input)]).toEqual([input, storeSeoText(input)]);
+  });
+
+  // Ticket #291: the photo the admin stores and the photo the import sends are
+  // one file, byte for byte, or the same photo is two objects and a re-import
+  // sees a change.
+  it('une photo est débarrassée de ses métadonnées de la même façon des deux côtés', () => {
+    const corpus = {
+      ...Object.fromEntries(Object.entries(REAL_IMAGES).map(([type, bytes]) => [`1×1 ${type}`, bytes])),
+      'JPEG 16×8': JPEG_16X8,
+      'PNG 16×8': PNG_16X8,
+      'WebP 16×8': WEBP_16X8,
+      'JPEG de téléphone': phoneJpeg(),
+      'JPEG de téléphone, déjà nettoyé': storeStripImageMetadata(phoneJpeg()).bytes,
+      'JPEG droit': phoneJpeg({ orientation: 1 }),
+      'JPEG sans position': phoneJpeg({ gps: false }),
+      'JPEG, Exif gros-boutiste': exifOnlyJpeg({ orientation: 8, little: false }),
+      'PNG de téléphone': phonePng(),
+      'WebP de téléphone': phoneWebp(),
+      ...brokenImages(),
+    };
+    const shape = (result) => (result ? { changed: result.changed, location: result.location, bytes: Buffer.from(result.bytes).toString('base64') } : null);
+    for (const [what, bytes] of Object.entries(corpus)) {
+      expect([what, shape(stripImageMetadata(bytes))]).toEqual([what, shape(storeStripImageMetadata(bytes))]);
+    }
+  });
+
+  // Two copies that agree can still be wrong together: before #218 both folded
+  // the no-break spaces into ordinary ones, and a file typed the French way was
+  // imported without them.
+  it('le texte pour Google garde ses espaces insécables', () => {
+    const typed = 'Cabas «\u00a0Lin\u00a0»\u202f: cousu main\u00a0!';
+    expect(seoText(`  ${typed}\r\n`)).toBe(typed);
+    expect(seoText('Prix\u2007: 12\u00a0€')).toBe('Prix\u2007: 12\u00a0€');
   });
 });
 
@@ -559,6 +1242,21 @@ describe('l\'import refuse d\'écrire dans une autre boutique', () => {
     cleanup();
   });
 
+  // Le remède d'un import distant est `provision`, pas `prepare-client` : ce
+  // dernier rend les bons noms autour d'un identifiant de base factice, le
+  // contrôle passe, et wrangler échoue sur une base qui n'existe pas
+  // (répétition de l'étape 7 de la certification).
+  it('envoie un import distant vers provision, qui rend l\'identifiant réel', () => {
+    const { directory, cleanup } = catalogue([]);
+    writeFileSync(join(directory, 'wrangler.jsonc'), '{ "name": "minshop-autre-staging" }');
+    const remote = () => assertWranglerNamesShop(directory, 'minshop-atelier-staging-images', { remote: true, env: 'staging' });
+    expect(remote).toThrow(expect.objectContaining({ hint: expect.stringMatching(/shopctl -- provision --env staging/) }));
+    expect(remote).toThrow(expect.objectContaining({ hint: expect.not.stringMatching(/prepare-client/) }));
+    const local = () => assertWranglerNamesShop(directory, 'minshop-atelier-images');
+    expect(local).toThrow(expect.objectContaining({ hint: expect.stringMatching(/prepare-client\.mjs <slug>`/) }));
+    cleanup();
+  });
+
   it('refuse un arbre sans wrangler.jsonc du tout', () => {
     const { directory, cleanup } = catalogue([]);
     expect(() => assertWranglerNamesShop(directory, 'minshop-atelier-images')).toThrow(/pas de wrangler\.jsonc/);
@@ -572,10 +1270,13 @@ describe('le contrat est documenté là où le commerçant le remplit', () => {
     // A column the merchant's own documentation never mentions is a column
     // filled by guesswork, and the guess is discovered at the import.
     for (const column of COLUMNS) expect(readme).toContain(`\`${column.name}\``);
+    // The technical sheet's columns are the theme's (ticket #309): one row
+    // for the family.
+    expect(readme).toContain('`field.<clé>`');
     // The table stays a table: `|` is this contract's list separator AND the
     // cell separator, so the descriptions that contain one must escape it.
     const rows = readme.split('\n').filter((line) => line.startsWith('| `'));
-    expect(rows).toHaveLength(COLUMNS.length);
+    expect(rows).toHaveLength(COLUMNS.length + 1);
     for (const line of rows) expect(line.split(/(?<!\\)\|/)).toHaveLength(5);
   });
 });

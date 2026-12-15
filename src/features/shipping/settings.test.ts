@@ -11,6 +11,7 @@ import {
   parseRuntimeShippingConfig,
   parseShippingForm,
   serializeRuntimeShippingConfig,
+  shippingSchemaFor,
   validateBuildTimeShipping,
   validateShippingDocument,
   type RuntimeShippingConfig,
@@ -343,6 +344,43 @@ describe('validateShippingDocument', () => {
     });
     expect(messages(bad)).toContain('Indiquez un prix.');
   });
+  it('accepts a relay rate priced like a home rate, and checks its offer’s shape', () => {
+    const relay = (pricing: unknown) =>
+      doc({
+        zones: [
+          {
+            ...doc().zones[0]!,
+            rates: [{ label: 'Mondial Relay', pricing: pricing as RuntimeShippingConfig['zones'][number]['rates'][number]['pricing'] }],
+          },
+        ],
+      });
+    const flat = { type: 'flat', amountCents: 390 };
+    expect(validateShippingDocument(relay({ type: 'relay', offer: 'MONR-CpourToi', price: flat }))).toEqual([]);
+    expect(
+      validateShippingDocument(
+        relay({ type: 'relay', offer: 'CHRP-ChronoRelais', price: { type: 'weight', bands: [{ upToGrams: null, amountCents: 590 }] } }),
+      ),
+    ).toEqual([]);
+    // A code this core does not list is still well formed: checkout drops it.
+    expect(validateShippingDocument(relay({ type: 'relay', offer: 'ABCD-Retired', price: flat }))).toEqual([]);
+    expect(messages(relay({ type: 'relay', offer: 'MONRCpourToi', price: flat }))).toContain(
+      'Choisissez une offre de point relais.',
+    );
+    expect(messages(relay({ type: 'relay', offer: 'MONR-CpourToi', price: { type: 'pickup', amountCents: 0 } }))).toContain(
+      'Choisissez un mode de tarification.',
+    );
+    expect(messages(relay({ type: 'relay', offer: 'MONR-CpourToi', price: { type: 'flat', amountCents: -1 } }))).toContain(
+      'Indiquez un prix.',
+    );
+  });
+  it('reads a document an older core saved, and refuses one from a newer core', () => {
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(doc({ schema: 3 }))).status).toBe('valid');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(doc({ schema: 4 }))).status).toBe('valid');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(doc({ schema: 5 }))).status).toBe('valid');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(doc({ schema: 6 }))).status).toBe('valid');
+    expect(SHIPPING_SCHEMA_VERSION).toBe(7);
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(doc({ schema: 8 }))).status).toBe('invalid');
+  });
   it('requires at least one band on a weight rate', () => {
     const empty = doc({
       zones: [
@@ -353,6 +391,256 @@ describe('validateShippingDocument', () => {
       ],
     });
     expect(messages(empty)).toContain('Ajoutez au moins une tranche de poids.');
+  });
+});
+
+describe('a rate offered from a threshold (ticket #220)', () => {
+  const offered = (freeOverCents: unknown, pricing: RuntimeShippingConfig['zones'][number]['rates'][number]['pricing'] = {
+    type: 'relay',
+    offer: 'MONR-CpourToi',
+    price: { type: 'flat', amountCents: 390 },
+  }) =>
+    doc({
+      zones: [
+        {
+          name: 'France',
+          countries: ['FR'],
+          rates: [
+            { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+            { label: 'Mondial Relay', pricing, freeOverCents: freeOverCents as number },
+          ],
+          freeOverCents: null,
+        },
+      ],
+    });
+  const messages = (d: RuntimeShippingConfig) => validateShippingDocument(d).map((e) => e.message);
+
+  it('is written as version 5, and only then', () => {
+    expect(shippingSchemaFor(offered(6000))).toBe(5);
+    // Without one, the document reads the same under v4: a rollback keeps it.
+    expect(shippingSchemaFor(offered(null))).toBe(4);
+    expect(shippingSchemaFor(doc())).toBe(4);
+  });
+
+  it('reads back whole from a version 5 document', () => {
+    const parsed = parseRuntimeShippingConfig(serializeRuntimeShippingConfig(offered(6000)));
+    expect(parsed.status).toBe('valid');
+    if (parsed.status === 'valid') expect(parsed.config.zones[0]!.rates[1]!.freeOverCents).toBe(6000);
+  });
+
+  it('is refused in an older document, which a rollback would read without it', () => {
+    const parsed = parseRuntimeShippingConfig(serializeRuntimeShippingConfig({ ...offered(6000), schema: 4 }));
+    expect(parsed.status).toBe('invalid');
+    if (parsed.status === 'invalid') expect(parsed.error).toBe('La configuration de livraison contient un tarif mal formé.');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(offered('60'))).status).toBe('invalid');
+  });
+
+  it('must be an amount above zero', () => {
+    expect(messages(offered(6000))).toEqual([]);
+    expect(messages(offered(0))).toContain('Indiquez un montant supérieur à zéro.');
+    expect(messages(offered(-100))).toContain('Indiquez un montant supérieur à zéro.');
+    expect(messages(offered(12.5))).toContain('Indiquez un montant supérieur à zéro.');
+  });
+
+  it('never stands on a pickup rate', () => {
+    expect(messages(offered(6000, { type: 'pickup', amountCents: 200 }))).toEqual([
+      'Un retrait sur place ne s’offre pas dès un montant\u202f: indiquez ses frais, 0 pour gratuit.',
+    ]);
+  });
+
+  it('adds no option to the five a zone may resolve', () => {
+    const five = doc({
+      zones: [
+        {
+          name: 'France',
+          countries: ['FR'],
+          rates: ['A', 'B', 'C', 'D', 'E'].map((label) => ({
+            label,
+            pricing: { type: 'flat' as const, amountCents: 500 },
+            freeOverCents: 3000,
+          })),
+          freeOverCents: null,
+        },
+      ],
+    });
+    expect(messages(five)).toEqual([]);
+  });
+
+  it('is checked in build-time configuration like in a saved one', () => {
+    const buildTimeOffer: ShippingConfig = {
+      enabled: true,
+      zones: [
+        {
+          countries: ['FR'],
+          rates: [{ label: 'Retrait', pricing: { type: 'pickup', amountCents: 0 }, freeOverCents: 3000 }],
+          freeOverCents: null,
+        },
+      ],
+    };
+    expect(validateBuildTimeShipping(buildTimeOffer)).toBe(
+      'Un retrait sur place ne s’offre pas dès un montant\u202f: indiquez ses frais, 0 pour gratuit.',
+    );
+  });
+
+  it('round-trips through the editor', () => {
+    const [, rate] = documentToForm(offered(6000), 'eur', 'g', formatWeightValue).zones[0]!.rates;
+    expect(rate).toMatchObject({ mode: 'relay', amountValue: '3.9', freeOverValue: '60' });
+    const [home] = documentToForm(offered(6000), 'eur', 'g', formatWeightValue).zones[0]!.rates;
+    expect(home!.freeOverValue).toBe('');
+  });
+
+  it('is parsed from « Offert dès » on a delivery rate, and dropped from a pickup', () => {
+    const form = (mode: string, freeOver: string) =>
+      new TestForm()
+        .set('enabled', '1')
+        .set('revision', '1')
+        .set('zone_order', 'z_a')
+        .set('zone[z_a][name]', 'France')
+        .set('zone[z_a][countries][]', 'FR')
+        .set('zone[z_a][rate_order]', 'r_1')
+        .set('zone[z_a][rate][r_1][label]', 'Mondial Relay')
+        .set('zone[z_a][rate][r_1][mode]', mode)
+        .set('zone[z_a][rate][r_1][relay_offer]', 'MONR-CpourToi')
+        .set('zone[z_a][rate][r_1][relay_pricing]', 'flat')
+        .set('zone[z_a][rate][r_1][amount]', '3.90')
+        .set('zone[z_a][rate][r_1][free_over]', freeOver);
+    const options = { currency: 'eur', unit: 'g' as const, relayOffers: ['MONR-CpourToi'] };
+
+    const relay = parseShippingForm(form('relay', '60'), options);
+    expect(relay.errors).toEqual([]);
+    expect(relay.document.zones[0]!.rates[0]).toEqual({
+      label: 'Mondial Relay',
+      pricing: { type: 'relay', offer: 'MONR-CpourToi', price: { type: 'flat', amountCents: 390 } },
+      freeOverCents: 6000,
+    });
+    expect(relay.model.zones[0]!.rates[0]!.freeOverValue).toBe('60');
+
+    // Blank: never offered, and nothing written — the document stays a v4 one.
+    const blank = parseShippingForm(form('relay', ''), options);
+    expect(blank.document.zones[0]!.rates[0]).not.toHaveProperty('freeOverCents');
+
+    const pickup = parseShippingForm(form('pickup', '60'), options);
+    expect(pickup.errors).toEqual([]);
+    expect(pickup.document.zones[0]!.rates[0]).not.toHaveProperty('freeOverCents');
+
+    for (const typed of ['0', '-5', 'beaucoup']) {
+      const refused = parseShippingForm(form('flat', typed), options);
+      expect(refused.errors.filter((e) => e.field === 'freeOver').map((e) => [e.rateIndex, e.message])).toEqual([
+        [0, 'Indiquez un montant supérieur à zéro.'],
+      ]);
+    }
+  });
+});
+
+describe('a rate’s instructions for the buyer (ticket #237)', () => {
+  const said = (instructions: unknown, over: Partial<RuntimeShippingConfig['zones'][number]['rates'][number]> = {}) =>
+    doc({
+      zones: [
+        {
+          name: 'France',
+          countries: ['FR'],
+          rates: [
+            { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+            {
+              label: 'Retrait à l’atelier',
+              pricing: { type: 'pickup', amountCents: 0 },
+              instructions: instructions as string,
+              ...over,
+            },
+          ],
+          freeOverCents: null,
+        },
+      ],
+    });
+  const messages = (d: RuntimeShippingConfig) => validateShippingDocument(d).map((e) => e.message);
+  const TEXT = '12 rue des Lilas, Rennes.\n\n- le mercredi, 14 h – 18 h\n- sinon, [écrivez-nous](/pages/contact)';
+
+  it('is written as version 6, and only then', () => {
+    expect(shippingSchemaFor(said(TEXT))).toBe(6);
+    expect(shippingSchemaFor(said(TEXT, { pricing: { type: 'flat', amountCents: 500 }, freeOverCents: 6000 }))).toBe(6);
+    // Without any, a shop's document stays the one an older core reads.
+    expect(shippingSchemaFor(said(null))).toBe(4);
+    expect(shippingSchemaFor(said(undefined, { pricing: { type: 'flat', amountCents: 500 }, freeOverCents: 6000 }))).toBe(5);
+  });
+
+  it('reads back whole from a version 6 document, and reaches the calculator', () => {
+    const parsed = parseRuntimeShippingConfig(serializeRuntimeShippingConfig(said(TEXT)));
+    expect(parsed.status).toBe('valid');
+    if (parsed.status !== 'valid') return;
+    expect(parsed.config.zones[0]!.rates[1]!.instructions).toBe(TEXT);
+    expect(parsed.config.zones[0]!.rates[0]).not.toHaveProperty('instructions');
+    const { config } = effectiveShippingConfig(buildTime, parsed, null);
+    expect(config.zones[0]!.rates[1]).toMatchObject({ instructions: TEXT });
+  });
+
+  it('is refused in an older document, which a rollback would read without it', () => {
+    const parsed = parseRuntimeShippingConfig(serializeRuntimeShippingConfig({ ...said(TEXT), schema: 5 }));
+    expect(parsed.status).toBe('invalid');
+    if (parsed.status === 'invalid') expect(parsed.error).toBe('La configuration de livraison contient un tarif mal formé.');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(said(42))).status).toBe('invalid');
+  });
+
+  it('stands on any mode, at most 500 characters, without an image', () => {
+    expect(messages(said(TEXT))).toEqual([]);
+    expect(messages(said(TEXT, { pricing: { type: 'flat', amountCents: 500 } }))).toEqual([]);
+    expect(messages(said('x'.repeat(500)))).toEqual([]);
+    expect(messages(said('x'.repeat(501)))).toEqual(['Les instructions ne doivent pas dépasser 500 caractères.']);
+    expect(messages(said('Voici l’atelier :\n\n![la porte](/images/porte.jpg)'))).toEqual([
+      'Les instructions ne prennent pas d’image\u202f: décrivez le lieu, ou mettez un lien vers une page qui le montre.',
+    ]);
+    // Raw HTML is text, not an image: the page renders it escaped.
+    expect(messages(said('<img src="/images/porte.jpg">'))).toEqual([]);
+  });
+
+  it('is checked in build-time configuration like in a saved one', () => {
+    const buildTimeSaid: ShippingConfig = {
+      enabled: true,
+      zones: [
+        {
+          countries: ['FR'],
+          rates: [{ label: 'Retrait', pricing: { type: 'pickup', amountCents: 0 }, instructions: '![x](/x.png)' }],
+          freeOverCents: null,
+        },
+      ],
+    };
+    expect(validateBuildTimeShipping(buildTimeSaid)).toBe(
+      'Les instructions ne prennent pas d’image\u202f: décrivez le lieu, ou mettez un lien vers une page qui le montre.',
+    );
+  });
+
+  it('round-trips through the editor, trimmed, with Windows line ends folded', () => {
+    expect(documentToForm(said(TEXT), 'eur', 'g', formatWeightValue).zones[0]!.rates.map((r) => r.instructionsValue)).toEqual([
+      '',
+      TEXT,
+    ]);
+    const form = (instructions: string) =>
+      new TestForm()
+        .set('enabled', '1')
+        .set('revision', '1')
+        .set('zone_order', 'z_a')
+        .set('zone[z_a][name]', 'France')
+        .set('zone[z_a][countries][]', 'FR')
+        .set('zone[z_a][rate_order]', 'r_1')
+        .set('zone[z_a][rate][r_1][label]', 'Retrait à l’atelier')
+        .set('zone[z_a][rate][r_1][mode]', 'pickup')
+        .set('zone[z_a][rate][r_1][amount]', '0')
+        .set('zone[z_a][rate][r_1][instructions]', instructions);
+    const options = { currency: 'eur', unit: 'g' as const };
+
+    const parsed = parseShippingForm(form('  12 rue des Lilas\r\nle mercredi  \r\n'), options);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.document.zones[0]!.rates[0]).toMatchObject({ instructions: '12 rue des Lilas\nle mercredi' });
+    expect(shippingSchemaFor(parsed.document)).toBe(6);
+
+    // Blank: nothing written, and the document stays the one it was.
+    const blank = parseShippingForm(form('   \r\n '), options);
+    expect(blank.document.zones[0]!.rates[0]).not.toHaveProperty('instructions');
+    expect(shippingSchemaFor(blank.document)).toBe(4);
+
+    // Refused text is kept in the field for the merchant to correct.
+    const refused = parseShippingForm(form('x'.repeat(501)), options);
+    expect(refused.errors.map((e) => [e.field, e.rateIndex])).toEqual([['instructions', 0]]);
+    expect(refused.model.zones[0]!.rates[0]!.instructionsValue).toBe('x'.repeat(501));
   });
 });
 
@@ -499,6 +787,77 @@ describe('parseShippingForm', () => {
     expect(errors).toEqual([]);
     expect(document.zones[0]!.rates[0]!.pricing).toEqual({ type: 'pickup', amountCents: 0 });
   });
+  it('parses a relay rate from the editor, flat or by weight, on an offer it can buy', () => {
+    const relayForm = (pricing: 'flat' | 'weight', offer = 'MONR-CpourToi') =>
+      new TestForm()
+        .set('enabled', '1')
+        .set('revision', '1')
+        .set('zone_order', 'z_a')
+        .set('zone[z_a][name]', 'France')
+        .set('zone[z_a][countries][]', 'FR')
+        .set('zone[z_a][rate_order]', 'r_1')
+        .set('zone[z_a][rate][r_1][label]', 'Point relais')
+        .set('zone[z_a][rate][r_1][mode]', 'relay')
+        .set('zone[z_a][rate][r_1][relay_offer]', offer)
+        .set('zone[z_a][rate][r_1][relay_pricing]', pricing)
+        .set('zone[z_a][rate][r_1][amount]', '3.90')
+        .set('zone[z_a][rate][r_1][band_order]', 'b_1')
+        .set('zone[z_a][rate][r_1][band][b_1][no_max]', '1')
+        .set('zone[z_a][rate][r_1][band][b_1][amount]', '4.90');
+    const options = { currency: 'eur', unit: 'g' as const, relayOffers: ['MONR-CpourToi'] };
+
+    const flat = parseShippingForm(relayForm('flat'), options);
+    expect(flat.errors).toEqual([]);
+    expect(flat.document.zones[0]!.rates[0]!.pricing).toEqual({
+      type: 'relay',
+      offer: 'MONR-CpourToi',
+      price: { type: 'flat', amountCents: 390 },
+    });
+    expect(flat.model.zones[0]!.rates[0]).toMatchObject({ mode: 'relay', relayOffer: 'MONR-CpourToi', relayPricing: 'flat' });
+
+    const weight = parseShippingForm(relayForm('weight'), options);
+    expect(weight.errors).toEqual([]);
+    expect(weight.document.zones[0]!.rates[0]!.pricing).toEqual({
+      type: 'relay',
+      offer: 'MONR-CpourToi',
+      price: { type: 'weight', bands: [{ upToGrams: null, amountCents: 490 }] },
+    });
+
+    // An offer outside the catalogue is refused on save, once; a blank one too.
+    for (const offer of ['UPSE-StandardAP', '']) {
+      const refused = parseShippingForm(relayForm('flat', offer), options);
+      expect(refused.errors.filter((e) => e.field === 'offer').map((e) => e.message)).toEqual([
+        'Choisissez une offre de point relais.',
+      ]);
+    }
+  });
+  it('round-trips a relay rate through the editor model', () => {
+    const relayDoc = doc({
+      zones: [
+        {
+          ...doc().zones[0]!,
+          rates: [
+            {
+              label: 'Chrono Relais',
+              pricing: {
+                type: 'relay',
+                offer: 'CHRP-ChronoRelais',
+                price: { type: 'weight', bands: [{ upToGrams: 1000, amountCents: 590 }] },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const [rate] = documentToForm(relayDoc, 'eur', 'g', formatWeightValue).zones[0]!.rates;
+    expect(rate).toMatchObject({
+      mode: 'relay',
+      relayOffer: 'CHRP-ChronoRelais',
+      relayPricing: 'weight',
+      amountValue: '',
+      bands: [{ upToValue: '1000', noMax: false, amountValue: '5.9' }],
+    });
+  });
   it('scales amounts by the currency, not by a hardcoded 100', () => {
     const { document } = parseShippingForm(submitted(), { currency: 'jpy', unit: 'g' });
     expect(document.zones[0]!.rates[0]!.pricing).toEqual({ type: 'flat', amountCents: 6 });
@@ -527,5 +886,122 @@ describe('fingerprintRawConfig', () => {
     expect(await fingerprintRawConfig('{ broken')).toBe(a);
     expect(await fingerprintRawConfig('{ broken ')).not.toBe(a);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('a rate limited to postal codes (ticket #317)', () => {
+  type Rate = RuntimeShippingConfig['zones'][number]['rates'][number];
+  const local = (postalCodes: unknown, over: Partial<Rate> = {}) =>
+    doc({
+      zones: [
+        {
+          name: 'France',
+          countries: ['FR'],
+          rates: [
+            { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+            {
+              label: 'Livraison à Figeac',
+              pricing: { type: 'flat', amountCents: 500 },
+              postalCodes: postalCodes as string[],
+              ...over,
+            },
+          ],
+          freeOverCents: null,
+        },
+      ],
+    });
+  const messages = (d: RuntimeShippingConfig) => validateShippingDocument(d).map((e) => e.message);
+
+  it('is written as version 7, and only then', () => {
+    expect(shippingSchemaFor(local(['46', '12700']))).toBe(7);
+    expect(shippingSchemaFor(local(['46'], { instructions: 'Le mardi.' }))).toBe(7);
+    expect(shippingSchemaFor(local(null))).toBe(4);
+    expect(shippingSchemaFor(local([]))).toBe(4);
+    expect(shippingSchemaFor(local(null, { instructions: 'Le mardi.' }))).toBe(6);
+  });
+
+  it('reads back whole from a version 7 document, and reaches the calculator', () => {
+    const parsed = parseRuntimeShippingConfig(serializeRuntimeShippingConfig(local(['46', '12700'])));
+    expect(parsed.status).toBe('valid');
+    if (parsed.status !== 'valid') return;
+    expect(parsed.config.zones[0]!.rates[1]!.postalCodes).toEqual(['46', '12700']);
+    expect(parsed.config.zones[0]!.rates[0]).not.toHaveProperty('postalCodes');
+    const { config } = effectiveShippingConfig(buildTime, parsed, null);
+    expect(config.zones[0]!.rates[1]).toMatchObject({ postalCodes: ['46', '12700'] });
+  });
+
+  it('is refused in an older document, which a rollback would offer to the whole zone', () => {
+    const older = parseRuntimeShippingConfig(serializeRuntimeShippingConfig({ ...local(['46']), schema: 6 }));
+    expect(older.status).toBe('invalid');
+    if (older.status === 'invalid') expect(older.error).toBe('La configuration de livraison contient un tarif mal formé.');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(local('46'))).status).toBe('invalid');
+    expect(parseRuntimeShippingConfig(serializeRuntimeShippingConfig(local(['46 100']))).status).toBe('invalid');
+  });
+
+  it('stands on a home rate alone, flat or by weight', () => {
+    expect(messages(local(['46']))).toEqual([]);
+    expect(messages(local(['46'], { pricing: { type: 'weight', bands: [{ upToGrams: null, amountCents: 900 }] } }))).toEqual([]);
+    const mode = 'Seule une livraison à domicile se limite à des codes postaux\u202f: un retrait n’envoie rien, et un point relais n’est pas l’adresse.';
+    expect(messages(local(['46'], { pricing: { type: 'pickup', amountCents: 0 } }))).toEqual([mode]);
+    expect(
+      messages(local(['46'], { pricing: { type: 'relay', offer: 'MONR-CpourToi', price: { type: 'flat', amountCents: 390 } } })),
+    ).toEqual([mode]);
+    expect(messages(local(['46!']))).toEqual(['Les codes postaux de ce tarif sont mal formés (100 au plus, chiffres et lettres).']);
+  });
+
+  it('is checked in build-time configuration like in a saved one', () => {
+    const buildTimeLocal: ShippingConfig = {
+      enabled: true,
+      zones: [
+        {
+          countries: ['FR'],
+          rates: [{ label: 'Retrait', pricing: { type: 'pickup', amountCents: 0 }, postalCodes: ['46'] }],
+          freeOverCents: null,
+        },
+      ],
+    };
+    expect(validateBuildTimeShipping(buildTimeLocal)).toMatch(/^Seule une livraison à domicile/);
+  });
+
+  it('round-trips through the editor, normalized, and only on a home rate', () => {
+    expect(documentToForm(local(['46', '12700']), 'eur', 'g', formatWeightValue).zones[0]!.rates.map((r) => r.postalCodesValue)).toEqual([
+      '',
+      '46, 12700',
+    ]);
+    const form = (codes: string, mode = 'flat') =>
+      new TestForm()
+        .set('enabled', '1')
+        .set('revision', '1')
+        .set('zone_order', 'z_a')
+        .set('zone[z_a][name]', 'France')
+        .set('zone[z_a][countries][]', 'FR')
+        .set('zone[z_a][rate_order]', 'r_1')
+        .set('zone[z_a][rate][r_1][label]', 'Livraison à Figeac')
+        .set('zone[z_a][rate][r_1][mode]', mode)
+        .set('zone[z_a][rate][r_1][amount]', '5')
+        .set('zone[z_a][rate][r_1][postal_codes]', codes);
+    const options = { currency: 'eur', unit: 'g' as const };
+
+    const parsed = parseShippingForm(form('46 ; 12700, 46'), options);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.document.zones[0]!.rates[0]).toMatchObject({ postalCodes: ['46', '12700'] });
+    expect(shippingSchemaFor(parsed.document)).toBe(7);
+
+    // Blank: the whole zone, and the document an older core reads.
+    const blank = parseShippingForm(form('  '), options);
+    expect(blank.document.zones[0]!.rates[0]).not.toHaveProperty('postalCodes');
+    expect(shippingSchemaFor(blank.document)).toBe(4);
+
+    // A pickup shows no field: a value left from another mode goes.
+    const pickup = parseShippingForm(form('46', 'pickup'), options);
+    expect(pickup.errors).toEqual([]);
+    expect(pickup.document.zones[0]!.rates[0]).not.toHaveProperty('postalCodes');
+
+    // Refused text is kept in the field for the merchant to correct.
+    const refused = parseShippingForm(form('46, Figeac!'), options);
+    expect(refused.errors.map((e) => [e.field, e.rateIndex, e.message])).toEqual([
+      ['postalCodes', 0, '«\u202fFigeac!\u202f» n’est pas un code postal\u202f: des chiffres et des lettres, sans espace ni autre signe, les codes séparés par des virgules.'],
+    ]);
+    expect(refused.model.zones[0]!.rates[0]!.postalCodesValue).toBe('46, Figeac!');
   });
 });

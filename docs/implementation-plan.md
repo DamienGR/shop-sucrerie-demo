@@ -50,6 +50,11 @@ chaque boutique reste mono-tenant à l'exécution.
 - sauvegarde et restauration ;
 - administration protégée par Cloudflare Access et Turnstile.
 
+Après le pilote, l'[ADR 0020](architecture/decisions/0020-expeditions-par-boxtal.md)
+ajoute à l'offre deux options par Boxtal : l'achat d'étiquettes avec le suivi,
+et les points relais. Le pilote ne les couvre pas ; elles entrent dans le
+périmètre certifié avec leur propre campagne (§13.3).
+
 ### 2.2 Hors périmètre
 
 - multilingue ;
@@ -57,11 +62,12 @@ chaque boutique reste mono-tenant à l'exécution.
 - abonnements ;
 - marketplace ;
 - B2B avancé ;
-- points relais ;
+- points relais, devenus une option de l'offre après le pilote (ADR 0020) ;
 - tarifs transporteur en temps réel ;
 - ERP, caisse ou comptabilité synchronisés ;
 - automatisation marketing ;
-- personnalisation produit complexe ;
+- personnalisation produit complexe ; un texte libre par champ est entré dans
+  l'offre après le pilote (ADR 0022) ;
 - recherche sémantique ;
 - Lightning, OpenNode et MCP.
 
@@ -341,7 +347,9 @@ dans l'environnement plutôt que dans le code : `MINSHOP_DOMAIN_SUFFIX` fait de
 `--domain` un `<slug>.<suffixe>`, et `CLOUDFLARE_ACCOUNT_ID` sert de `--account`.
 Les écrire en dur serait impossible de toute façon — `config:validate` échoue sur
 tout fichier du cœur contenant le domaine d'une boutique — et ce serait surtout
-un socle qui connaît une agence, donc invendable à la seconde.
+un socle qui connaît une agence, donc invendable à la seconde. L'adresse du
+support suit la même règle, au déploiement plutôt qu'à la création :
+`MINSHOP_SUPPORT_EMAIL` (§13.12).
 
 `shopctl new` s'appelle aussi **sans cloner le socle**, ce qui est la forme que
 prend la toute première boutique d'une machine :
@@ -2450,19 +2458,22 @@ humaines — est dans le [plan de certification](certification/plan.md).
 
 #### Livrables
 
-- [ ] rapport de tests ;
-- [ ] rapport de sécurité ;
-- [ ] rapport de performance ;
-- [ ] preuve de restauration ;
-- [ ] validation TVA/facturation ;
-- [ ] checklist de lancement ;
-- [ ] documentation de support ;
-- [ ] décision go/no-go.
+- [x] rapport de tests ;
+- [x] rapport de sécurité ;
+- [x] rapport de performance ;
+- [x] preuve de restauration ;
+- [ ] validation TVA/facturation — sous dérogation, reportée à la première
+  boutique réelle, qui ne vend pas sans elle ;
+- [x] checklist de lancement ;
+- [x] documentation de support ;
+- [x] décision go/no-go — **go sous conditions**, le 2026-10-27
+  ([dossier de décision](certification/dossier-de-decision.md), section 6).
 
 #### Critère de sortie
 
-- [ ] Tous les critères de la section 8 sont satisfaits ou font l'objet d'une
-  dérogation écrite, datée et accompagnée d'une mesure compensatoire.
+- [x] Tous les critères de la section 8 sont satisfaits ou font l'objet d'une
+  dérogation écrite, datée et accompagnée d'une mesure compensatoire — les
+  dérogations acceptées par Damien le 2026-10-27 (dossier, section 3).
 
 ## 7. Organisation de la CI
 
@@ -2586,7 +2597,9 @@ Le workflow `Nightly` (`.github/workflows/nightly.yml`, étape 0 de la
 certification) porte les huit lignes. Les deux cochées tournent dans tout dépôt,
 socle compris, sans compte : `npm run verify` sur une D1 bâtie des seules
 migrations, et `npm audit` gaté au niveau `high` sur les dépendances
-d'exécution du Worker et du serveur MCP. Les six autres interrogent le staging
+d'exécution du Worker et du serveur MCP. Dans une boutique, dépôt privé qui
+paie ses minutes, la suite ne tourne que le lundi et à la demande : son
+`Verify` la passe sur chaque commit de `main` (ticket #181). Les six autres interrogent le staging
 d'une boutique — sauvegarde vers son bucket `-backups`, restauration de cette
 archive par `shopctl restore --local` dans la D1 du runner, portes distantes,
 session Stripe test expirée par l'API de Stripe dont le webhook doit rendre
@@ -2846,57 +2859,2369 @@ les tests d'exploitation et de restauration.
 
 ## 12. Documentation obligatoire avant commercialisation
 
-- [ ] architecture et ADR ;
-- [ ] guide de création d'une boutique ;
-- [ ] guide d'import de catalogue ;
-- [ ] guide de personnalisation du thème ;
-- [ ] procédure Stripe et Resend ;
-- [ ] procédure de déploiement ;
-- [ ] procédure de sauvegarde et restauration ;
-- [ ] procédure de mise à niveau du socle ;
-- [ ] procédure d'incident et de violation de données ;
-- [ ] procédure de remboursement ;
-- [ ] procédure de départ d'un client ;
-- [ ] matrice des responsabilités agence/marchand ;
-- [ ] liste des sous-traitants techniques ;
-- [ ] modèle de recette et de procès-verbal de livraison.
+- [x] architecture et ADR ;
+- [x] guide de création d'une boutique ;
+- [x] guide d'import de catalogue ;
+- [x] guide de personnalisation du thème ;
+- [x] procédure Stripe et Resend ;
+- [x] procédure de déploiement ;
+- [x] procédure de sauvegarde et restauration ;
+- [x] procédure de mise à niveau du socle ;
+- [x] procédure d'incident et de violation de données ;
+- [x] procédure de remboursement ;
+- [x] procédure de départ d'un client ;
+- [x] matrice des responsabilités agence/marchand ;
+- [x] liste des sous-traitants techniques ;
+- [x] modèle de recette et de procès-verbal de livraison.
 
 ## 13. Après le pilote
 
-Pistes notées pendant le pilote et reportées après le MVP. Aucune n'est
-engagée : chacune demande sa propre décision, et un ADR quand elle en contredit
-un.
+Pistes notées pendant le pilote et reportées après le MVP. Chacune demande sa
+propre décision, et un ADR quand elle en contredit un ; les 13.1 et 13.2 sont
+décidées et engagées.
 
 ### 13.1 Un compte Cloudflare payant mutualisé
 
-Notée le 2026-10-15, pendant la décision CPU de l'étape 6 (jalon 10). Si le plan
-Workers Free ne tient pas ses 10 ms de CPU par requête, passer chaque
-commerçant au plan Workers Paid sur son propre compte (ADR 0002) multiplie les
-abonnements. La piste : un compte de l'agence en Workers Paid qui héberge
-plusieurs boutiques.
+Notée le 2026-10-15, pendant la décision CPU de l'étape 6 (jalon 10), et
+décidée le 2026-10-28 : **un compte Cloudflare de l'agence, en Workers Paid,
+héberge toutes les boutiques**
+([ADR 0019](architecture/decisions/0019-compte-cloudflare-mutualise.md), qui
+remplace l'ADR 0002 pour Cloudflare et la frontière de comptes de l'ADR 0015).
+Workers Paid se facture au compte : un abonnement de 5 $ par mois porte le parc,
+au lieu d'un par commerçant, et les limites du plan gratuit (10 ms de CPU par
+requête, refus quotidien de D1) ne s'appliquent plus à aucune boutique.
 
-- Workers Paid se facture **par compte** (5 $ par mois au minimum, 10 millions
-  de requêtes et 30 millions de ms de CPU inclus), pas par Worker. La limite de
-  10 ms est par requête : regrouper des boutiques dans un même Worker n'y
-  change rien.
-- Chaque boutique garde son Worker, sa D1 et ses buckets : l'ADR 0001 tient, et
-  le code est prêt (la clé du limiteur de débit est préfixée par l'hôte,
-  `src/features/auth/rateLimit.ts`).
-- Le plafond est le nombre de crons : 250 par compte payant, et chaque
-  environnement porte celui de `wrangler.template.jsonc`. Environ 250 boutiques
-  si le staging disparaît à la mise en ligne, 125 s'il reste. Au-delà de
-  500 Workers par compte, Workers for Platforms (25 $ par mois). Au plan
-  gratuit, 5 crons : le compte de l'agence ne construit pas plus de cinq
-  stagings à la fois, quelle que soit la décision.
-- À trancher avant : un ADR qui restreint l'ADR 0002 à Stripe, Resend et au
-  nom de domaine, et simplifie l'ADR 0015 ; la sortie d'un client devient une
-  migration (sauvegarde puis restauration sur son compte, ADR 0005), et
-  `docs/operations/sortie-client.md` est à réécrire ; le domaine du commerçant
-  passe sur le compte de l'agence ou par Cloudflare for SaaS (100 noms
-  gratuits, puis 0,10 $ par mois chacun) ; un incident sur le compte touche
-  tout le parc, et la documentation ne montre pas de jeton D1 limité à une
-  seule base.
+Chaque boutique garde son Worker, sa base D1, ses buckets et ses secrets :
+l'ADR 0001 tient. Stripe, Resend et le nom de domaine restent au nom du
+commerçant. Le plafond d'un compte est de 250 crons, un par environnement : on
+vise deux cents boutiques par compte, puis un second compte sur le même modèle.
 
-Sources relevées le 2026-10-15 sur developers.cloudflare.com : tarifs et
-limites de Workers, limites de D1, rôles et permissions de Workers, offres de
-Cloudflare for SaaS.
+Engagée en huit lots, dans cet ordre :
+
+1. la décision écrite : l'ADR 0019, les statuts des ADR 0002 et 0015 ;
+2. la garde d'isolement, livrée en v0.3.32 : un marqueur de propriétaire dans
+   chaque base (dépôt et slug), que `provision` pose et que toute commande qui
+   trouve la base par son nom relit avant d'y toucher, et `fleet verify` qui
+   refuse deux boutiques revendiquant un même nom de ressource ou d'hôte ;
+3. les domaines par Cloudflare for SaaS : un CNAME chez le commerçant, une route
+   par nom d'hôte vers le Worker de sa boutique (`cloudflare.saasZone`, code
+   livré en v0.3.32), après un essai réel sur le compte, vert le 2026-10-28 ;
+4. le dépôt de flotte : les jetons du compte, Deploy et Nightly pour tout le
+   parc ; plus aucun jeton Cloudflare dans le dépôt d'une boutique (`shopctl
+   fleet init`, `fleet repo` et `repo --fleet`, livrés en v0.3.32) ;
+5. les sauvegardes aux médias dédupliqués : sans elles, chaque archive recopie
+   toutes les images, ce que ni la facture R2 ni la limite d'API du compte
+   (1 200 requêtes par 5 minutes) ne tiennent à l'échelle du parc (pool de
+   médias scellés dans le bucket `-backups`, archives au format 2, livrés en
+   v0.3.32) ;
+6. la documentation d'exploitation : la sortie d'un client devient une
+   migration, Cloudflare devient un sous-traitant ultérieur de l'agence
+   (`docs/operations/`, avec la mise en ligne, les responsabilités et les
+   runbooks de fuite de secret et de violation de données, en v0.3.32) ;
+7. la supervision du compte : la consommation du mois contre les volumes inclus,
+   et la facture projetée (`shopctl fleet usage`, lancé par le Nightly de la
+   flotte, en v0.3.32) ; pour un compte qui démarre en Workers Free, le jour le
+   plus chargé contre les quotas du compte et ses cinq crons (`--plan free`) ;
+8. la migration du pilote de son compte client vers le compte mutualisé, qui
+   répète la sortie d'un client dans l'autre sens.
+
+L'essai du lot 3 et le lot 8 touchent de vrais comptes : Damien a donné son
+feu vert le 2026-10-28. L'essai s'est joué le soir même par
+`scripts/saas-trial.mjs`, selon sa
+[fiche](certification/compte-mutualise-essai-saas.md) : **vert** à 22 h 56 UTC,
+chaque nom d'hôte mène à son Worker en HTTPS et rien d'autre n'y mène. La zone
+SaaS est dg-tech.dev. Deux écarts à la fiche (§4) : la double authentification
+du compte mutualisé est une application, et une clé matérielle est à poser
+avant le lot 8 ; dg-tech.dev, choisi par Damien, porte aussi le site et les
+e-mails de l'agence. Le lot 8 a sa
+[fiche](certification/compte-mutualise-migration-pilote.md), répétée en
+doublure le 2026-10-28 ; les défauts trouvés sont corrigés en v0.3.33.
+
+**Le lot 8 est fait**, les 29 et 30 octobre 2026 (§10 de la fiche) :
+pilote-certif sert depuis le compte mutualisé depuis le 29 à 21 h 24 UTC,
+déployé et sauvegardé par la flotte (`DamienGR/minshop-fleet`), et B a été
+détruit le 30 après le premier Nightly programmé de la flotte, vert. La
+coupure a duré vingt-six minutes vue du poste de Damien, pas les cinq
+annoncées : le cache négatif du DNS garde une réponse vide trente minutes.
+La clé matérielle, commandée, n'était pas arrivée : la migration s'est faite
+sous l'application d'authentification, et la clé se pose à réception. Ce que
+la migration a trouvé est corrigé en v0.3.34, dont un `provision` qui, depuis
+un arbre portant le rendu de B, posait le marqueur vers la base de B. Les huit
+lots sont livrés. Le compte est encore en Workers Free
+(`MINSHOP_ACCOUNT_PLAN=free`), et la nuit le juge contre les quotas du compte.
+
+Sources relevées le 2026-10-15 puis le 2026-10-28 sur developers.cloudflare.com :
+tarifs et limites de Workers, D1, R2 et KV, tarifs d'Observability au
+2026-12-01, rôles par Worker et permissions des jetons, limite de l'API,
+offres de Cloudflare for SaaS et de Turnstile.
+
+### 13.2 Une certification courte par boutique
+
+Notée et décidée le 2026-10-27, après la décision du jalon 10. La campagne du
+pilote a pris trois semaines parce qu'elle certifiait le socle ; une boutique
+de quelques heures, vendue quelques centaines d'euros, ne peut pas la
+rejouer. Engagée : une boutique hérite de la certification du socle tant
+qu'elle porte un tag publié au moins égal à `v0.3.28` sans diverger d'un
+fichier du socle, `shopctl certify --env production` juge en lecture seule ce
+qui lui est propre, et un fichier d'attestations consigne la recette du
+commerçant ([parcours court](certification/par-boutique.md)). La preview sur
+le compte de l'agence devient facultative : la production se construit
+directement sur le compte du client, fermée jusqu'à l'ouverture
+([ADR 0015](architecture/decisions/0015-cycle-de-vie-d-une-boutique.md),
+amendé le même jour).
+
+### 13.3 Les points relais et les expéditions par Boxtal
+
+Notée le 2026-10-26 (ticket #123), **décidée le 2026-10-30** : le client
+choisit un point relais à la commande, et la boutique traite la commande
+jusqu'à ce point. Les points relais étaient hors périmètre (§2.2,
+[ADR 0007](architecture/decisions/0007-perimetre-fonctionnel.md)) ;
+l'[ADR 0020](architecture/decisions/0020-expeditions-par-boxtal.md), accepté
+par la fusion de la PR #135, en fait une option de l'offre, éteinte par défaut
+et certifiée avant la première vente qui s'en sert.
+
+Damien a fixé le 2026-10-30 un agrégateur plutôt que Mondial Relay en direct,
+puis un seul prestataire pour toutes les expéditions : **Boxtal**, sans
+abonnement, pour la recherche des points, les étiquettes à domicile et en
+relais, et le suivi. Shippo sort de l'offre, son code reste désactivé ;
+Sendcloud est le repli. La recherche des points est faite par le serveur et
+sans JavaScript obligatoire, et Stripe passe par l'étape `/checkout` dès qu'un
+tarif relais existe.
+
+Engagée en six lots, dans cet ordre :
+
+1. la décision écrite : l'ADR 0020 accepté, les statuts de l'ADR 0007, des
+   §2.1 et §2.2 et du README (faits le 2026-10-30) ; un compte de test Boxtal,
+   et un corpus de réponses relevées dans son bac à sable (recherche,
+   expédition, étiquette, suivi), relevé le 2026-10-30 dans
+   `test/fixtures/boxtal/`. L'[ADR 0021](architecture/decisions/0021-boxtal-apres-le-bac-a-sable.md),
+   accepté par la fusion de la PR #137, en tire ce qui change :
+   - pas de devis en v3 : il passe par la v1, en option, et l'achat reste en
+     v3. Le devis v1 est relevé à son tour, le même jour : le code d'offre v3
+     assemble ses codes de transporteur et de service ;
+   - pas d'idempotence : l'achat incertain se lève avec le commerçant ;
+   - l'étiquette relue à la demande ;
+   - l'URL de suivi rendue par Boxtal ;
+2. les ports `PickupPointProvider` et `LabelProvider`, `labels.ts` devenu
+   l'adaptateur Shippo, l'adaptateur Boxtal et ses clés dans le coffre, testés
+   sur ce corpus (faits le 2026-10-30, sans appelant encore : les ports dans
+   `src/features/shipping/provider.ts`, avec un troisième pour le devis,
+   Boxtal dans `src/features/shipping/boxtal/`, quatre noms au coffre). Le
+   module Shippo ne partage encore que le type de résultat : la fiche commande
+   ne passe aux ports qu'au lot 3. L'adaptateur du devis v1 :
+   - désigne une offre par son code v3, `<transporteur>-<service>`, jamais par
+     le seul service (`DomicileFrance` existe chez `MONR` et chez `BMON`) ;
+   - ne demande que les offres retenues (`offers[N]`, les deux codes collés),
+     et ne garde que celles qu'il a demandées, puisque la v1 ignore sans
+     erreur un filtre qu'elle ne connaît pas (`35`) ;
+   - rend le prix hors taxes, celui que l'achat en v3 confirme ;
+   - se teste aussi sur l'offre absente (`38`) et les erreurs (`36`, `39`) ;
+3. l'étiquette à domicile achetée chez Boxtal depuis la fiche commande, sur
+   une offre retenue dans Réglages (une offre retenue que le devis ne rend pas
+   y est « non proposée pour ce colis »), le suivi et son URL gardée sur la
+   commande, Boxtal à la place de Shippo dans Réglages et dans la liste des
+   sous-traitants, qui décrit ce qu'une boutique fait tourner (fait le
+   2026-10-30, en doublure sur le corpus : `boxtal/orderLabel.ts`, la
+   migration 0047, `test/integration/boxtal-labels.mjs`). Le bac à sable a
+   montré qu'une commande reste `PENDING` 14 à 20 s, sans suivi ni document
+   (corpus `43` à `52`) : l'achat s'enregistre d'abord, le numéro arrive à la
+   relecture du suivi, et la fiche offre « Relire le suivi » quand Boxtal
+   tarde. Boxtal exige le téléphone du destinataire, que la boutique ne
+   demandait pas : le commerçant le saisissait à l'achat, jusqu'au lot 4. Le
+   runbook
+   [etiquette-incertaine](operations/runbooks/etiquette-incertaine.md) règle
+   l'achat incertain et le doublon ;
+4. le tarif `relay` par offre Boxtal (document d'expédition en version 4),
+   l'étape `/checkout` pour tous les moyens de paiement, la valeur `relay` de
+   `delivery_method` et les colonnes du point (réservation, paiement en
+   attente, commande), classées pour l'effacement. Le téléphone du
+   destinataire se demande à la commande (décision de Damien, 2026-10-30),
+   avec l'adresse, dès que les clés v3 de Boxtal sont au coffre : une boutique
+   qui expédie à la main ne le collecte pas. L'étape `/checkout` le demande,
+   l'API JSON le lit dans `ship_to` et la page de Stripe le collecte ; il
+   entre dans l'instantané de l'adresse, que l'effacement réduit au pays, et
+   la fiche commande le préremplit à l'achat de l'étiquette (fait le
+   2026-10-30 : `features/shipping/recipient.ts`,
+   `test/integration/checkout-phone.mjs`). C'est une précision de l'ADR 0020,
+   qui le faisait demander par Stripe sur le parcours relais : ce parcours
+   passe par `/checkout`, qui le demande là, comme pour les autres moyens de
+   paiement. Le tarif `relay` existe (fait le 2026-10-30, sans appelant à
+   la commande) : il nomme l'une des neuf offres relais du devis du bac à
+   sable et se fixe au forfait ou au poids, comme un tarif à domicile ;
+   l'éditeur le propose quand `features.relayPoints` est allumé au build ; le
+   calcul ne le chiffre que pour un appelant qui sait faire choisir un point
+   (`relayOffers`), et la livraison offerte reste une livraison à domicile.
+   Le document passe en version 4. Une offre que le socle ne liste plus est
+   refusée à l'enregistrement mais ne rend pas le document invalide : elle
+   sort du choix. Le point se choisit à `/checkout` (fait le 2026-10-30 pour
+   tous les moyens de paiement : `features/shipping/relay.ts`, la migration
+   0048, `test/integration/checkout-relay.mjs`). L'étape des tarifs
+   cherche les points de chaque offre relais autour de l'adresse saisie, en
+   cache une heure par offre et par adresse ; une offre dont la recherche
+   échoue ou ne trouve rien sort du choix, et la commande continue. Un tarif
+   relais mène à une étape de plus, la liste des dix points les plus proches,
+   sans JavaScript ; un point posté n'est cru que si la recherche l'a servi.
+   Le point (offre, code, nom, adresse) entre dans la réservation, que
+   `recordPaidOrder` recopie sur la commande avec `delivery_method` = `relay`.
+   Le paiement en attente n'en garde pas de copie, contrairement à ce que
+   prévoyait l'ADR 0020 : chaque moyen de paiement règle à partir de la même
+   réservation. L'effacement réduit le point au pays sur la commande comme
+   sur la réservation, que la carte des données personnelles atteint
+   désormais. Un paiement par carte vers une zone qui a un tarif relais passe
+   aussi par `/checkout` (décision de Damien, 2026-10-30, qui s'écarte de
+   l'ADR 0020) : l'adresse et le téléphone s'y saisissent une seule fois, le
+   tarif et le point s'y choisissent, et la session Stripe ne reçoit que le
+   tarif choisi, sans collecte d'adresse ni de téléphone. Une zone sans tarif
+   relais garde le passage direct par la page de Stripe. Le webhook de Stripe
+   ne rend alors pas d'adresse : la réservation la garde (`ship_address`) et
+   `recordPaidOrder` la recopie sur la commande, puis l'efface. Une
+   réservation libérée avant que Stripe ait une session l'efface aussitôt ;
+   une réservation expirée ou en échec la garde trois jours, le temps des
+   relances de webhook de Stripe, et le balayage qui masque son lien d'invité
+   l'efface. Une session sans collecte d'adresse se vérifie en mode test
+   au lot 6, avec Stripe Tax, qui calcule alors l'impôt sur l'adresse de
+   facturation. L'option se construit (`features.relayPoints` dans le
+   `store.config.ts` de la boutique) : la staging qui la répète porte le build
+   de la production. La variable `RELAY_POINTS` (`on`) ne sert qu'aux essais
+   locaux et aux tests, le gabarit de `wrangler.jsonc` ne la rendant pas ;
+5. le point dans les e-mails, la fiche commande et l'export CSV, et
+   l'étiquette relais (fait le 2026-10-30, en doublure sur le corpus). Le
+   point se lit dans l'e-mail de confirmation, celui d'expédition, la page de
+   commande de l'acheteur, et, avec son code et son offre, dans l'avis au
+   commerçant et la fiche commande ; l'export prend le mode de livraison, le
+   code et l'adresse du point. Un point que l'effacement a réduit au pays ne
+   se lit plus nulle part. L'étiquette d'une commande en relais s'achète sur
+   l'offre du point, quelles que soient les offres à domicile retenues, et
+   vers le point lu sur la commande, jamais sur le formulaire
+   (`pickupPointCode`, corpus `11`) ; Boxtal refuse un point qu'il ne
+   connaît pas (`17`), et la fiche le dit au commerçant. Changer de point
+   après la commande n'est pas prévu : le commerçant prévient l'acheteur,
+   achète l'étiquette dans Boxtal et saisit le suivi à la main ;
+6. la campagne en doublure sur le bac à sable, puis en réel jusqu'au retrait
+   d'un vrai colis en relais, avec l'URL de suivi vérifiée ; la commande réelle
+   attend le feu vert de Damien. Sa fiche,
+   [points-relais-commandes](certification/points-relais-commandes.md)
+   (écrite le 2026-10-30, sur le socle `v0.3.35`), la mène sur pilote-certif :
+   une staging temporaire sur `workers.dev`, Boxtal en bac à sable et Stripe en
+   mode test, pour une étiquette en relais et une à domicile, puis détruite ;
+   ensuite la production, Boxtal et Stripe en réel. Le
+   [runbook des points relais](operations/runbooks/point-relais.md) prend les
+   incidents que l'ADR 0020 range dans `docs/operations/` (tarif absent, point
+   refusé, colis non retiré, retour, panne de Boxtal) ; le délai de garde de
+   Mondial Relay y entre après la commande réelle. Un écart avec la
+   vérification de l'ADR 0020 : la porte navigateur ne passe pas encore par
+   `/checkout`, faute d'un Boxtal simulé sous `wrangler dev`. Le choix du point
+   sans JavaScript est tenu par `test/integration/checkout-relay.mjs`, et la
+   fiche le regarde à la main, sur un téléphone et sans JavaScript.
+   La partie A, la répétition sur le bac à sable, est passée les 1er et
+   2 novembre 2026 (preuves pilote#50) : elle a trouvé un défaut, le
+   transporteur `other` d'une étiquette relais, corrigé dans `v0.3.36` et
+   revérifié sur la staging avant sa destruction. La partie B, la commande
+   réelle, est reportée à la recette du premier site client (décision de
+   Damien, 2026-11-02) : elle se fera sur cette boutique, qui allume
+   l'option pour sa recette. D'ici là, le lot 6 reste ouvert et aucune autre
+   boutique réelle n'allume `features.relayPoints`.
+
+### 13.4 Les produits personnalisables
+
+Notée le 2026-11-02 (ticket #125) : l'acheteur saisit un texte libre dans des
+champs que le commerçant règle sur la fiche du produit (un libellé, un texte
+d'aide, un nombre maximal de caractères), et le texte se lit sur le produit,
+dans le panier et dans la commande. L'exemple du ticket est un sac brodé d'un
+prénom, « Nom à broder », 15 caractères au plus. La personnalisation complexe
+reste hors périmètre (§2.2) ;
+l'[ADR 0022](architecture/decisions/0022-produits-personnalisables.md),
+accepté par la fusion de la PR #149, fait entrer ce cas simple dans l'offre. Aucun des jalons
+0 à 10 n'avance.
+
+Fait le 2026-11-02, en un seul lot :
+
+- jusqu'à cinq champs par produit, dans la section « Personnalisation » de sa
+  fiche d'administration, obligatoires par défaut, facultatifs au choix
+  (`product_custom_fields`, migration 0049, identifiant `cfld_`) ;
+- un texte d'une ligne, compté en caractères, refusé et non tronqué quand il
+  manque ou dépasse, sans supplément de prix (une broderie payante se vend par
+  une option à côté) : `src/features/products/customization.ts` ;
+- deux textes différents font deux lignes de panier, le texte voyageant dans
+  la clé de ligne du cookie ; le panier rejuge chaque ligne contre les champs
+  du moment ;
+- l'achat immédiat d'un produit à champs poste vers `/express`, puis
+  `/checkout` par un 307 : le texte n'est jamais dans une URL ni dans un
+  journal ;
+- le texte copié sur `order_items.customization`, le libellé du moment avec
+  lui, porté jusque-là par la réservation (`checkout_reservations`), qui
+  l'efface au règlement, à la libération, ou trois jours après un abandon ;
+  la page Lightning, qui règle à partir du paiement en attente, le lit sur la
+  réservation ;
+- lu sur la fiche produit, le panier et son tiroir, `/express`, `/checkout`,
+  la page de commande, la fiche commande, l'e-mail de confirmation, l'avis au
+  commerçant, et la page de Stripe en description de l'article ; l'API JSON
+  décrit les champs et lit `customization` sur chaque article ;
+- classé `erase` dans la carte des données personnelles : exporté à la
+  demande, vidé à l'effacement.
+
+Tenu par `test/integration/customization.mjs`. Reste à faire : la recette de
+la première boutique réelle qui vend un produit personnalisé, sur ce
+parcours. Publié dans le socle `v0.4.0`, dont les notes listent la migration
+0049.
+
+### 13.5 Le paiement par virement
+
+Noté le 2026-11-02 (ticket #146) : l'acheteur choisit le virement bancaire au
+moment de payer, reçoit le RIB du commerçant et une référence, et la commande
+n'est enregistrée qu'à réception des fonds. Le site actuel de la première
+boutique réelle le propose déjà, avec huit jours de réserve. Damien a choisi la
+piste B du ticket, le rapprochement à la main, plutôt que le virement de
+Stripe ; l'[ADR 0023](architecture/decisions/0023-paiement-par-virement.md),
+accepté par la fusion de la PR #151, amende l'ADR 0007 qui ne connaissait
+que la carte. Aucun des jalons
+0 à 10 n'avance.
+
+Fait le 2026-11-02, en un seul lot :
+
+- un moyen de paiement `bank_transfer`, ouvert dès qu'un titulaire et un IBAN
+  valide (clé ISO 13616) sont saisis dans Admin → Réglages → Paiements, avec un
+  BIC facultatif et un délai de 1 à 30 jours, 8 par défaut ; en service, il
+  retire la démonstration comme Stripe :
+  `src/features/payments/bankTransfer.ts` ;
+- le parcours par `/checkout` (adresse, tarif, point relais, CGV), une
+  réservation `active` pour le délai réglé, une ligne `pending_payments`
+  (`backend = 'bank_transfer'`), jamais une commande impayée ;
+- la page du virement, `/pay/<jeton>` : titulaire, IBAN par groupes de quatre,
+  BIC, montant, référence (les dix caractères de `ord_`, en capitales),
+  échéance et récapitulatif ; un panier sans rien à expédier y arrive
+  directement, et la page demande l'e-mail ;
+- deux e-mails au moment de la commande, hors outbox : la copie de la page à
+  l'acheteur, l'annonce du virement attendu au commerçant ;
+- dans Admin → Commandes, la liste des virements attendus, lue par l'index de
+  la migration 0050, avec « Virement reçu », qui écrit la commande par
+  `recordPaidOrder`, et « Abandonner », qui remet le stock en vente ;
+- l'échéance libère le stock par le balayage de cinq minutes ; un virement
+  reçu après reste enregistrable et reprend le stock, un manque devenant une
+  anomalie de stock (choix de Damien, 2026-11-02) ;
+- l'API JSON rend le RIB, le montant, la référence et l'échéance
+  (`flow: 'bank_transfer'`).
+
+Tenu par `test/integration/bank-transfer.mjs`, et la lecture de la liste par
+`test/integration/history-reads.mjs`. Reste à faire : la recette de la
+première boutique réelle qui l'allume (une commande par virement, l'e-mail
+reçu, l'enregistrement, la confirmation). Publié dans le socle `v0.4.0`, dont
+les notes listent la migration 0050.
+
+### 13.6 La franchise en base de TVA
+
+Noté le 2026-11-02 (ticket #148) : un vendeur en franchise en base (art. 293 B
+du CGI) ne facture pas de TVA et doit l'écrire. La première boutique réelle est
+dans ce cas, et la certification l'avait reporté jusqu'à elle (fiche de
+l'étape 11, § 3, question 5 ; dossier de décision, ligne « validation TVA et
+facturation »). L'[ADR 0024](architecture/decisions/0024-franchise-en-base-de-tva.md),
+accepté par la fusion de la PR #153, amende l'ADR 0010. Aucun des jalons 0 à 10 n'avance ; la part
+« franchise » de la condition « validation TVA et facturation » du go de
+l'étape 11 est levée côté socle, la réponse de l'expert-comptable restant due.
+
+Fait le 2026-11-02, en un seul lot :
+
+- au manifeste, `commerce.vatExemption: franchise` à la place de
+  `defaultVatRate`, une des deux exactement (règle `vat-rate-or-exemption`),
+  sans version de schéma : les manifestes publiés valident tels quels ;
+- dans `src/store.config.ts`, `legal: { vatExemption: 'franchise' }`, qui
+  l'emporte sur tout taux ; `npm run config:validate` refuse, dans une
+  boutique, un manifeste et une construction qui ne disent pas la même TVA
+  (`scripts/store-vat.mjs`) ;
+- la migration 0051, `vat_exemption` sur la commande et la réservation : une
+  commande en franchise enregistre un taux et une TVA à 0 et son exonération,
+  portées depuis la réservation ;
+- « TVA non applicable, art. 293 B du CGI », lue sur la commande, sous le
+  total de la page de commande, de l'e-mail de confirmation et de l'avis au
+  commerçant ;
+- l'export CSV : 0 dans `VAT rate` et `VAT included`, et une dernière colonne
+  `VAT exemption` ; une commande sans ventilation les laisse vides ;
+- la suite d'intégration attend la TVA que la boutique configure, et non plus
+  20 % : une boutique en franchise passe `npm run verify`.
+
+Tenu par `src/features/legal/vat.test.ts`, les tests des e-mails, ceux du
+manifeste et de `shopctl new`, `test/integration/terms.mjs` et
+`test/integration/d1-integration.sh`. Reste à faire : la réponse écrite de
+l'expert-comptable sur les endroits de la mention (au pied de page et sur le
+reçu de Stripe, le socle ne l'écrit pas) et la mention dans l'article « Prix »
+des CGV du commerçant. Publié dans le socle `v0.4.0`, dont les notes listent
+la migration 0051.
+
+### 13.7 Le formulaire de contact
+
+Noté le 2026-11-02 (ticket #147) : une page de contact où le visiteur laisse
+son nom, son e-mail, un téléphone facultatif, un motif et son message, que le
+marchand reçoit par e-mail et auquel il répond directement. Pour la première
+boutique réelle, le motif « Sur mesure » est la porte d'entrée des commandes sur
+mesure. Damien a choisi d'envoyer sans rien garder ;
+l'[ADR 0025](architecture/decisions/0025-formulaire-de-contact.md), accepté par
+la fusion de la PR #155, amende l'ADR 0007, qui ne parlait que de pages éditoriales et légales. Aucun
+des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-02, en un seul lot, sans migration :
+
+- le formulaire sous une page publiée choisie dans Admin → Réglages →
+  Formulaire de contact : la page lui sert d'introduction et la navigation y
+  mène comme à toute page ; `/contact` y redirige (302), ou répond 404 ;
+- un destinataire propre, à défaut celui des alertes de commande, et des motifs
+  modifiables (dix au plus ; vide, la liste par défaut) ; le formulaire n'est
+  affiché que si l'e-mail est configuré et qu'un destinataire existe ;
+- les champs nom, e-mail, téléphone facultatif, motif et message, refusés et
+  non tronqués, le texte rendu au visiteur avec un message par champ ;
+  `src/features/contact/form.ts` ;
+- `replyTo` dans le port e-mail, chez Resend et sur la liaison de Cloudflare :
+  « Répondre » écrit au visiteur ;
+- l'origine contrôlée, une limite de cinq envois par minute et par client
+  (`CONTACT_RATE_LIMITER`), un champ piège, et Turnstile quand il est activé ;
+- rien en base, rien du message dans les journaux ; un envoi qui échoue rend
+  la page avec le texte.
+
+Tenu par `test/integration/contact.mjs` et `test/browser/contact.spec.mjs`.
+Reste à faire : la recette de la première boutique réelle (sa page de contact,
+ses motifs, un message reçu et une réponse) et la mention du formulaire dans
+sa politique de confidentialité. Publié dans le socle `v0.4.0`, dont les notes
+nomment la liaison `CONTACT_RATE_LIMITER`.
+
+### 13.8 Les données de vitrine de la première boutique réelle
+
+Noté le 2026-11-03 : la recette de la boutique Artisagna a ouvert cinq tickets
+sur ce que son thème doit pouvoir lire pour remplacer les textes et les choix
+écrits en dur dans son gabarit d'accueil. Le thème de la boutique est à elle ;
+le socle ajoute des champs aux modèles de vitrine, et les thèmes livrés n'en
+affichent aucun, leur rendu est inchangé. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-03, une PR (#166, fusionnée par Damien le jour même, qui
+accepte les ADR 0026 et 0027), un commit par ticket :
+
+- **#158, les catégories présentées** : une image (un usage de la médiathèque,
+  invariant 10) et une description de 300 caractères au plus par catégorie
+  (migration 0052) ; `CatalogPageModel.categories` porte les catégories de
+  premier niveau avec leur image, leur description et leurs sous-catégories ;
+- **#161, les variantes sur les cartes** : chaque carte porte ses variantes
+  actives (libellé, disponibilité, photo propre), `variantLabel` et
+  `priceVaries` ; le prix affiché est celui de la variante la moins chère. La
+  lecture reste une requête par page (colonne JSON corrélée, mesurée en
+  `rows_read`) ;
+- **#164, le produit mis en avant** : `CatalogPageModel.featured`, choisi dans
+  Admin → Réglages ; sans choix, ou si le produit choisi est désactivé ou
+  supprimé, le plus récent en stock, sinon le plus récent (repli choisi par
+  Claude, à confirmer par Damien) ;
+- **#159, les étiquettes** : des étiquettes libres par produit, que le thème
+  interprète (choix de Damien) ; [ADR 0026](architecture/decisions/0026-etiquettes-produit.md),
+  migration 0053, champ de la fiche produit, colonne `tags` de l'import ;
+- **#165, les textes du thème** : des emplacements déclarés par le thème dans
+  `texts.ts` (choix de Damien), écrits dans Admin → Textes du thème ;
+  [ADR 0027](architecture/decisions/0027-textes-du-theme.md), migration 0054.
+
+Tenu par `test/integration/theme-data.mjs` (une vraie D1, cinq cents produits)
+et les suites de `test/storefront/`. Reste à faire : le thème de la boutique
+Artisagna, dans son propre dépôt, qui lit ces champs après la montée du socle,
+et la recette de son accueil.
+
+### 13.9 Le commentaire de l'acheteur et les espaces des libellés
+
+Noté le 2026-11-03 : deux autres tickets de la recette de la boutique
+Artisagna. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-03, une PR (#169, fusionnée par Damien le jour même, qui
+accepte l'ADR 0028), un commit par ticket :
+
+- **#160, les espaces autour du gras** : Astro supprime le saut de ligne
+  entre deux morceaux de texte en ligne, et huit phrases du socle se
+  rendaient collées (« Facultatif.Les variantessont des choix »). Une
+  phrase est désormais une seule clé du catalogue, ses mots marqués `**gras**`,
+  `` `code` `` ou `[lien]`, rendue par `src/features/i18n/Rich.astro` ;
+  `test/i18n/inline-spacing.test.mjs` refuse le motif dans tous les gabarits
+  du socle ;
+- **#162, le commentaire de commande** : un champ facultatif de 500
+  caractères, retours à la ligne gardés, refusé et non tronqué, derrière un
+  réglage éteint par défaut (choix de Damien) ;
+  [ADR 0028](architecture/decisions/0028-commentaire-de-commande.md),
+  migration 0055. Sur le panier, l'achat immédiat et `/checkout`, porté par
+  la réservation jusqu'à la commande, lu sur la page de commande, la fiche
+  d'administration et les deux e-mails ; effacé avec les données de
+  l'acheteur, jamais journalisé.
+
+Tenu par `test/integration/order-comment.mjs` et
+`src/features/products/SectionIntro.test.ts`. Reste à faire : allumer le
+réglage dans la boutique Artisagna et le recetter (une commande commentée,
+l'avis reçu), et nommer le champ dans sa politique de confidentialité.
+
+### 13.10 La carte d'un lieu dans une page
+
+Noté le 2026-11-03 (ticket #163), à la recette de la première boutique réelle :
+sa page « Où me trouver » montre une carte par point de vente, que le Markdown
+sans HTML des pages (invariant 11) ne pouvait pas porter. Damien a choisi une
+carte statique dont la boutique relaie les tuiles, plutôt qu'une iframe ;
+l'[ADR 0029](architecture/decisions/0029-carte-d-un-lieu.md) le consigne.
+Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-03, en un seul lot, sans migration (PR #168, fusionnée par
+Damien le jour même, qui accepte l'ADR 0029) :
+
+- un bloc de code `carte` (lieu, adresse, position, zoom) que l'éditeur insère
+  par son bouton « Carte », dessiné par `renderMarkdown()` sur les pages
+  seulement : une mosaïque de tuiles en CSS, une épingle, l'attribution, le nom,
+  l'adresse et deux liens vers OpenStreetMap et Google Maps, sans script ;
+- les tuiles servies par la boutique, `/map-tiles/<page>/<z>/<x>/<y>`, qui ne
+  relaie que celles d'une carte d'une page publiée, avec un User-Agent qui la
+  nomme et la fraîcheur qu'annonce le serveur, puis les garde dans le cache de
+  l'arête ; l'aperçu de l'éditeur passe par `/api/admin/map-tiles/` ;
+- un bloc illisible garde la page en brouillon et l'aperçu dit ce qui ne va pas,
+  ligne par ligne ;
+- le serveur de tuiles, OpenStreetMap par défaut, réglable dans
+  `store.config.ts` (`maps`).
+
+Tenu par `test/integration/place-map.mjs`. Reste à faire : la page « Où me
+trouver » de la première boutique réelle, une carte par point de vente, vue en
+production sur son domaine.
+
+### 13.11 Le raccourci d'édition sur la fiche produit
+
+Noté le 2026-11-04 (ticket #178) : sur une fiche produit, l'administrateur
+connecté veut un lien vers l'écran de modification du produit, et lui seul.
+Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-04, sans migration. La fiche produit est partagée par le cache
+de l'arête, donc la même pour tous : elle porte le lien caché, sans adresse,
+et un script le révèle.
+
+- le middleware pose un cookie `admin_hint`, lisible par le script, à côté
+  d'une session qu'il vient de vérifier (mot de passe ou Access) ; la
+  déconnexion l'efface ;
+- sans ce cookie, le script s'arrête : la page d'un acheteur n'envoie aucune
+  requête ;
+- avec lui, il demande `GET /api/admin/session`, derrière la porte de
+  l'administration ; seul un oui montre « Modifier ce produit », un refus
+  efface le cookie ;
+- le bouton est posé par la route, pas par le thème : il vaut pour tous les
+  thèmes, celui d'une boutique compris.
+
+Tenu par la section 3a de `test/integration/security.mjs` et par
+`test/browser/admin-edit-link.spec.mjs`.
+
+### 13.12 Le pied de page et le guide de l'administration
+
+Noté le 2026-11-04 (tickets #186 et #188) : le commerçant doit voir quel socle
+tourne, savoir à qui écrire quand il bute sur quelque chose, et trouver l'aide
+sans quitter l'écran où il travaille. Damien valide les deux tickets le jour
+même. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-04, sans migration, en version mineure (v0.6.0) :
+
+- un pied de page collé au bas de chaque écran de l'administration : la
+  version du socle, « Guide de l'administration » et « Vous rencontrez un
+  problème ou une difficulté ? », un e-mail prérempli vers l'adresse du
+  support (`admin.supportEmail`), jamais dans Réglages ;
+- un guide en Markdown, un chapitre par section du menu plus « Premiers pas »,
+  dans `src/features/adminGuide/chapters/` ; ceux d'une boutique vont dans
+  `client/guide/` et suivent ceux du socle ;
+- le lien ouvre le guide dans un panneau à côté de l'écran, sur le chapitre de
+  l'écran courant, et le panneau reste ouvert d'un écran à l'autre ; sans
+  script, le lien mène à `/admin/guide`. Pas d'iframe, que les en-têtes de
+  sécurité interdisent : le panneau charge une page partielle,
+  `/admin/guide/panneau`, derrière la porte de l'administration ;
+- la note de chaque version dit ce qui change au guide (« ## Guide
+  administrateur »), et `check-release` la réclame.
+
+Tenu par `src/features/adminGuide/guide.test.ts`, qui échoue sur un écran sans
+chapitre, un libellé en gras qu'aucun écran n'affiche plus, un lien mort ou une
+typographie fausse, et par `test/browser/admin-guide.spec.mjs`. Reste à faire :
+un chapitre propre à la première boutique réelle.
+
+L'adresse du support est celle de l'agence pour toute la flotte. Le 2026-11-05,
+Damien la place d'abord dans `src/config.ts` du socle, puis la veut hors du
+code : un socle qui connaît une agence ne se vend pas à une seconde, la raison
+pour laquelle `MINSHOP_DOMAIN_SUFFIX` vit déjà dans l'environnement (§5.2).
+C'est donc `MINSHOP_SUPPORT_EMAIL`, dans l'environnement qui déploie (le poste
+de l'agence, une variable GitHub pour les workflows Deploy), que `shopctl
+deploy` passe au Worker comme variable et jamais par un fichier suivi. Sa
+faiblesse est connue et dite : un déploiement lancé sans elle retire le lien
+d'aide, alors chaque déploiement écrit l'adresse qu'il pose, ou avertit qu'il
+n'en a aucune, et refuse une valeur que le pied de page ignorerait. Une
+boutique aidée par quelqu'un d'autre garde `admin.supportEmail` dans son
+`store.config.ts`, qui l'emporte.
+
+Le même jour, Damien veut qu'un déploiement lancé du poste la reçoive aussi
+sans qu'il la recopie dans son shell, où la copie vieillit. Absente du shell,
+`deploy` la demande donc à GitHub avec `gh`, au dépôt de la boutique (son
+`origin`) : sa variable de dépôt d'abord, puis celle de l'organisation partagée
+avec lui, l'ordre d'un workflow. Par la liste `organization-variables` du dépôt,
+que le scope `repo` de `gh auth login` lit, et pas par l'organisation, qui
+demanderait `admin:org`. Jamais dans un workflow, où `vars` a déjà répondu pour
+son propre dépôt, et jamais bloquant : sans origine GitHub, sans `gh` ou sans
+session, le déploiement avertit, dit pourquoi, et part sans le lien. Seule une
+valeur qui n'est pas une adresse l'arrête, comme dans un workflow.
+
+### 13.13 Une photo à côté de son texte dans une page
+
+Noté le 2026-11-05 (ticket #195) : sur une page de présentation (« La marque »
+de la première boutique réelle), une photo à côté de son texte, à gauche ou à
+droite, comme sur les sites que les boutiques quittent. Aucun des jalons 0 à 10
+n'avance.
+
+Fait le 2026-11-05, sans migration :
+
+- la syntaxe est le titre d'une image Markdown, un mot parmi deux :
+  `![…](/images/… "gauche")` ou `"droite"`. C'est du CommonMark : un lecteur
+  qui ne connaît pas le mot montre l'image ;
+- le rendu marque le paragraphe qui ne tient qu'une image (`markdown-media`)
+  et son côté (`markdown-media--left`, `--right`), d'une liste fermée
+  (`features/pages/mediaSide.ts`) : le mot n'est jamais écrit, ni en classe ni
+  en infobulle, ce qui garde l'invariant 11. Un autre titre reste un titre ;
+  dans une phrase, une liste, une citation ou une rangée de photos (#194), le
+  mot ne déplace rien ;
+- au-delà de la largeur d'un téléphone, la photo flotte de son côté sur 40 %
+  de la mesure et les paragraphes suivants courent à côté, puis dessous ; un
+  intertitre, un filet, une carte ou une autre photo repartent dessous. Sur
+  téléphone, la photo reste au-dessus du texte ;
+- dans l'éditeur, « À gauche » et « À droite », après « Image », écrivent le
+  mot sur l'image de la ligne du curseur, ou le retirent au second clic ;
+  l'aperçu passe par le même rendu et la même feuille ;
+- le chapitre « Pages » du guide dit comment faire.
+
+Tenu par `src/features/pages/markdown.test.ts`, `mediaSide.test.ts` et
+`test/browser/page-photo.spec.mjs`, qui mesure la photo, le texte à côté et
+l'intertitre dessous, sur ordinateur et sur téléphone, dans chaque thème.
+
+### 13.14 Une rangée de photos dans une page
+
+Noté le 2026-11-05 (ticket #194) : des photos écrites l'une sous l'autre
+s'empilaient en pleine largeur, alors que l'aide de « Large » et le guide
+promettaient des grilles ; une photo en hauteur dépassait la hauteur de
+l'écran. Relevé sur « La marque » de la première boutique réelle. Aucun des
+jalons 0 à 10 n'avance.
+
+Fait le 2026-11-05, sans migration :
+
+- le rendu marque le paragraphe qui ne tient que des images, séparées par des
+  sauts de ligne ou des espaces (`markdown-gallery`) : le CSS seul ne le
+  distingue pas d'une phrase qui contient deux images. Une ligne vide commence
+  une autre rangée ; dans une phrase, une liste ou une citation, rien ne
+  change ;
+- `base.css` en fait une rangée : toutes les photos au même format carré
+  (`aspect-ratio`, `object-fit: cover`), toute la rangée sur une ligne
+  au-delà de la largeur d'un téléphone, deux par ligne en dessous ;
+- une photo seule garde ses proportions, centrée, et s'arrête à
+  `min(80vh, 42rem)` : `object-fit: contain`, parce que l'attribut `width`
+  qui réserve sa place avant le chargement écraserait la photo sous une
+  hauteur bornée seule ;
+- l'aide de « Large » et le chapitre « Pages » du guide parlent de rangées de
+  photos, et le guide dit comment en faire une.
+
+Tenu par `src/features/pages/markdown.test.ts` et
+`test/browser/page-gallery.spec.mjs`, sur ordinateur et sur téléphone, dans
+chaque thème.
+
+### 13.15 La galerie en lightbox d'une page
+
+Noté le 2026-11-05 (ticket #205, lot 1 de quatre) : sur les pages de
+présentation de la première boutique réelle (« La marque »), une rangée de
+photos doit s'ouvrir en grand au clic, une photo après l'autre. L'étude du
+même jour retient pour les pages des modèles fournis par le thème, avec dans
+chaque zone des blocs nommés et cette lightbox ; ce lot est le premier. Aucun
+des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-05, sans migration (PR #206, fusionnée par Damien le jour
+même) :
+
+- le rendu, sur option (`lightbox`), fait de chaque photo d'une rangée (#194)
+  un lien vers la photo elle-même, marqué `data-lightbox` : sans JavaScript,
+  un clic ouvre la photo. Une photo seule, à côté du texte ou dans une phrase
+  n'est pas un lien : elle s'affiche déjà en grand (choix de Damien du
+  2026-11-05). L'option ne vaut que pour
+  les pages et leur aperçu : une rangée dans une description de produit reste
+  une rangée d'images ;
+- la route de la page ne rend `features/pages/Lightbox.astro`, et son script,
+  que si le corps a un tel lien : un `<dialog>` ouvert par `showModal()`, qui
+  piège le focus, rend la page inerte, se ferme par Échap, par le bouton ou par
+  un clic à côté de la photo, et rend le focus à la photo cliquée. Photo
+  précédente et suivante de la même rangée par les boutons ou les flèches du
+  clavier, position annoncée (« Photo 2 sur 3 »), texte alternatif en
+  légende. Les mots viennent du catalogue (`page.lightbox.*`) ;
+- avec la livraison d'images à la demande (Cloudflare), les carrés d'une
+  rangée prennent l'échelle de largeurs des photos produit
+  (`productImageSources`) au lieu des originaux ; le lien garde l'original ;
+- au-delà de quatre photos, la rangée passe à la ligne, quatre par quatre,
+  la dernière ligne centrée, au lieu de rétrécir sur une seule ligne ;
+- dans l'aperçu de l'éditeur, un clic sur un lien ne quitte plus l'éditeur :
+  il ramène à la ligne source, comme ailleurs.
+
+Le lien devient l'élément de la rangée : une règle de thème qui dimensionnait
+`.markdown-gallery img` comme élément flexible vise désormais
+`.markdown-gallery > a` (celle d'Artisagna est à revoir à la montée).
+
+Tenu par `src/features/pages/markdown.test.ts` et
+`test/browser/page-gallery.spec.mjs` (ouverture, navigation au clavier,
+fermeture, retour du focus, rangée de plus de quatre photos), dans chaque
+thème.
+
+### 13.16 Le texte en colonnes dans une page
+
+Noté le 2026-11-05 (ticket #205, lot 2 de quatre) : poser deux ou trois
+textes côte à côte dans une page, chacun avec ses titres, ses listes et ses
+photos. Syntaxe choisie par Damien le même jour : `::: colonnes` ouvre le
+bloc, `::: colonne` sépare deux colonnes, `:::` le ferme. ADR 0030. Aucun des
+jalons 0 à 10 n'avance.
+
+Fait le 2026-11-05, sans migration (PR #207, fusionnée par Damien le jour
+même, qui accepte l'ADR 0030) :
+
+- une règle de bloc de markdown-it (`src/features/pages/blocks.ts`) lit les
+  blocs nommés, sur option (`blocks`) : la page publiée et son aperçu. Les
+  noms forment une liste fermée, dont `colonnes` est le seul ; tout autre
+  `::: mot` reste du texte. Le balisage est celui du module, des classes de
+  listes fermées : jamais le texte du marchand ;
+- deux ou trois colonnes, égales ou, à deux, en proportions `1/2` ou `2/1`.
+  Elles se suivent sur téléphone et se tiennent côte à côte à partir de
+  640 pixels, en grille CSS, sans script ;
+- une colonne est une page de sa largeur : photo à côté du texte, rangée de
+  photos et sa lightbox, carte. Un bloc dans une colonne reste du texte, un
+  bloc de code garde ses lignes `:::`, un bloc non fermé court jusqu'à la fin ;
+- un bloc mal formé se dessine quand même et ne retient pas la page en
+  brouillon ; l'aperçu dit au-dessus ce qui ne va pas, avec sa ligne (une
+  seule colonne, plus de trois, proportions inconnues) ;
+- le bouton « Colonnes » de l'éditeur insère un bloc de deux colonnes, le
+  premier texte d'exemple sélectionné ;
+- la description de la page, les images qu'elle utilise et ses cartes lisent
+  les blocs : les lignes `:::` ne vont pas dans la méta-description, une photo
+  d'une colonne compte comme photo de la page ;
+- le guide de l'administration a sa section « Mettre du texte en colonnes ».
+
+Tenu par `src/features/pages/blocks.test.ts` et
+`test/browser/page-columns.spec.mjs` (disposition au bureau et sur téléphone,
+bouton, aperçu), dans chaque thème.
+
+### 13.17 Des modèles de page déclarés par le thème
+
+Noté le 2026-11-05 (ticket #205, lot 3 de quatre) : des pages de présentation
+à la mise en page imposée, « La marque » et « Où nous trouver » pour la
+première boutique réelle. Choix de Damien le même jour : les points de vente
+sont une zone répétable (une entrée par point, ajoutée, retirée, rangée), et
+l'éditeur montre l'aperçu de chaque zone et celui de la page entière. ADR
+0031. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-05, migration 0056 (PR #209, fusionnée par Damien le
+2026-11-06, qui accepte l'ADR 0031) :
+
+- un thème déclare ses modèles dans `pageModels.ts` et dessine chacun dans
+  `pages/<clé>.astro` ; un modèle sans gabarit n'est pas proposé. « Basique »,
+  la page telle qu'elle était, reste le modèle de toute page ;
+- une page garde son modèle (`pages.model`) et ses zones (`pages.zones`, en
+  JSON) dans la même ligne que son corps, écrits dans le même `UPDATE` ; les
+  photos de toutes ses zones sont comptées avec celles du corps, dans le même
+  lot (invariant 10), même celles d'un modèle qu'elle a quitté ;
+- chaque zone Markdown est rendue comme le corps (rangées et lightbox,
+  colonnes, cartes) ; les cartes et marques des zones du modèle en usage
+  retiennent un brouillon comme celles du corps, et le relais des tuiles sert
+  les cartes de ces zones ;
+- l'éditeur, extrait en composant (`MarkdownEditor.astro`), sert le corps et
+  chaque zone Markdown, avec son propre aperçu ; une liste se range, s'allonge
+  et se raccourcit par les boutons du formulaire, sans script ; « Aperçu de la
+  page » ouvre la page entière dans le thème, dans un nouvel onglet, sans
+  l'enregistrer (`/admin/pages/<id>/preview`) ;
+- le thème `atelier` porte les deux modèles témoins (choix de Damien le
+  2026-11-06) ;
+- le guide de l'administration a ses sections « Choisir un modèle de page »
+  et « Remplir une liste ».
+
+Tenu par les tests des modules (`features/pageModels`, `features/pages`),
+`test/storefront/pageModels.test.ts` (chaque thème, chaque gabarit),
+`test/integration/page-models.mjs` (D1 réel) et
+`test/browser/page-models.spec.mjs` (en `atelier`).
+
+### 13.18 L'encadré dans une page
+
+Noté le 2026-11-05 (ticket #205, lot 4 de quatre, « blocs suivants, à la
+demande ») : Damien choisit le 2026-11-06 l'encadré en premier, avant les
+questions fréquentes et le bouton. Un nom de plus dans la liste fermée des
+blocs, comme l'ADR 0030 le prévoyait, sans ADR à lui. Aucun des jalons 0 à 10
+n'avance.
+
+Fait le 2026-11-06, sans migration (PR #212, fusionnée par Damien le jour
+même ; livré, avec les lots 1 à 3, dans le socle v0.7.0) :
+
+- `::: encadré` (ou `encadre`, sans accent) ouvre le bloc, `:::` le ferme ;
+  ce qu'il tient est du Markdown comme la page : intertitres, listes, liens,
+  photos à côté du texte et rangées, cartes, colonnes. Le module
+  (`src/features/pages/blocks.ts`) écrit `<div class="markdown-box"
+  role="note">`, une note et non une région, et rien du texte du marchand ;
+- l'encadré prend le fond surélevé du thème (`surface`), son filet (`line`)
+  et l'accent sur son bord de départ : des jetons que chaque thème déclare,
+  dont le texte et les liens tiennent déjà leur contraste sur `surface`. Un
+  code y prend le fond de la page ;
+- un encadré se place dans une colonne, et son `:::` le ferme, lui, pas la
+  colonne ; un encadré dans un encadré reste du texte ;
+- rien ne suit le mot sur sa ligne : un texte écrit là ne s'affiche pas.
+  L'aperçu le dit, comme un encadré vide ou non fermé, au-dessus du bloc et
+  avec sa ligne ; la vitrine dessine l'encadré sans un mot ;
+- le bouton « Encadré » de l'éditeur entoure les lignes sélectionnées, prises
+  entières, ou insère un texte d'exemple sélectionné ;
+- le guide de l'administration a sa section « Mettre un texte en avant dans
+  un encadré ».
+
+Un ton (information, attention) s'ajouterait après le mot, en liste fermée,
+si une boutique en demande un : une page écrite avant ne changerait pas.
+
+Tenu par `src/features/pages/blocks.test.ts` et
+`test/browser/page-box.spec.mjs` (rendu dans le thème, encadré dans une
+colonne, bouton, aperçu), dans chaque thème ; `a11y.spec.mjs` passe sur la
+page à encadré du jeu d'essai.
+
+### 13.19 Le titre et la description pour les moteurs de recherche
+
+Noté le 2026-11-08 (ticket #216), en préparant le référencement de la première
+boutique réelle : aucun écran ne permettait d'écrire ce que Google affiche
+d'une page, que `Layout.astro` déduisait du nom et du début du texte. Aucun des
+jalons 0 à 10 n'avance.
+
+Fait le 2026-11-08, avec une migration additive (0057), livré dans le socle
+v0.8.0 :
+
+- `seo_title` et `seo_description`, nuls par défaut, sur `products`,
+  `categories` et `pages` ; l'accueil prend deux réglages,
+  `home_seo_title` et `home_seo_description` ;
+- un encadré « Référencement » dans l'éditeur du produit, de la catégorie et
+  de la page, et « Référencement de l'accueil » dans Réglages → Général
+  (`src/features/seo/SeoFields.astro`) : deux champs facultatifs, chacun avec
+  son compteur (repère à 60 caractères pour le titre, 160 au plus pour la
+  description, refusée au-delà), et, vides, ce que la vitrine affiche à leur
+  place ;
+- le titre saisi est écrit tel quel dans `<title>`, `og:title` et
+  `twitter:title`, sans le suffixe « — {boutique} » ; la description dans la
+  meta description, `og:description` et `twitter:description`. Vides, rien ne
+  change. Le JSON-LD du produit garde son nom et sa description ;
+- les réglages de l'accueil valent quand `/` affiche le catalogue ; un accueil
+  qui pointe vers une page ou un produit prend les champs de sa cible ;
+- la page d'une catégorie affiche sa description sous son titre ;
+- `shopctl catalog` lit deux colonnes facultatives, `seo_title` et
+  `seo_description`, avec la règle de `tags` : absente, la colonne ne dit
+  rien ; présente et vide, elle efface. `seoText()` existe deux fois, épinglé
+  sur un corpus commun comme `slugify()` ;
+- les chapitres Produits, Catégories, Pages et Réglages du guide ont leur
+  « Référencement ».
+
+Tenu par `src/features/seo/fields.test.ts`, les tests du chargeur de la fiche,
+`test/scripts/catalog.test.mjs` (colonnes absentes, vides, trop longues, contre
+les migrations réelles) et `test/integration/d1-integration.sh` (les six
+balises d'une page et d'une catégorie, contre le Worker construit).
+
+Corrigé le 2026-11-08 (ticket #218), livré dans le socle v0.8.1 : le titre et
+la description pour Google, la description d'une catégorie et leur import
+perdaient leurs espaces insécables, que `\s` reconnaît. Ils prennent la règle
+des textes du thème (#175), désormais partagée par
+`src/features/i18n/spaces.ts`, et le corpus commun de
+`test/scripts/catalog.test.mjs` a ses entrées avec U+00A0 et U+202F.
+
+### 13.20 La livraison offerte en point relais, annoncée dans le panier
+
+Noté le 2026-11-09 (tickets #220 et #221), en revoyant l'analyse du site actuel
+de la première boutique réelle : une livraison offerte dès un montant, mais en
+point relais seulement, et des frais de port que l'acheteur ne découvrait
+qu'après avoir cliqué pour payer. Damien choisit le 2026-11-09 un seuil par
+tarif, le tarif offert gardant son nom. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-09, sans migration, livré dans le socle v0.8.2 (avec le
+sous-menu de Réglages qui passe à la ligne, ticket #222) :
+
+- un tarif, à domicile ou en relais, prend « Offert dès » : à partir de ce
+  sous-total, il coûte 0 € et garde son nom, son offre relais et son mode de
+  livraison. Le prix est d'abord calculé, puis remis à zéro : un tarif offert ne
+  contourne ni le poids maximal d'un transporteur ni un poids inconnu. Le seuil
+  de zone reste lu tel quel, et ajoute toujours « Livraison offerte », à
+  domicile. Un retrait sur place n'en prend pas ;
+- le relais offert passe par `/checkout` et le choix du point comme un relais
+  payant, puis par Stripe à 0 €, avec `delivery: relay` ;
+- le document d'expédition passe en version 5 quand un tarif a un seuil, et
+  reste en version 4 sinon : un retour arrière ne ferme la livraison qu'aux
+  boutiques qui offrent un tarif, celles dont il facturerait le tarif offert ;
+- le panier et son tiroir annoncent sous le sous-total « Livraison dès … », le
+  moins cher hors retrait, et « Plus que … pour la livraison offerte », « en
+  point relais » quand seul le relais le devient, ou « Livraison offerte ».
+  Le même devis que l'étape suivante (`src/features/shipping/estimate.ts`),
+  pour la même destination ; rien quand le poids inconnu cache un tarif, que la
+  destination n'est pas servie ou que rien n'est à expédier. Avec le sélecteur
+  de pays du panier, une ligne par zone, celle du pays choisi révélée par
+  `:has()`, sans script ;
+- le chapitre Livraison du guide explique les deux seuils.
+
+Tenu par `src/features/shipping/calculator.test.ts`, `settings.test.ts`,
+`estimate.test.ts`, `test/storefront/ship-estimate-source.test.mjs` (une règle
+`:has()` par zone), `test/integration/shipping.mjs` (versions 4 et 5),
+`test/integration/checkout-relay.mjs` (panier, étape des tarifs, Stripe à 0 €)
+et `test/browser/cart.spec.mjs` (panier sans script, tiroir).
+
+### 13.21 Les textes du thème dans l'en-tête, le pied de page et la fiche
+
+Noté le 2026-11-10 (ticket #225), pour annoncer les frais de port avant le
+paiement chez la première boutique réelle : sa barre du haut, les gages de son
+pied de page et sa fiche produit disaient en dur « Paiement sécurisé par
+carte » quand le virement est proposé, et « frais de port en sus » sans
+montant. Les textes du thème (§13.8, ADR 0027) n'étaient exposés qu'à
+l'accueil. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-10, sans migration, extension de l'ADR 0027, livré dans le
+socle v0.8.3 :
+
+- `texts` sur `StorefrontShellModel` (`Header.astro`, `Footer.astro`, chaque
+  page que la coque entoure, `/checkout` et `/pay` compris) et sur
+  `ProductDetailModel` (`ProductDetail.astro`), le même enregistrement que
+  celui de l'accueil : chaque clé déclarée, le texte enregistré ou le défaut ;
+- la lecture quitte le lot du catalogue pour celui du middleware, avec les
+  réglages et les menus (`readDocumentRows()`), et seulement pour un thème qui
+  déclare des emplacements : pas d'aller-retour de plus, et l'accueil ne lit
+  plus deux fois. Les textes sont résolus une fois par requête
+  (`requestThemeTexts()`) ;
+- rien ne change à la déclaration (`texts.ts`, 50 emplacements au plus), à
+  l'écran « Textes du thème » ni au cache : tout document de la vitrine porte
+  `shell`, que l'enregistrement purge déjà ;
+- la page de connexion de l'admin, qui prend la coque sans en lire les menus,
+  affiche les textes par défaut ;
+- `CUSTOMIZING.md` dit quel gabarit lit `texts`, le chapitre « Textes du
+  thème » du guide explique comment tenir à jour la livraison et le paiement.
+
+Tenu par `test/storefront/themeTexts.test.ts` (un en-tête, un pied de page et
+une fiche qui lisent leurs textes ; ceux des thèmes livrés inchangés),
+`test/storefront/productDetailLoader.test.ts` et
+`test/integration/theme-data.mjs` (un seul appel D1 avec les réglages et les
+menus, rien de lu sans emplacement, les mêmes textes pour la coque et
+l'accueil).
+
+### 13.22 L'accès de l'agence à l'administration par un jeton à usage unique
+
+Noté le 2026-11-10 (ticket #227) : une boutique remise au commerçant n'a qu'un
+mot de passe d'administration, et l'agence n'avait qu'un moyen d'y revenir,
+`shopctl admin password`, qui le remplace. Le commerçant perdait alors ses
+sessions et devait en recevoir un nouveau. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-10, migration 0058, [ADR 0032](architecture/decisions/0032-jeton-d-acces-a-usage-unique.md)
+(PR #229, fusionnée par Damien le 2026-11-10, qui accepte l'ADR), livré dans
+le socle v0.9.0 :
+
+- `shopctl admin token --env <env>` tire un jeton de 32 octets avec le module
+  du Worker (`src/features/auth/adminToken.ts`), écrit son empreinte SHA-256
+  dans `admin_access_tokens` pour 15 minutes, la relit, puis affiche le jeton
+  une seule fois (`Reporter.reveal()`, l'exception à la règle des secrets de
+  la CLI). La commande refuse un arbre sans le module, une base sans la table et
+  une administration sans mot de passe ;
+- `/admin/token`, un formulaire POST joignable sans session comme
+  `/admin/login`, consomme le jeton en une seule requête et ouvre une session
+  ordinaire de 8 heures, liée au mot de passe courant, sans le changer. Il
+  partage avec la connexion le seau `auth` du limiteur, le compteur exact et
+  Turnstile ;
+- Réglages → **Accès de l'agence** affiche la date du dernier passage, et le
+  Worker écrit l'événement `admin_token_used`, sans le jeton. Le chapitre
+  Réglages du guide, le runbook du mot de passe (une section pour l'agence et
+  la phrase inexacte sur l'écran de changement corrigée), les responsabilités
+  annexées au contrat, `AGENTS.md` et `docs/agents/shopctl.md` suivent.
+
+Tenu par `src/features/auth/adminToken.test.ts`, `test/scripts/admin.test.mjs`
+et la section « Jeton à usage unique » de `test/integration/security.mjs`, qui
+vérifie le refus d'un jeton servi, échu, inconnu, mal formé ou absent, le
+double envoi qui n'ouvre qu'une session, le budget partagé avec la connexion et
+la session fermée par un changement de mot de passe.
+
+### 13.23 L'ordre des catégories, choisi par le commerçant
+
+Noté le 2026-11-10 (ticket #228), pour l'accueil de la première boutique
+réelle : ses vignettes de catégories et la ligne de leurs sous-catégories
+suivaient l'ordre alphabétique, écrit en dur, quand le site actuel range ses
+univers autrement (Zéro déchet en tête, Carte cadeau en dernier). Aucun des
+jalons 0 à 10 n'avance.
+
+Fait le 2026-11-10, migration 0059, sans ADR, livré dans le socle v0.9.0 :
+
+- `categories.position`, 0 par défaut. Un seul ordre, la position puis le nom
+  (`src/features/categories/order.ts`), repris par `listCategoriesStatement()`,
+  `childrenOf()` (l'accueil, `/products`, la page d'une catégorie) et
+  `buildTree()` (la liste de l'admin, la catégorie parente, les cases de la
+  fiche produit). Tant que rien n'est rangé, tout vaut 0 : l'ordre reste
+  alphabétique et aucune ligne n'est réécrite ;
+- Admin → Catégories : ↑ et ↓ sur chaque ligne, entre catégories de même
+  parente, sans script. Un déplacement écrit toute la famille 1, 2, 3… dans
+  l'ordre affiché, en un lot : déplacer dans une famille jamais rangée
+  déplace bien d'un rang, et une famille rangée se reconnaît à une position
+  au-dessus de 0, même réduite à une catégorie ;
+- une catégorie qui rejoint une famille, créée dans l'admin ou par l'import
+  CSV (`--create-categories`), ou rattachée à une autre parente, se place en
+  dernier si la famille est rangée, à sa place alphabétique sinon (une
+  sous-requête de l'écriture). Les sous-catégories d'une catégorie supprimée
+  suivent la même règle et gardent leur ordre entre elles ; arrivées dans une
+  famille jamais rangée, elles prennent leur place alphabétique ;
+- le modèle de vitrine livre `categories` et `children` dans cet ordre : un
+  thème n'a rien à changer (`CUSTOMIZING.md`). Le chapitre Catégories du guide
+  a sa section « Changer l'ordre des catégories ».
+
+Choix de Damien le 2026-11-10, la proposition du ticket : chaque niveau se
+range, avec « Monter » et « Descendre » seuls, sans glisser-déposer.
+
+Tenu par `src/features/categories/order.test.ts` et `db.test.ts` (la règle,
+le premier déplacement d'une famille jamais rangée, l'arrivée),
+`test/storefront/catalog.test.ts` (le modèle de l'accueil),
+`test/scripts/catalog.test.mjs` (l'import, contre les migrations réelles) et
+`test/integration/category-order.mjs` (déplacements, création, rattachement,
+suppression et lectures de la vitrine et de l'admin, contre un D1 réel).
+
+### 13.24 Le changement de photo de la fiche, en fondu
+
+Noté le 2026-11-16 (ticket #235), pendant la recette de la première boutique
+réelle : pour changer de photo, la galerie de la fiche faisait glisser sa piste
+devant toutes les photos d'entre les deux (`scroll-smooth`), au clic sur une
+vignette comme au choix d'une variante. Mesuré sur une copie locale de la
+boutique, fiche de 13 photos : 1,5 s de glissé devant 12 photos sur
+ordinateur, 1,1 s sur téléphone, même avec le mouvement réduit demandé. Le clic
+sur une vignette faisait aussi défiler la page et ajoutait une entrée à
+l'historique. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-16, sans migration ni ADR, livré dans le socle v0.9.2 :
+
+- la piste perd `scroll-smooth` (`ProductGallery.astro`) : sans script, une
+  vignette saute à sa photo ;
+- avec le script de la fiche, la vignette et la variante passent par une seule
+  fonction, `show()` : la piste saute sur la photo sous un voile, une copie de
+  la photo affichée que la feuille de style efface (`[data-hero-veil='out']`,
+  300 ms dans `base.css`). Une photo pas encore chargée laisse l'affichée en
+  place (`img.decode()`), avec `aria-busy` sur la piste et un indicateur
+  (`[data-hero-wait]`) qui ne paraît qu'après 250 ms ; le survol d'une
+  vignette lance le chargement. Mouvement réduit : pas de voile. Le clic sur
+  une vignette est pris par le script : ni `#pi-…` dans l'adresse, ni entrée
+  d'historique, et la page ne bouge pas ; Ctrl, Cmd ou Maj le laissent au
+  navigateur ;
+- la vignette de la photo affichée porte `aria-current`, posé par le script
+  au clic, au choix d'une variante et quand un balayage s'arrête, et dessiné
+  par `base.css` (un cadre à la couleur de la marque, sous la bordure). Sans
+  script rien n'est marqué : rien ne suivrait les clics ;
+- l'apparence est à spécificité nulle (`:where()`) dans `base.css` : un thème
+  change la durée, la courbe ou la propriété (un volet en `clip-path`) par ses
+  propres règles hors `@layer`, et le script attend seulement la fin de ce que
+  la sortie du voile a lancé (`getAnimations()`). `CUSTOMIZING.md` donne
+  l'exemple du volet.
+
+Choix de Damien le 2026-11-16, sur la question du ticket : la vignette de la
+photo affichée est marquée, avec son style, dans la même version.
+
+Tenu par `test/storefront/productDetail.test.ts` (la piste sans
+`scroll-smooth`, aucune marque écrite par le serveur) et
+`test/browser/product-gallery.spec.mjs` : une vignette mène à sa photo sans
+autre position de la piste que la première et la dernière, avec un voile qui
+s'en va, sans changer l'adresse, l'historique ni la position de la page, et la
+marque suit, balayage compris ; une photo retenue par `page.route` laisse la
+première affichée, `aria-busy` et l'indicateur jusqu'à son arrivée ; le
+mouvement réduit change la photo d'un coup, sans voile. Les trois échouent sur
+le socle v0.9.1.
+
+### 13.25 L'ordre des produits d'une catégorie, choisi par le commerçant
+
+Noté le 2026-11-16 (ticket #239), à la demande de Damien : la page d'une
+catégorie listait ses produits du plus récent au plus ancien, ou par prix ou
+par nom au choix du visiteur, sans que le commerçant puisse mettre en avant
+ceux qu'il veut. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-16, migration 0060, sans ADR (PR #241), livré dans le socle
+v0.10.0 :
+
+- une table `category_product_positions (category_id, product_id, position)`
+  plutôt qu'une colonne de `product_categories` : la page d'une catégorie
+  montre aussi les produits de ses sous-catégories, et l'ordre range ce que la
+  page montre, si bien qu'une ligne peut nommer un produit qui n'est pas coché
+  dans la catégorie elle-même. Chaque sous-catégorie a son propre ordre ;
+- Admin → Catégories → « Ordre des produits » (`/admin/categories/<id>/products`) :
+  tous les produits que la page peut montrer, hors ligne compris pour garder
+  leur place, dans l'ordre « Par défaut », chacun avec son rang dans un champ
+  numérique. Le formulaire renvoie la liste telle qu'affichée et les rangs ;
+  un produit dont le rang change est retiré puis remis à ce rang, les autres
+  gardent leur ordre (`applyRanks()`, `src/features/categories/productOrder.ts`),
+  et toute la liste est réécrite 1 à n en un lot. « Supprimer l'ordre » efface
+  les lignes de la catégorie. Sans script ;
+- vitrine : `MANUAL_ORDER` (les produits placés par position, puis les autres
+  du plus récent au plus ancien) est le tri de l'adresse nue. Sur une catégorie
+  sans ordre, il lit exactement les lignes de Nouveautés ↓, si bien que la page
+  choisit son tri avant de savoir si la catégorie a un ordre, et ne l'apprend
+  qu'au retour du lot (`hasProductOrderStatement()`), pour libeller la barre de
+  tri : « Par défaut » en tête, sans flèche ni tri inverse, sur une catégorie
+  ordonnée ; Nouveautés ↓ courant sur une autre, comme avant. Nouveautés, Prix
+  et Nom ne changent pas ; `sort=newest` reste explicite dans les liens d'une
+  catégorie ordonnée, et `?dir=asc` seul reste Nouveautés ↑. La colonne
+  `manual_position` n'est lue que sous ce tri (une sonde de clé primaire par
+  produit) ;
+- un produit sans ligne (nouveau, ou lié à la catégorie après coup, dans
+  l'admin comme par l'import CSV) suit les produits placés, du plus récent au
+  plus ancien, et la liste de l'admin le marque « Pas encore placé ». Une ligne
+  dont le produit a quitté la catégorie ne lit rien et disparaît au prochain
+  enregistrement ; supprimer le produit ou la catégorie supprime ses lignes.
+
+Choix de Damien le 2026-11-16 (cartes de décision) : l'ordre couvre tous les
+produits de la page, sous-catégories comprises ; des numéros de position
+plutôt que ↑/↓ ou le glisser-déposer.
+
+Tenu par `productOrder.test.ts` (les rangs), `src/features/products/sort.test.ts`
+(le tri d'une adresse), `test/storefront/catalog.test.ts` (la barre de tri et
+les liens de pagination) et `test/integration/category-product-order.mjs`
+(la route de l'admin, les lectures de la vitrine sous chaque tri, la
+pagination, les arrivées, les suppressions, une liste de 130 produits, contre
+un D1 réel).
+
+### 13.26 Les instructions d'un tarif pour l'acheteur, et le retrait prêt
+
+Noté le 2026-11-16 (tickets #237 et #238), pour la première boutique réelle :
+un retrait sur place ne disait à l'acheteur ni où ni quand venir, et la
+commande d'un retrait se « marquait comme expédiée », avec transporteur,
+numéro de suivi et l'e-mail « Votre commande est en route ». Aucun des jalons
+0 à 10 n'avance.
+
+Fait le 2026-11-16, migration 0061, sans ADR (PR #244), livré dans le socle
+v0.10.0 :
+
+- chaque tarif, quel que soit son mode, peut porter des « Instructions pour
+  l'acheteur » : du Markdown de 500 caractères au plus, rendu par
+  `renderMarkdown()` (le HTML brut reste du texte), sans image, refusée à
+  l'enregistrement (`src/features/shipping/instructions.ts`). Le document de
+  livraison passe en version 6 seulement quand un tarif en a
+  (`shippingSchemaFor`), en 4 ou 5 sinon : une boutique sans instructions
+  reste lisible par un socle antérieur. La livraison offerte de la zone n'en
+  a pas ;
+- à /checkout, le texte se lit sous son tarif, hors de son libellé, lié au
+  bouton radio par `aria-describedby` (`.shipping-instructions`, à
+  spécificité nulle dans `base.css`). Une carte vers une zone dont un tarif a
+  des instructions passe par /checkout (`zoneHasInstructions`), comme pour un
+  point relais : Stripe ne reçoit que le tarif choisi ;
+- la commande garde sa copie (`orders.shipping_instructions`), prise au
+  paiement comme `shipping_label` : par `pending_payments` pour les moyens
+  qui règlent depuis leur ligne en attente, par les métadonnées du tarif
+  Stripe (`instructions`, 500 caractères comme la limite de Stripe) pour la
+  carte. Le JSON de `/api/checkout` les renvoie ;
+- après le paiement, une section « Livraison » (le tarif et ses instructions)
+  sur la page de commande, dans l'e-mail de confirmation et dans celui
+  d'expédition, avant le point relais. L'HTML des e-mails passe par
+  `src/features/email/markdown.ts` (styles en ligne, liens absolus, titres en
+  paragraphes gras), le texte reste tel qu'écrit. L'e-mail de nouvelle
+  commande nomme le tarif choisi ; la fiche de l'admin rappelle les
+  instructions données ;
+- une commande dont `delivery_method` vaut `pickup` (la donnée, jamais le
+  libellé) a sur sa fiche une section « Retrait » et « Marquer comme prête à
+  retirer », sans transporteur ni suivi ; l'état enregistré reste
+  `fulfilled`. La liste dit « À préparer » puis « Prête à retirer »
+  (`src/features/orders/fulfillment.ts`) ; le filtre et la colonne prennent
+  les mots « Traitement », « À traiter » et « Traitée » ;
+- l'e-mail « Votre commande … est prête à retirer » (le genre
+  `order-pickup-ready` de la file d'envoi, sans migration) nomme le lieu, le
+  tarif choisi, avec ses instructions. « Votre commande est en route » ne
+  part jamais pour un retrait : un avis d'expédition en file pour un retrait,
+  mis par un socle antérieur ou un autre chemin, part comme l'avis de
+  retrait, sous sa clé d'idempotence ; un avis de retrait pour une commande
+  qui n'en est pas un est sauté ;
+- l'outil MCP `fulfill_order` dit un retrait prêt (`ready_for_pickup`), sans
+  transporteur, et une commande lue par le MCP donne `delivery_method` et
+  `shipping_instructions` ;
+- le guide : « Donner des instructions à l'acheteur » (Livraison),
+  « Préparer un retrait sur place » et le filtre « Traitement » (Commandes).
+
+Choix de Damien le 2026-11-16 : un seul état, « Prête à retirer », sans
+« Retirée » ; des mots neutres pour le filtre et la colonne de la liste,
+chaque ligne gardant « Expédiée » ou « Prête à retirer ».
+
+Tenu par `settings.test.ts` et `calculator.test.ts` (le document, le
+formulaire, les options), `email/markdown.test.ts` et
+`orderPickupReady.test.ts` (les e-mails), `outbox.test.ts` (un retrait jamais
+« en route »), `orders/fulfillment.test.ts`, `stripeWebhook.test.ts`,
+`test/integration/shipping-instructions.mjs` (le texte sous son tarif, la
+copie sur la commande par chaque chemin, la carte par /checkout, la fiche
+d'un retrait, contre le Worker construit) et
+`test/browser/checkout-instructions.spec.mjs` (le champ de l'admin
+enregistré, le texte sous son tarif qui décrit le bouton radio, la carte
+marquée une fois choisie, sans défilement de côté, axe).
+
+### 13.27 Une catégorie cachée
+
+Noté le 2026-11-16 (ticket #240) : pour retirer une catégorie de la boutique,
+le temps d'une saison ou pendant qu'on la prépare, il fallait la supprimer, et
+perdre son rangement, son image, sa description et le classement de ses
+produits. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-16, migration 0062, sans ADR (PR #242), livré dans le socle
+v0.10.0 :
+
+- `categories.hidden`, 0 par défaut, et la case « Cacher cette catégorie » de
+  son formulaire. Une catégorie cachée l'est avec toute sa branche : la règle
+  est une seule sous-requête, `HIDDEN_CATEGORY_IDS`
+  (`src/features/categories/visibility.ts`), chaque catégorie cachée puis tout
+  ce qui est dessous. Elle part d'un index partiel (`hidden = 1`) : les menus la
+  lisent à chaque requête de la vitrine, et sans catégorie cachée son coût ne
+  grandit pas avec le nombre de catégories ;
+- la vitrine passe par elle partout où elle liste, lie ou ouvre une catégorie :
+  `/categories/<slug>` en 404 (`getVisibleCategoryBySlug()`), l'accueil et
+  `/products` (`listVisibleCategoriesStatement()`, si bien qu'un thème ne la
+  reçoit jamais), la ligne des sous-catégories, `sitemap.xml`, `llms.txt`, la
+  fiche produit et l'API publique (`categoriesForProduct()`, qui ne donne les
+  cachées que sur demande : la fiche de l'admin, dont le formulaire réécrit
+  tout, et l'index sémantique, que cacher ne recalcule pas). La page d'une
+  catégorie parente ne descend plus dans une sous-catégorie cachée ;
+- ses produits restent en vente : le catalogue, la recherche et leur fiche ne
+  changent pas. Un produit se cache par sa propre case « Actif » ;
+- un lien de menu vers la branche devient indisponible, comme vers une page en
+  brouillon : la vitrine le tait, Admin → Navigation le signale (« Catégorie
+  cachée — invisible sur la vitrine ») et le garde pour le retour de la
+  catégorie ; le sélecteur ne propose pas une catégorie cachée, et l'ajout la
+  refuse ;
+- l'admin dit « Cachée » ou « Cachée avec sa catégorie parente » dans la liste
+  des catégories (`flattenTree()`, la même règle lue dans l'arbre qu'il a
+  déjà), « (cachée) » à côté de la case de la fiche produit. Le chapitre
+  Catégories du guide a sa section « Cacher une catégorie ».
+
+Choix de Damien le 2026-11-16 (carte de décision) : introuvable pour les
+visiteurs, en 404, avec ses sous-catégories ; ses produits restent en vente.
+
+Tenu par `src/features/categories/db.test.ts` (la branche dans l'arbre de
+l'admin), `form.test.ts` (la case) et `test/integration/category-hidden.mjs`,
+contre un D1 réel : listes de la vitrine et de l'admin d'accord, 404 de la
+catégorie et de ses sous-catégories, page de la parente, fiche, API, menus et
+leur sélecteur, produits toujours au catalogue, retour à l'identique en
+décochant, coût de la règle sans catégorie cachée.
+
+### 13.28 L'optimisation des images au dépôt, possible dans chaque boutique
+
+Noté le 2026-11-16, pendant la recette de la première boutique réelle, à la
+demande de Damien : une photo déposée y est stockée et servie telle quelle. Le
+socle sait la réduire et la convertir en WebP au dépôt (« Optimiser les images
+à l'import », `optimizeUpload()`), mais par la liaison Cloudflare Images, que
+le gabarit Wrangler ne déclarait pas : l'option restait grisée, et une boutique
+ne pouvait pas l'ajouter, puisque son `wrangler.jsonc` est rendu depuis le
+gabarit et qu'une retouche à la main disparaît au déploiement suivant. Aucun des
+jalons 0 à 10 n'avance.
+
+Fait le 2026-11-16, sans migration ni ADR (PR #245), livré dans le socle
+v0.10.0 :
+
+- `wrangler.template.jsonc` déclare `"images": { "binding": "IMAGES" }` pour
+  chaque boutique, et le `wrangler.jsonc` du socle aussi. La liaison ne coûte
+  rien tant que l'option est éteinte, et elle reste éteinte par défaut
+  (`images.optimizeOnUpload: false`) : une boutique l'allume dans
+  `src/store.config.ts`, pour tous ses environnements, ou dans Admin →
+  Réglages → Général, pour un seul ;
+- allumée, une photo déposée coûte une transformation unique, une seule fois.
+  Le plan Images gratuit, celui de tout compte par défaut, en donne 5 000 par
+  mois, refuse la suivante et ne facture rien (tarifs de Cloudflare Images,
+  mis à jour le 19 octobre 2026) ; une transformation refusée ou en échec garde
+  l'original, comme avant ;
+- rien ne change pour l'import CSV (`shopctl catalog`), qui écrit dans R2 sans
+  passer par le Worker, ni pour la diffusion « Cloudflare à la demande », qui
+  transforme à l'affichage depuis le domaine d'images de production.
+
+Tenu par `test/scripts/prepare-client.test.mjs` : chaque boutique témoin rend
+la liaison. Le test échoue sur le socle v0.9.2.
+
+### 13.29 Un ornement du thème dans le titre d'une page
+
+Noté le 2026-11-17 (ticket #251), pour les titres de la première boutique
+réelle : son thème signe ses grands titres d'une feuille, et Damien veut la
+placer en écrivant `[feuille]` dans le titre. Le thème le fait pour ce qu'il
+dessine, mais le socle imprimait aussi le titre d'une page en texte seul, et le
+code y paraissait en toutes lettres. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-17, sans migration ni ADR (PR #252), livré dans le socle
+v0.10.2 :
+
+- le thème déclare ses codes dans un fichier facultatif,
+  `src/themes/<id>/titles.ts` (`export const titleMarks = ['feuille']`), lu au
+  build par `#theme/titles.ts` comme `texts.ts` et `pageModels.ts`
+  (`src/features/titleMarks/active.ts`). Un mot en minuscules, lettres et
+  chiffres, traits d'union entre eux, vingt au plus ; un mot invalide est
+  écarté et la suite échoue sur la déclaration ;
+- une fonction pure, `plainTitle()` (`src/features/titleMarks/marks.ts`),
+  retire chaque code déclaré (casse indifférente, espaces tolérées entre les
+  crochets) et ses espaces, sans en laisser en tête, en fin ni devant un point
+  ou une virgule ; l'espace insécable devant « ? » reste. Un lien Markdown
+  `[mot](…)` n'est pas un code ;
+- elle s'applique là où le titre d'une page devient du texte seul : le titre
+  du document (`<title>`, `og:title`, `twitter:title`) de la page et de son
+  aperçu, `llms.txt`, le texte d'un menu sans libellé (vitrine, aperçu et
+  écran Navigation, son texte grisé compris), la description qu'une page à
+  modèle au corps vide tire de ses zones, et le **Titre pour Google** grisé de
+  l'éditeur. Rempli, le **Titre pour Google** reste pris tel quel ;
+- le gabarit reçoit le titre tel qu'il est écrit (`ContentPageModel.title`,
+  `ModelPageModel.title`, les zones), et le thème dessine l'ornement ;
+- l'éditeur de page annonce les codes sous **Titre** (« Codes du thème :
+  [feuille] »), et le chapitre Pages du guide a sa section « Placer un
+  ornement dans le titre » ;
+- rien ne change pour un thème sans déclaration : les thèmes livrés n'en
+  déclarent aucun. Les noms de produit et de catégorie restent hors du ticket :
+  ils partent dans les commandes, Stripe et les e-mails.
+
+Choix de Damien le 2026-11-17 (carte de décision) : les trois propositions du
+ticket, une liste déclarée, la ligne « Codes du thème » dans l'éditeur, les
+produits et les catégories hors du ticket.
+
+Tenu par `src/features/titleMarks/marks.test.ts` (la règle), par
+`test/storefront/titleMarks.test.ts`, avec un thème de fixture qui déclare
+`feuille` (titre du document, `llms.txt`, menu et description sans le code,
+gabarit avec ; chaque thème du disque tenu aux règles) et par
+`src/features/navigation/db.test.ts` (libellé et noms de produit inchangés).
+
+### 13.30 Alléger les photos déjà déposées
+
+Noté le 2026-11-17 (ticket #255), pendant la recette de la première boutique
+réelle : la cliente y avait déposé des photos de plus de 2 Mo avant que
+l'optimisation au dépôt (§13.28) soit allumée. Elles restent servies telles
+quelles partout où elles paraissent, et le socle n'avait rien pour les
+reprendre. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-17, migration 0063, sans ADR, livré dans le socle v0.11.0 :
+
+- Médias signale sous « Photos lourdes » les photos plus larges que
+  `images.maxWidth` ou de plus de 500 Ko, en JPEG, PNG ou WebP et pas encore
+  traitées, avec leur nombre et leur poids, et offre « Optimiser les photos
+  lourdes » et, sous chacune, « Optimiser ». La règle existe deux fois, en
+  TypeScript pour la grille (`isOptimizable()`) et en SQL pour les comptes
+  (`OPTIMIZABLE_SQL`, `src/features/media/optimize.ts`). Un GIF, une
+  « Ancienne image » sans type ni poids et une clé hors de `media/` ne sont
+  jamais proposés ;
+- une photo passe par la transformation du dépôt, une seule fonction pour les
+  deux (`transformForStorage()`, `src/features/media/transform.ts`) : largeur
+  ramenée à `maxWidth`, WebP en qualité 82. Un résultat qui ne gagne pas un
+  cinquième du poids est écarté : la photo est marquée (`optimized_at`) et
+  gardée telle quelle ;
+- jamais par-dessus l'ancien objet : `/images/*` est servi immuable un an, les
+  transformations à la demande sont indexées par l'adresse de la source et la
+  réserve des sauvegardes scelle un objet par clé (ADR 0019). Le fichier
+  allégé prend une nouvelle clé ; la ligne `media` (même id, même identifiant
+  public) et chaque référence (galerie et photo principale d'un produit,
+  catégorie, logo, corps et zones d'une page, par leur adresse) y passent dans
+  un seul lot, chaque écriture gardée sur la ligne déjà déplacée, et l'ancien
+  objet est effacé en dernier. Une variante garde sa photo, qui désigne la
+  ligne de galerie et non la clé ; `page_media` ne bouge pas ;
+- la première clé reste dans `media.source_key` (index unique partiel) :
+  `shopctl catalog` y retrouve la clé qu'il tire des octets du fichier, si
+  bien qu'un nouvel import n'envoie rien et qu'une galerie reconstruite nomme
+  le fichier allégé ;
+- un passage sur toutes les photos lourdes est une suite de formulaires
+  (`POST /api/admin/media/optimize`), cinq photos par requête (six
+  instructions D1 chacune, sous les cinquante par invocation du plan Workers
+  gratuit), avec un curseur qui l'achève même quand une photo échoue. La page
+  enchaîne seule avec un script, par « Continuer » sans. Puis le cache de la
+  vitrine est purgé et, en diffusion « Cloudflare à la demande », les tailles
+  de chaque nouvelle clé sont préchauffées, comme au dépôt ;
+- sans liaison IMAGES, Médias ne propose rien.
+
+Choix de Damien le 2026-11-17 (carte de décision) : le bouton dans Médias, le
+seuil « plus large que `images.maxWidth` ou de plus de 500 Ko », l'original
+effacé une fois remplacé.
+
+Tenu par `src/features/media/optimize.test.ts` (la règle, le décompte d'un
+passage, l'adresse du compte rendu), par `test/integration/media-optimize.mjs`
+(D1 réel et liaison Images hors ligne de miniflare : chaque référence
+déplacée, variante comprise ; photo gardée ; photos écartées sans lecture du
+bucket ; échecs sans effet ; ligne changée entre-temps ; règle SQL égale à la
+règle TypeScript ; un passage qui atteint chaque photo une fois) et par
+`test/scripts/catalog.test.mjs` (réimport sans envoi après une optimisation,
+galerie reconstruite sur le fichier allégé).
+
+### 13.31 Un champ de personnalisation demandé avec une option
+
+Noté le 2026-11-18, pendant la mise en place de la première boutique réelle :
+sa chaussette de Noël vend le prénom floqué par une option « Personnalisation »
+à 3 €, et le champ « Prénom ou mot de noël » était demandé, et obligatoire, à
+tout acheteur, option cochée ou non. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-18, migration 0064, en amendement de
+l'[ADR 0022](architecture/decisions/0022-produits-personnalisables.md),
+pour le socle v0.12.0 :
+
+- `product_custom_fields.extra_id`, réglé sous « Afficher » dans la section
+  « Personnalisation » de la fiche d'administration : « Toujours », ou
+  « Avec … » l'une des options déjà enregistrées du produit ;
+- un tel champ n'est demandé qu'à une ligne qui porte l'option, obligatoire
+  alors s'il l'est ; sans elle, son texte est écarté, jamais vendu sans
+  l'option. Une seule règle, `checkCustomization(fields, values, extras)`,
+  qui reçoit les options résolues de la ligne : ajout au panier, panier relu,
+  `/express`, `/checkout` et `/api/checkout` (formulaire et JSON) ;
+- sur la fiche, le champ est sous la case de l'option, montré par `base.css`
+  quand elle est cochée (`:has()`, sans script), désactivé par le script de
+  la fiche tant qu'il est caché, rendu obligatoire quand il paraît ; sans
+  script, le serveur refuse le champ vide ;
+- l'éditeur refuse de supprimer une option dont dépend un champ, et d'en
+  nommer une d'un autre produit ; un champ dont l'option a disparu n'est
+  demandé à personne ;
+- l'API JSON donne `extra_id` (`xtra_…` ou `null`) sur chaque champ de
+  `customization_fields`, et `llms.txt` le dit ;
+- le chapitre Produits du guide a sa section « Un champ demandé seulement
+  avec une option ».
+
+Choix faits sans attendre Damien, à revoir s'il le conteste : une option
+seulement par champ, pas de variante ; le texte d'un champ dont l'option
+n'est pas prise écarté plutôt que refusé.
+
+Tenu par `src/features/products/customization.test.ts` et
+`customFields.test.ts` (la règle, le refus de l'éditeur avant et après la
+traduction des identifiants), `test/storefront/productDetail.test.ts` et
+`productDetailLoader.test.ts` (le champ sous sa case, jamais `required` dans
+le balisage, un champ orphelin tu), `test/integration/customization.mjs`
+(fiche, panier, ligne qui perd son option, achat immédiat, API JSON,
+éditeur) et `test/browser/product-customization.spec.mjs` (avec et sans
+script, sur bureau et téléphone).
+
+### 13.32 Des codes promo saisis dans la boutique
+
+Demandé par Damien le 2026-11-19 : que l'acheteur saisisse son code de
+réduction ou sa carte cadeau dans le panier ou à la commande, et que le code
+s'applique ensuite au paiement, au lieu de le taper sur la page de Stripe,
+hors du site. Aucun des jalons 0 à 10 n'avance.
+
+Choix de Damien, le même jour : les codes se créent dans l'administration et
+valent pour tous les moyens de paiement ; une carte cadeau est un code à
+montant fixe, utilisable une fois ; une carte à solde sera un ticket à part.
+
+Fait le 2026-11-19, migration 0065, par
+l'[ADR 0033](architecture/decisions/0033-codes-promo.md) (PR #258,
+fusionnée par Damien le 2026-11-19, qui accepte l'ADR), pour le socle
+v0.13.0 :
+
+- l'écran Admin → Codes promo : la liste avec l'état et les utilisations de
+  chaque code, « Nouveau code », « Nouvelle carte cadeau » (montant fixe, une
+  utilisation, un an), la modification, « Désactiver » et « Supprimer » (un
+  code utilisé se désactive) ; un chapitre du guide ;
+- la règle, pure (`src/features/discounts/code.ts`) : pourcentage ou montant
+  des articles, jamais de la livraison, plafonné ; minimum, dates dans le
+  fuseau de la boutique, nombre d'utilisations ; un code tiré au hasard
+  (60 bits) quand le champ est vide ;
+- le champ « Code promo ou carte cadeau » dans le panier (« Appliquer »,
+  « Retirer le code », cookie `discount`), l'achat immédiat et l'étape
+  d'adresse de `/checkout`, affiché dès qu'un code est actif ; le code est
+  rejugé à chaque étape et par `/api/checkout` ;
+- les utilisations comptées sur les commandes et les réservations qui tiennent
+  le code, la réservation gardée par le code dans la même instruction que le
+  stock ; deux index partiels ;
+- Stripe reçoit un coupon du montant exact, à usage unique, nommé d'après le
+  code, et n'ouvre plus son propre champ ; le virement, Lightning, OpenNode et
+  la démonstration demandent le total net (`pending_payments.discount_cents`) ;
+  un panier entièrement payé par le code est refusé là où rien ne peut se
+  régler ;
+- l'API JSON prend `discount_code` et rend `discount` ; le code paraît dans
+  les récapitulatifs, la page de commande, l'e-mail de confirmation et la
+  fiche commande.
+
+Choix faits sans attendre Damien, à revoir s'il le conteste : un seul code
+par commande ; le champ caché tant qu'aucun code n'est actif ; le refus d'un
+code inconnu, désactivé, pas encore ouvert ou épuisé dit la même phrase.
+
+Tenu par `src/features/discounts/code.test.ts` et `form.test.ts`,
+`test/integration/history-reads.mjs` (le compte des utilisations) et
+`test/integration/discount-codes.mjs` (écran, panier, démonstration, carte
+cadeau, Stripe, virement, API JSON).
+
+### 13.33 La mesure d'audience par Umami
+
+Demandé par Damien le 2026-11-23 : pouvoir brancher Umami, l'outil de mesure
+d'audience sans cookie, sur les boutiques. Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-23, sans migration, par
+l'[ADR 0034](architecture/decisions/0034-mesure-d-audience-umami.md) (PR #266,
+fusionnée par Damien le 2026-11-23, qui accepte l'ADR), pour le socle
+v0.13.2 :
+
+- Admin → Réglages → Mesure d'audience : **Adresse du script** et
+  **Identifiant du site**, les deux ou aucun, le code de suivi collé entier
+  accepté ; éteint par défaut ;
+- le traceur dans le `<head>` de la vitrine, différé, chargé directement
+  depuis le serveur d'Umami (choix de Damien, le 2026-11-23 ; le relais par
+  le Worker est l'alternative écartée de l'ADR) ;
+- jamais sur `/admin`, ni sur une page qui pose `no-referrer` (commande,
+  paiement), ni pour un navigateur qui porte `admin_hint` ; le chemin sans
+  paramètres, sauf ceux de campagne `utm_*` ; `data-do-not-track` ; seul
+  l'hôte de `CANONICAL_ORIGIN` compté ;
+- une section « Mesure d’audience » au chapitre Réglages du guide, qui
+  demande de nommer Umami dans la politique de confidentialité.
+
+Tenu par `src/features/audience/umami.test.ts`, `beforeSend.test.ts` et
+`test/integration/audience.mjs` (réglage, vitrine, admin, commande et
+paiement, arrêt).
+
+### 13.34 Le rapport trimestriel au commerçant
+
+Demandé par Damien le 2026-11-23 : le rapport trimestriel automatique des
+sites vitrines de l'agence, pour toutes les boutiques, présentes et à venir.
+Aucun des jalons 0 à 10 n'avance.
+
+Fait le 2026-11-23, sans migration, par
+l'[ADR 0035](architecture/decisions/0035-rapport-trimestriel.md) (PR #268,
+fusionnée par Damien le 2026-11-23, qui accepte l'ADR), pour le socle v0.13.3. Choix de Damien : dans le socle, lancé par la flotte,
+publié dans une issue du dépôt de la boutique, ventes comprises.
+
+- `shopctl report --env production` : ventes (agrégats de la base de
+  production), évolutions (fusions du trimestre, notes des versions du socle
+  franchies, lignes « Pour le client »), référencement (Google Search Console,
+  compte de service de l'agence) et fréquentation (Umami, le site des
+  réglages), puis un message prêt à envoyer ; `--out`, `--publish`,
+  `--current`, `--quarter`, `--since` ;
+- une source illisible ou non raccordée est dite, et le rapport sort avec les
+  autres ;
+- la publication refuse, avant toute lecture, un dépôt qui n'est pas privé ou
+  dont les issues sont coupées ;
+- le workflow « Quarterly report » du dépôt de flotte (`fleet init`), le 5
+  janvier, avril, juillet et octobre, depuis l'environnement `report` que pose
+  `fleet repo` ; le journal public n'en garde que le résumé ; seules les
+  boutiques qui ont un `reportSince` dans `fleet.json` (PR #270, socle
+  v0.13.4) ; boutiques sous v0.13.3 écartées ;
+- la clé Umami d'un serveur de l'agence part en `Authorization: Bearer`, celle
+  d'Umami Cloud dans `x-umami-api-key` (socle v0.13.5) : le premier rapport
+  de la flotte, le 2026-11-25, a reçu un 401 du serveur Umami de l'agence,
+  qui ignore l'en-tête d'Umami Cloud ;
+- la procédure : `docs/operations/rapport-trimestriel.md`.
+
+Tenu par `test/scripts/report.test.mjs` et
+`test/scripts/fleet-repository.test.mjs`.
+
+Reste à faire par l'agence, après la publication de v0.13.4 : le jeton de
+publication, le compte de service Google et la clé Umami, `fleet init` et
+`fleet repo` dans le dépôt de flotte, puis, par boutique, la montée du socle,
+un dépôt privé avec ses issues, la propriété Search Console partagée et
+`reportSince`.
+
+### 13.35 Ce que la vitrine dit aux moteurs de recherche
+
+Relevé par l'audit SEO d'une boutique en ligne, le 2026-11-28 : une copie en
+http, la plus grande liste du catalogue rattachée à l'accueil, le panier et la
+recherche indexables, les tris parcourus, un robots.txt qui interdit ce que
+llms.txt annonce. Damien a ouvert les tickets #273 à #277, #281 et #283, et
+demandé de les traiter le 2026-11-29. Aucun des jalons 0 à 10 n'avance.
+
+Pour le socle v0.14.0, sans migration, avec l'option que chaque ticket
+proposait :
+
+- #273 : `CANONICAL_ORIGIN` rendu depuis le domaine de l'environnement, vide
+  sans domaine ; sans valeur, l'origine de la requête, jamais en `http:` hors
+  du poste du développeur ; « Always Use HTTPS » à la section 4 de la
+  procédure de mise en ligne ;
+- #274 : le thème déclare un accueil vitrine dans `home.ts`
+  (`homeShowcase`) ; `/products` est alors son propre canonique et le sitemap
+  le liste ;
+- #275 : `noindex` pour une page, sans canonique : le panier, la recherche,
+  la 404 ;
+- #276 : `rel="nofollow"` sur les liens de tri ;
+- #281, première moitié : robots.txt ouvre `/api/products` et
+  `/api/checkout`, qui répondent `X-Robots-Tag: noindex`.
+
+Tenu par `src/features/seo/indexing.test.ts`, `robots.test.ts`,
+`sitemap.test.ts`, `src/features/storefront/showcase.test.ts`,
+`src/features/http/origin.test.ts`, `test/storefront/catalog.test.ts` (le
+thème actif aux deux adresses) et `test/integration/indexing.mjs`.
+
+Reste : #277 (`<lastmod>` du sitemap, avec une migration), #283 (une image
+de partage pour l'accueil, les catégories et les pages) et la seconde moitié
+de #281 (le réglage des robots d'IA), qui attendent des décisions.
+
+### 13.36 Ce que les robots d'IA font de la boutique
+
+La seconde moitié du ticket #281, que v0.14.0 laissait à trois décisions,
+prises le 2026-11-30 : le réglage va dans `store.config.ts` (choix de Damien,
+pour qu'il change avec AI Crawl Control, au même Deploy) ; `Content-Signal`
+s'écrit ; l'achat par agent reste ouvert par défaut, comme le ticket le
+proposait. Le commerçant de la première boutique à le régler a répondu : citer
+oui, entraîner non, acheter non.
+
+Pour le socle v0.15.0, sans migration :
+
+- `ai: { answerEngines, training, agentCheckout }` dans `SiteConfig`, tout
+  ouvert par défaut ; la valeur par défaut vit dans
+  `src/features/seo/robots.ts`, que Node charge sans le runtime ;
+- robots.txt : un groupe `Disallow: /` par famille refusée, et, dès qu'un
+  usage l'est, `Content-Signal` sous `User-agent: *` avec un commentaire qui
+  réserve les droits (article 4 de la directive 2019/790) ; `/api/checkout`
+  et le point MCP fermés quand l'achat par agent l'est ; sans réglage, le
+  fichier de v0.14.0 ;
+- llms.txt : ni « For agents » ni point MCP quand l'achat par agent est
+  coupé, « Catalog data » à la place ;
+- le checkout JSON reste servi : les contrôles distants achètent par lui ;
+- la section 4 de la procédure de mise en ligne aligne AI Crawl Control.
+
+Tenu par `src/features/seo/robots.test.ts` (les huit combinaisons, et chaque
+chemin que llms.txt annonce permis par robots.txt), `llms.test.ts` et
+`test/integration/indexing.mjs`, qui lit le réglage du build.
+
+Reste #277 et #283, qui attendent des décisions.
+
+### 13.37 Les prix, les dates et les conditions que lisent les moteurs
+
+Suite de l'audit du 2026-11-28 : Damien a demandé le 2026-11-30 de traiter
+les tickets #277 à #282. Aucun des jalons 0 à 10 n'avance. Deux migrations,
+0066 et 0067, livrées dans le socle v0.15.0 avec la seconde moitié de #281
+(§13.36).
+
+- #280 : llms.txt et `/api/products` disent le prix de la fiche, le plus bas
+  des variantes, avec « from » (llms.txt) ou `price_varies` (JSON) quand il
+  varie (`features/products/displayPrice.ts`, une règle pour toutes les
+  surfaces) ;
+- #282 : le texte long d'une catégorie (migration 0066), en Markdown, sous
+  sa grille, sur sa première page ;
+- #277 : `<lastmod>` au sitemap. `updated_at` des produits et des catégories
+  (migration 0067) bouge par déclencheurs SQL pour un UPDATE ou un DELETE
+  qu'un visiteur verrait, le stock seulement entre « en stock » et « épuisé »,
+  et par le code pour un INSERT : un déclencheur d'INSERT daterait chaque
+  ligne qu'une restauration remet, et sa preuve échouerait. Les lignes
+  existantes restent sans date jusqu'à leur prochain changement. Le
+  déclencheur de l'index de recherche (migration 0003) ne suit plus que le nom
+  et la description : il se déclenchait aussi pour la date, au milieu du
+  renommage, et SQLite refusait de renommer un produit ;
+- #278 : `ProductGroup` et une `Offer` par variante, son prix, son stock, sa
+  photo, au lieu de l'`AggregateOffer` du ticket (choix de Damien : les
+  fiches de marchand de Google la refusent) ; toutes les photos de la
+  galerie ; pas de photo plutôt que l'image d'attente ; l'adresse de chaque
+  variante est au §13.44 ;
+- #279 : le graphe `OnlineStore` + `WebSite` sur chaque page, `BreadcrumbList`
+  sur les catégories et les fiches, `brand`, `sku`, `itemCondition` et
+  `seller` sur chaque offre. Réglages → Référencement → Votre boutique dans
+  Google : les pages ailleurs (`sameAs`), le délai de préparation
+  (`handlingTime`) et les retours (`hasMerchantReturnPolicy`, quatorze jours
+  au moins, refusés pour un article dont chaque achat porte un texte
+  obligatoire). Les frais de port (`shippingDetails`) sont, zone par zone, la
+  livraison à domicile la moins chère que la caisse compterait pour l'article
+  seul ; une zone « * », une zone au poids pour un article sans poids, le
+  retrait et le relais n'en annoncent pas.
+
+Tenu par `displayPrice.test.ts`, `llms.test.ts`, `sitemap.test.ts`,
+`merchant.test.ts`, `structuredData.test.ts`,
+`test/storefront/productDetailLoader.test.ts`, `test/integration/lastmod.mjs`
+(les déclencheurs contre un vrai D1, et une restauration qui remet les dates
+telles quelles) et `catalog.test.mjs` (un renommage contre SQLite, l'index de
+recherche intact).
+
+Reste : le délai d'acheminement (`transitTime`), qui dépend de la zone et
+demanderait un champ par zone dans Admin → Livraison, et #283.
+
+### 13.38 La facture numérotée
+
+Demandé par Damien le 2026-12-08 : un système de facturation dans le socle,
+cadré d'abord par des questions. L'étude (« Facturation dans le socle
+minshop : cadrage et questions », 2026-12-08) en a posé dix-huit ; Damien a
+retenu les recommandations le même jour, et demandé que le module reste
+activable ou non pour chaque boutique. Aucun des jalons 0 à 10 n'avance.
+
+L'[ADR 0036](architecture/decisions/0036-facture-numerotee.md) (PR #288,
+fusionnée par Damien le 2026-12-08, qui accepte l'ADR) amende l'ADR 0010 : `commerce.invoiceStrategy: invoice` est construit.
+
+- l'interrupteur : `invoiceStrategy: invoice` au manifeste et
+  `invoicing: { enabled: true }` dans `src/store.config.ts`, que
+  `config:validate` compare (`scripts/store-invoicing.mjs`) ; éteint par
+  défaut, réglé par l'agence, jamais par un bouton du commerçant ;
+- l'identité du vendeur dans Admin → Réglages → Facturation ; le module n'est
+  en service qu'une fois elle complète ;
+- une facture par commande payée, numérotée dans le lot de `recordPaidOrder`
+  (`F-AAAA-NNNNNN`, `TEST-F` et « SPÉCIMEN » hors production), document figé
+  dans `invoices` (migration 0068), que des déclencheurs protègent ;
+- le PDF écrit par le Worker, sans dépendance (`features/invoices/pdf/`),
+  joint à l'e-mail de confirmation, téléchargeable depuis la page de commande,
+  copié une fois dans `FILES/invoices/` par le cron, sous un verrou R2 de dix
+  ans que `shopctl provision` pose en production ; Admin → Factures ;
+- un avoir (`AV-AAAA-NNNNNN`) par remboursement réussi, joint à l'avis de
+  remboursement, et une facture qui annule l'avoir d'une saisie corrigée ; le
+  journal des ventes (CSV par année) ; la facture gardée et signalée à
+  l'effacement RGPD ; une restauration qui refuse une base facturée et nomme
+  les planchers à poser (`invoice_floors`).
+
+Le lot suivant, le 2026-12-09 (sans migration) :
+
+- l'adresse de facturation de `/checkout` pour le virement, Lightning et
+  OpenNode : la case « Adresse de facturation différente » sous l'adresse de
+  livraison, et l'étape de l'adresse d'un panier sans livraison, qui passe
+  alors par `/checkout` et y passe la commande ; l'adresse part avec la
+  réservation (`bill_address`) jusqu'à la commande et sa facture
+  (`features/invoices/billing.ts`, `test/integration/checkout-billing.mjs`) ;
+- après une restauration, la boutique relit `FILES/invoices/` avant de
+  numéroter et pose elle-même ses planchers (`features/invoices/floors.ts`,
+  demande `invoice_floors_pending` posée par `shopctl restore`) ; les factures
+  reviennent sans date d'archivage, et le cron les réécrit dans le bucket de
+  la boutique restaurée, ce qui emporte l'archive vers un autre compte.
+
+Les deux lots sont livrés dans le socle v0.15.0, éteints par défaut. Avant
+d'allumer le module dans une production : un spécimen (préproduction) relu
+par son expert-comptable. Reste, avant l'été 2027 : les acheteurs
+professionnels (facture électronique obligatoire au 1er septembre 2027) et
+l'export des agrégats de l'e-reporting ; la mention de franchise du Code des
+impositions sur les biens et services (1er janvier 2027), en ticket à part ;
+un `bill_to` pour l'API JSON de `/api/checkout`.
+
+### 13.39 Le stock qu'une vente a pris (ticket #292)
+
+Relevé le 2026-12-09, pendant le cadrage de l'administration au téléphone
+(#290, ADR 0037) : une fiche produit enregistrée pendant qu'une vente ou un
+panier prenait une unité réécrivait le stock qu'elle avait affiché, et rendait
+l'unité.
+
+- la fiche envoie le stock qu'elle a affiché (`stock_seen`, `v_stock_seen[]`
+  pour chaque variante) ; un stock inchangé n'est pas écrit ; un stock changé
+  l'est par `UPDATE … SET stock = ? WHERE id = ? AND stock = ?` ;
+- en conflit, le reste de la fiche est enregistré, pas le stock : la fiche
+  revient avec un message qui donne le stock du moment, pour le produit et
+  pour chaque variante ; une variante nouvelle est créée avec son stock ;
+- une seule fonction, `countStock()` (`features/products/stockCount.ts`), que
+  le geste « compter » de #290 reprendra ; `test/integration/stock-count.mjs`
+  la tient sur le Worker construit, vente et panier réels ;
+- l'outil `update_product` du serveur MCP écrit encore le stock qu'on lui donne
+  (ADR 0007, hors du ticket).
+
+Livré dans le socle v0.15.0.
+
+### 13.40 Le lieu où une photo a été prise (ticket #291)
+
+Relevé le 2026-12-09, pendant le cadrage de #290 : une photo de téléphone porte
+souvent sa position GPS, et `/images/*` sert le fichier rangé à qui le demande.
+Préalable à #290, où les photos de téléphone deviennent la règle.
+
+- **à l'import** (lot 1) : `stripImageMetadata()` (`features/media/metadata.ts`),
+  appelée par `uploadMedia()` et donc par les quatre routes qui reçoivent une
+  photo, et par « Optimiser » sur ce qu'il range. JPEG : Exif remplacé par un
+  Exif qui ne porte que l'orientation, XMP, IPTC, commentaires et ce qui suit
+  la fin de l'image retirés, profil ICC gardé ; PNG et WebP : blocs Exif, XMP
+  et texte retirés ; GIF tel quel. Un fichier qu'elle ne lit pas jusqu'au bout
+  est refusé, avec le message de `validateUpload()` ;
+- `shopctl catalog` en porte la seconde copie (invariant 14), tenue par le même
+  corpus dans `test/scripts/catalog.test.mjs` ; sa clé reste l'empreinte du
+  fichier reçu, si bien qu'une relance n'envoie rien ;
+- **les photos déjà rangées** (lot 2) : Médias, sous « Lieu de prise de vue »,
+  les lit d'abord et les compte (« Vérifier les photos », sans rien changer),
+  puis les range à nouveau sans leurs informations (« Retirer ces
+  informations »), par le chemin d'« Optimiser » : nouvelle clé, références
+  déplacées dans un lot gardé sur la ligne, ancien objet effacé en dernier,
+  première clé dans `source_key` (`features/media/metadataPass.ts`, migration
+  0069 : `media.metadata`). Une photo illisible est marquée « Illisible » et
+  laissée telle quelle ;
+- tranché dans la PR, à confirmer par Damien : le lot 2 passe par Médias
+  plutôt que par `shopctl`, comme « Optimiser » ; une clé hors de `media/`
+  (une photo d'avant la médiathèque, migration 0026) n'est ni comptée ni
+  nettoyée, pour la même raison qu'« Optimiser » ;
+- le cache de bordure : l'ancienne adresse est effacée du cache du centre de
+  données qui fait le passage, pas des autres, qu'un Worker n'atteint pas ;
+  elle peut y répondre jusqu'à éviction, servie `immutable`, mais plus aucune
+  page ne la nomme.
+
+Livré dans le socle v0.15.0, dont les notes le mentionnent (« ## Guide
+administrateur » : le chapitre Médias).
+
+### 13.41 La gestion au téléphone (ticket #290)
+
+Demandée par Damien le 2026-12-09 : ajouter et modifier des produits depuis un
+téléphone, surtout leurs photos et leur stock. L'[ADR
+0037](architecture/decisions/0037-gestion-au-telephone.md) tranche pour une
+section de l'administration, installable sur l'écran d'accueil, plutôt qu'une
+application des stores ; ses deux préalables (#291 et #292) sont fusionnés
+(PR #293). La PR #295, fusionnée par Damien le 2026-12-10, livre la section et
+accepte l'ADR. Aucun des jalons 0 à 10 n'avance, et aucune migration.
+
+- **la section** : Admin → Mobile (`src/pages/admin/mobile/`, routes sous
+  `src/pages/api/admin/mobile/`, logique dans `src/features/mobile/`), derrière
+  la même porte et la même session ; une entrée du menu et un chapitre du
+  guide (`chapters/mobile.md`, dans `CORE_CHAPTERS`) ;
+- **les photos** : deux boutons (appareil photo, galerie), chaque photo
+  redessinée sur le téléphone en JPEG de 2048 px au plus (qualité 0,85),
+  orientation appliquée et métadonnées laissées derrière, puis envoyée seule
+  à `POST /api/admin/media` ; la liste des photos prises est gardée dans le
+  stockage local jusqu'à leur rattachement, une photo en échec reste à
+  l'écran avec « Réessayer », une photo illisible (HEIC sur Chrome Android)
+  est refusée avant l'envoi ;
+- **nouveau produit** : nom, prix, stock, ou un groupe de variantes avec,
+  pour chacune, libellé, stock, prix et photo ; créé hors vente, à compléter
+  sur l'ordinateur ; l'accueil de la section liste les produits hors vente
+  les plus récents ;
+- **produit existant** : recherche par nom, photos ajoutées à la galerie ou à
+  une variante, photo principale, mise en vente (refusée sans poids quand les
+  zones tarifent au poids) ;
+- **le stock** : ajuster (−1, +1, « Reçus ou retirés ») par
+  `UPDATE … SET stock = MAX(0, stock + ?)` (`features/products/stockAdjust.ts`),
+  compter (« J'en ai ») par le `countStock()` du ticket #292 ; cache de la
+  fiche purgé quand le niveau visible change ;
+- **l'écran d'accueil** : `/admin.webmanifest` (anonyme, le nom de la
+  boutique seul), icônes PNG du socle publiées sous `/_astro/` ; la connexion
+  depuis la page installée mène à `/admin/mobile` ;
+- **tests** : unitaires (`src/features/mobile/*.test.ts`,
+  `stockAdjust.test.ts`), `test/integration/mobile.mjs` (Worker construit,
+  réservation réelle pendant un ajustement), `security.mjs` (le manifeste et
+  ses icônes), `test/browser/admin-mobile.spec.mjs` (projet téléphone : une
+  photo de téléphone tournée avec position GPS en entrée, un JPEG droit sans
+  elle en sortie, un panorama ramené à 2048 px, un envoi coupé puis repris,
+  un HEIC refusé).
+
+Reste la recette sur appareil, que la porte des navigateurs (Chromium) ne
+remplace pas : un iPhone (Safari et page installée) et un Android (Chrome et
+page installée), avec la liste de l'ADR. Livré dans le socle v0.15.0, dont les
+notes le mentionnent (« ## Guide administrateur » : le nouveau chapitre
+Mobile) et demandent de ne pas l'annoncer à un commerçant avant cette recette.
+
+### 13.42 Le poids lu dans l'unité de la boutique (ticket #297)
+
+Relevé le 2026-12-10, pendant #290 : les deux routes de la fiche produit du
+bureau (`/api/admin/products`, `/api/admin/products/:id`) lisaient les réglages
+dans `locals.settings`, que le middleware ne charge que pour les documents,
+jamais sous `/api/`. Elles lisaient donc le poids en grammes et ne voyaient que
+les zones du build. Dans une boutique réglée en kg, une fiche de 1 200 g,
+affichée « 1.2 », était refusée à l'enregistrement ; « 1 » était enregistré
+comme 1 g. Une boutique en grammes, le cas par défaut, ne voyait rien.
+
+- les deux routes lisent les réglages elles-mêmes quand le middleware ne les a
+  pas chargés (`locals.settings ?? getStoreSettings()`), comme la route des
+  virements et celle de la mise en vente au téléphone : une lecture D1 par
+  enregistrement de fiche, aucune pour la vitrine ;
+- le poids du produit et celui de chaque variante sont lus dans l'unité des
+  Réglages, et « poids obligatoire » suit les zones d'Admin → Livraison ;
+- `test/integration/product-weight.mjs` le tient sur le Worker construit : une
+  boutique en kg, une fiche enregistrée telle qu'ouverte, une saisie « 1 », une
+  variante, une création, une zone au poids qui n'existe que dans les réglages.
+  Sans le correctif, sept de ses neuf contrôles échouent.
+
+Aucune migration, aucun écran changé. Une fiche enregistrée avant le correctif
+dans une boutique hors grammes a pu garder un poids faux (« 1 » kg devenu 1 g) :
+à revoir dans Produits, où le poids s'affiche dans l'unité de la boutique.
+Livré dans le socle v0.15.0.
+
+### 13.43 La photo de la variante commandée (ticket #299)
+
+Demandé le 2026-12-10 par Damien. Une variante peut nommer une des photos de
+son produit (migration 0018), que la fiche montre quand l'acheteur la choisit.
+Les deux e-mails de la commande, le récapitulatif de l'acheteur et l'alerte du
+commerçant, montraient pourtant la photo principale du produit, et la section
+« Articles » de la commande, dans l'admin, n'en montrait aucune.
+
+- `listOrderItemsWithImages()` donne à chaque ligne la photo de sa variante
+  quand elle en a une, sinon celle du produit. La variante et sa photo doivent
+  appartenir au produit de la ligne, comme la carte de la vitrine les lit
+  (`cardVariants.ts`) ; une variante ou une photo retirée depuis revient à la
+  photo principale. Deux jointures sur clé primaire : une ligne lue de plus par
+  table et par article, aucune sur l'historique ;
+- les deux e-mails n'ont pas changé : ils dessinaient déjà la photo que la
+  requête leur donne ;
+- « Articles » montre la vignette de chaque ligne (`ProductImage`, 40 px), comme
+  les listes de produits ; une ligne dont le produit a été supprimé montre
+  l'image par défaut, comme dans les e-mails ;
+- `test/integration/order-line-image.mjs` le tient sur le Worker construit :
+  sept lignes (variante avec et sans photo, sans variante, photo ou variante
+  d'un autre produit, variante supprimée, produit supprimé), les deux e-mails
+  passés par la file d'envoi, la page de la commande. Sans le correctif, quatre
+  de ses cinq contrôles échouent ;
+- le guide (Produits, Commandes) dit où se choisit la photo d'une variante et où
+  elle reparaît.
+
+Aucune migration. C'est la photo actuelle de la variante, pas celle du jour de
+la vente, comme pour la photo du produit jusqu'ici : changer la photo d'une
+variante change celle des commandes passées dans l'admin. Livré dans le socle
+v0.15.0.
+
+### 13.44 L'adresse de chaque variante (ticket #278)
+
+Relevé le 2026-12-10, en vérifiant les tickets #277 à #280 contre `main`
+(demande de Damien) : le `ProductGroup` du §13.37 donnait à l'offre de chaque
+variante l'adresse de la fiche, et la fiche cochait toujours la première
+variante en stock. Or Google exige d'un groupe dont les variantes partagent une
+page que chacune puisse y être présélectionnée par une adresse à elle, avec ses
+paramètres, et qu'elle y montre sa photo, son prix et sa disponibilité. Sans
+cela, l'offre « Papillons à 35 € » renvoie à une page qui affiche « Fleurs à
+30 € ».
+
+- `/products/<slug>?variant=var_…` coche la variante nommée quand elle se
+  vend ; une variante épuisée n'est jamais cochée (le formulaire enverrait ce
+  que personne ne peut acheter), ni celle d'un autre produit : la fiche est
+  alors celle de son adresse nue ;
+- la case cochée par l'adresse porte `data-from-address` : le script de la
+  fiche ouvre la galerie sur sa photo, quand celle de la première variante en
+  stock reste sur la première photo du commerçant (ticket #185) ; le prix
+  affiché suit la case cochée, comme avant ;
+- l'offre de chaque variante donne cette adresse (`variantHref()`), le groupe
+  garde celle de la fiche, et l'adresse canonique de la page reste sans
+  paramètre : une seule page pour le groupe, comme Google le demande ;
+- test des résultats enrichis de Google, le 2026-12-10 : un groupe à deux
+  variantes avec tous les réglages de Référencement donne cinq éléments
+  valides, et deux avertissements facultatifs, `transitTime` (§13.37) et la
+  `description` de chaque variante, laissée de côté pour ne pas répéter la
+  description du produit sur chaque variante.
+
+Tenu par `test/storefront/productDetailLoader.test.ts` (variante nommée,
+épuisée, inconnue, d'un autre produit ; l'adresse de chaque offre),
+`test/storefront/productDetail.test.ts` (la marque de la case) et
+`test/browser/product-gallery.spec.mjs` (la fiche ouverte sur Medium, sa photo,
+son prix, sa canonique). Aucune migration. Les thèmes n'ont rien à changer : le
+formulaire d'achat est celui du socle. Livré dans le socle v0.15.0.
+
+### 13.45 La note interne d'un code promo (ticket #301)
+
+Demandé le 2026-12-10 par Damien : pouvoir écrire une note interne en créant
+un code promo, affichée sur l'écran de modification du code et, dans la liste
+d'Admin → Codes promo, dans une infobulle au survol d'une icône « i ». Un code
+dit ce qu'il retire, pas pourquoi il existe : le partenaire à qui il a été
+remis, l'opération qui l'annonce. Aucun des jalons 0 à 10 n'avance.
+
+- migration 0070 : `discount_codes.note`, du texte, NULL pour aucune note ;
+  les codes existants n'en ont pas ;
+- le formulaire du code (création, carte cadeau, modification) a un champ
+  « Note interne », juste sous le code : la note s'y lit et s'y change, et un
+  champ vidé l'efface. Elle est gardée comme tapée, retours à la ligne
+  compris (NFC, espaces de fin de ligne et lignes vides en série retirés) ;
+  au-delà de 500 caractères, elle est refusée, jamais coupée ;
+- dans la liste, un code qui a une note porte un bouton « i » à côté de son
+  nom (`aria-label` « Note interne », `aria-describedby` vers la note) : la
+  note s'ouvre au survol ou au focus, en CSS ; un clic donne le focus, ce que
+  Safari ne fait pas pour un bouton, de sorte qu'une touche l'ouvre au
+  téléphone, et Échap la referme. La bulle est positionnée hors de la boîte
+  qui fait défiler le tableau (`sm:overflow-x-auto`), qui la couperait sur
+  la dernière ligne ; un petit script la place sous son « i », même quand le
+  tableau a défilé de côté ;
+- la note ne quitte pas l'administration : aucune page de la boutique, aucune
+  étape de la commande, aucun e-mail ne l'écrit. Le guide (Codes promo) dit
+  où l'écrire et où la lire.
+
+Tenu par `src/features/discounts/form.test.ts` (normalisation, note vide,
+limite comptée en caractères) et `test/integration/discount-codes.mjs` : la
+note enregistrée, échappée dans le formulaire et dans la bulle de la liste,
+reliée à son « i », absente des codes sans note, une note trop longue
+refusée sans toucher la précédente, et rien dans le panier ni sur la page de
+la commande payée avec le code ; `test/browser/admin-discount-note.spec.mjs` :
+la bulle sous son « i », au survol, au focus et au toucher, dans la page sur
+un téléphone, sous son « i » quand le tableau a défilé de côté, et Échap.
+Livré dans le socle v0.15.0.
+
+### 13.46 La fiche technique, aux champs déclarés par le thème (ticket #309)
+
+Premier manque relevé par l'étude de la librairie de thèmes par catégorie
+(ticket de suivi #322, 2026-12-13) : allergènes, cépages, liste INCI,
+dimensions, ISBN, âge conseillé… que la description seule ne permet pas de
+mettre en tableau. Décisions du ticket prises comme il les proposait : par
+produit d'abord (pas par variante), rien sur la carte, rien dans le JSON-LD,
+pas de filtre. ADR 0038, proposé dans la même PR.
+
+- un thème déclare ses champs dans un `productFields.ts` facultatif (clé,
+  libellé, aide, `text` ou `markdown`, longueur), lu par le glob `#theme`
+  (`features/productFields/active.ts`) ; trente au plus ;
+- migration 0071 : `products.fields`, un objet JSON aux clés triées, NULL pour
+  aucune fiche, et un déclencheur qui avance la date de la page (0067) quand
+  la fiche change ;
+- la fiche produit de l'admin a une section « Fiche technique », un champ par
+  clé, absente sans déclaration ; une valeur trop longue ou une image dans un
+  champ Markdown refuse l'enregistrement ; une clé que le thème ne déclare
+  plus est gardée ;
+- `ProductDetailModel.fields` : chaque clé déclarée, `{ text, html }`, vide
+  quand rien n'est écrit ; le Markdown sans HTML (invariant 11) ;
+- le catalogue CSV a une colonne `field.<clé>` par champ, avec la règle des
+  étiquettes ; `shopctl catalog` lit la déclaration du thème actif et juge
+  chaque cellule par le module du socle, dans un Node enfant
+  (`catalog/themeFields.mjs`) ; `imports/README.md` décrit la famille de
+  colonnes ;
+- `atelier` porte le témoin (dimensions, matières), dessiné en tableau sous
+  la description, rien pour un produit sans fiche ; les trois autres thèmes
+  livrés n'en déclarent pas et ne changent pas ;
+- le guide (Produits) dit où remplir la fiche et rappelle les mentions
+  obligatoires (allergènes, avertissements d'un jouet).
+
+Tenu par `src/features/productFields/fields.test.ts`,
+`test/storefront/productFields.test.ts`,
+`test/storefront/productDetailLoader.test.ts` et
+`test/scripts/catalog.test.mjs` (colonnes, import réel contre les migrations,
+réimport sans écriture, écriture de l'objet identique des deux côtés,
+déclaration lue par le Node enfant).
+Livré dans le socle v0.19.0.
+
+### 13.47 Le prix au kilo ou au litre, tiré de la quantité nette (ticket #310)
+
+Deuxième manque de la librairie de thèmes (#322), pour l'épicerie fine, la
+boulangerie et la boucherie : un produit préemballé affiche son prix à l'unité
+de mesure, quel que soit le mode de vente. Décisions du ticket prises comme il
+les proposait : le kilo et le litre seulement (pas la pièce, pas les 100 g),
+la vente au poids réel hors du ticket, la quantité nette jamais obligatoire.
+
+- migration 0072 : `net_quantity` (REAL) et `net_unit` (g, kg, ml, cl, l) sur
+  `products` et `product_variants`, et deux déclencheurs qui avancent la date
+  de la page (0067) ; une variante sans sa paire prend celle du produit, en
+  paire, jamais à moitié ;
+- `features/products/netQuantity.ts`, pur : la lecture de la saisie (virgule
+  ou point, trois décimales, 100 000 au plus), le prix à l'unité en centimes,
+  calculé sur des millièmes entiers et arrondi une fois, et ses textes
+  (« 190 g », « 44,74 €/kg », le litre écrit « L ») ;
+- l'admin : **Quantité nette** et son **Unité** sous le prix, et sur chaque
+  ligne de variante ; une saisie fautive refuse l'enregistrement avant toute
+  écriture ; un formulaire ouvert avant la colonne n'efface rien ;
+- `unitPrice` et `netQuantity` sur `ProductCardModel`, `ProductDetailModel` et
+  `StorefrontVariant`, déjà formatés ; une carte et l'en-tête d'une fiche ne
+  les donnent que si toutes les variantes s'accordent ; le script de la fiche
+  suit la variante choisie (`[data-unit-price-display]`,
+  `[data-net-quantity-display]`), et le contrôle `UnitPriceLine` les place
+  sous le prix ; les quatre thèmes livrés l'impriment, rien pour un produit
+  sans quantité nette ;
+- le catalogue CSV a les colonnes `net_quantity` et `net_unit`, avec la règle
+  des étiquettes ; la règle de lecture existe deux fois, épinglée par un
+  corpus commun ;
+- le guide (Produits) dit où saisir la quantité nette et ce qu'elle n'est pas
+  (le **Poids**).
+
+Tenu par `src/features/products/netQuantity.test.ts`,
+`test/storefront/productCard.test.ts`, `test/storefront/productDetail.test.ts`,
+`test/storefront/productDetailLoader.test.ts`, `test/scripts/catalog.test.mjs`
+et `test/integration/product-weight.mjs` (la saisie de l'admin jusqu'à la page
+de la boutique).
+Livré dans le socle v0.19.0.
+
+### 13.48 La vente d'alcool (ticket #311, ADR 0039)
+
+Troisième manque de la librairie de thèmes (#322), pour les domaines, cavistes
+et brasseries (catégorie 6). Décisions du ticket prises comme il les
+proposait : une case de majorité sur le modèle de celle des CGV, des mentions
+rendues par le socle et non par le thème ; le filtre d'âge à l'entrée reste
+hors du socle (ARPP, pas la loi).
+
+- `features/legal/alcohol.ts`, pur : le prédicat (`alcoholGate`,
+  `ageRefused`), l'horodatage, l'adresse du bandeau (un fichier de la
+  boutique, jamais un autre site) ;
+- l'interrupteur `legal.alcohol` (et `legal.alcoholBanner`) dans
+  `store.config.ts`, tenu par `commerce.alcohol` au manifeste :
+  `scripts/store-alcohol.mjs` refuse les deux quand ils divergent, et
+  l'interrupteur sans le bandeau officiel dans `public/` ; la variable
+  `ALCOHOL` sert aux tests du Worker construit, comme `INVOICING` ;
+- la case « Je certifie avoir 18 ans révolus. » (`AgeConfirmation.astro`) sur
+  le panier, l'achat immédiat et les étapes de `/checkout` qui passent
+  commande ; le refus avant la réservation du stock sur `/checkout`, sur le
+  paiement par carte parti du panier et sur le JSON (`confirm_age`,
+  annoncé par `GET /api/checkout` et l'outil MCP `create_checkout`) ;
+- migration 0073 : `age_confirmed_at` sur `checkout_reservations` et
+  `orders`, copié par `recordPaidOrder`, et la colonne « Age confirmed at »
+  de l'export ;
+- `Layout.astro` rend le message sanitaire sur chaque page de la boutique, et
+  le bandeau sous l'en-tête de l'accueil, du panier, de `/checkout`, de
+  l'achat immédiat et de la page de paiement Lightning ;
+- le guide (Commandes) dit ce que la boutique fait seule, où est la preuve, et
+  ce qui reste au commerçant : la clause des CGV, les éthylotests.
+
+Tenu par `src/features/legal/alcohol.test.ts`, `test/scripts/manifest.test.mjs`
+et `test/integration/alcohol.mjs` (chaque chemin de la commande, l'export, et
+une boutique qui n'en vend pas).
+Livré dans le socle v0.19.0.
+
+### 13.49 La page catégorie et la page de recherche dessinées par le thème (ticket #312)
+
+Quatrième manque de la librairie de thèmes (#322), commun à toutes les
+catégories : c'est sur la page catégorie qu'un commerce se reconnaît (une
+bannière, une liste de prix, un mur d'œuvres), et un thème ne pouvait dessiner
+que la carte. Décisions du ticket prises comme il les proposait : deux
+gabarits facultatifs avec repli, la recherche dans le même ticket ; la
+catégorie et la recherche passent à `<CatalogPagination>`, dont le balisage
+est celui de l'ancien `Pagination` à l'identique.
+
+- `CategoryPageModel` et `SearchPageModel` (`features/storefront/models.ts`),
+  bâtis par `features/storefront/listingPages.ts` à partir des lignes que la
+  route a lues : fil d'Ariane, nom, phrase, photo de la catégorie (résolue
+  comme l'image LCP), sous-catégories, cartes, tri, pages, texte de la page,
+  textes du thème ; pour la recherche, la requête, le total, la correction,
+  les résultats et les produits voisins ;
+- `features/storefront/activeListingPages.ts` choisit au build le
+  `CategoryPage.astro` / `SearchPage.astro` du thème actif par un glob sur
+  `#theme`, comme `texts.ts`, et retombe sur `features/storefront/templates/`,
+  qui dessine les pages d'avant ;
+- les routes gardent la 404, la canonique, le JSON-LD du fil d'Ariane, le
+  `noindex` de la recherche et les étiquettes de cache ;
+  `paginationFor()` (`features/storefront/catalog.ts`) écrit les liens de
+  page de toute liste ;
+- `atelier` dessine ses catégories en liste de tarif : photo en bandeau, une
+  ligne par objet, vignette carrée, points de conduite jusqu'au prix ;
+- l'état vide de la recherche s'annonce (`role="status"`), comme celui du
+  catalogue et des catégories.
+
+Tenu par `test/storefront/listingPages.test.ts` (chaque gabarit de chaque
+thème et ceux du socle, pleins puis vides) et par les suites d'intégration des
+catégories et de l'indexation, inchangées.
+Livré dans le socle v0.19.0.
+
+### 13.50 Les sélections de l'accueil (ticket #313)
+
+Cinquième manque de la librairie de thèmes (#322), commun à toutes les
+catégories : l'accueil d'un commerce montre plusieurs rangées (« Coffrets de
+Noël », « Nouveautés »), et un thème ne pouvait filtrer que la page du
+catalogue affichée. Décisions du ticket prises comme il les proposait : le
+commerçant choisit la source, dans Textes du thème, sur l'accueil seulement.
+
+- un thème déclare ses rangées dans `selections.ts` (`ThemeHomeSelection` :
+  clé, libellé, aide, nombre de produits ; quatre rangées, douze produits au
+  plus), lu au build par un glob sur `#theme` (`features/homeSelections/`) ;
+- migration 0074 : `home_selections`, une ligne par rangée remplie, une
+  catégorie ou une étiquette (jamais les deux, contrainte CHECK), l'ordre
+  (celui de la catégorie ou les plus récents) et un titre ; supprimer une
+  catégorie supprime les rangées qui la nomment, dans le même lot ;
+- le chargeur du catalogue lit, sur l'accueil seulement, les choix et une
+  instruction par rangée dans son lot : l'accueil reste un appel D1. Une
+  rangée suit la règle de la page catégorie (sous-catégories visibles, rien
+  pour une catégorie cachée, produits actifs seulement) et pose les
+  étiquettes de cache de ses produits ;
+- `CatalogPageModel.selections` : chaque clé déclarée, `{ title, href,
+  products }` ; `{}` sur `/products` et pour un thème sans déclaration ;
+- l'écran Textes du thème gagne la section « Sélections de l'accueil », et
+  s'affiche aussi pour un thème qui ne déclare que des rangées ;
+- `atelier` porte le témoin : nouveautés et pièces uniques au-dessus du
+  tarif, un lien « Tout voir » vers la catégorie.
+
+Ce que lit une rangée : en proportion du catalogue, comme une page
+catégorie, puisqu'il faut trier avant de garder les premiers (pas d'index sur
+`created_at`). `test/integration/theme-data.mjs` le mesure (un appel, et
+moins de quatre lignes par produit et par rangée sur 500 produits) ; la page
+est servie par le cache de bord et purgée par l'étiquette `catalog`.
+
+Tenu par `src/features/homeSelections/selections.test.ts`,
+`test/storefront/homeSelections.test.ts` (chaque déclaration, chaque accueil
+rempli, vide et sur `/products`) et `test/integration/theme-data.mjs` (le SQL
+sur un vrai D1).
+Livré dans le socle v0.19.0.
+
+### 13.51 La deuxième photo de la carte (ticket #319)
+
+Onzième manque de la librairie de thèmes (#322), pour la mode et la maison
+(catégories 3 et 9) : la carte montre l'objet seul, puis porté ou en
+situation au survol. Décisions du ticket prises comme il les proposait : la
+deuxième photo de la galerie, sur toutes les listes ; le témoin est `atelier`,
+qui porte déjà ceux des autres contrats.
+
+- `ProductCardModel.secondaryImage` : la deuxième de `product_images` dans
+  l'ordre de la galerie (`position`, puis `id`), résolue comme la première,
+  jamais prioritaire ; `null` pour un produit à une photo ;
+- lue par une colonne de plus dans l'enveloppe qui lit déjà les variantes
+  (`withCardVariants`, `cardVariantsForIdsSql`) : un pas de
+  `idx_product_images_product` par carte, aucune instruction de plus ;
+  101 lignes lues pour la page de 24, contre 95 avec les variantes seules ;
+- `atelier` la pose sur la première et la fait apparaître au survol, en CSS
+  seul et sous `hover:` (un pointeur qui survole) ; texte alternatif vide,
+  le lien nommant déjà le produit ; une carte épuisée reste estompée.
+
+Tenu par `test/storefront/productCard.test.ts` (sous chaque thème : rien ne
+change pour un thème qui ne la lit pas) et `test/integration/theme-data.mjs`
+(l'ordre de la galerie, la recherche, un appel par liste).
+Livré dans le socle v0.19.0.
+
+### 13.52 Agrandir la photo de la fiche (ticket #320)
+
+Douzième manque de la librairie de thèmes (#322), pour l'art et les bijoux
+(catégories 2 et 4) : l'acheteur veut voir la matière, le poinçon, la touche.
+Décisions du ticket prises comme il les proposait : un composant partagé par
+les pages et la fiche, pas de loupe au survol.
+
+- `<ProductGallery lightbox>` : chaque photo devient un lien vers elle-même,
+  entière (`StorefrontGalleryImage.full`, l'original, comme une photo de
+  page) ; la photo garde son `id`, que les vignettes et les variantes
+  nomment. Sans script, la photo s'ouvre et Retour ramène à la fiche ;
+- avec, la visionneuse des pages (`features/pages/Lightbox.astro`, #205)
+  l'ouvre avec les autres photos du produit : la piste porte
+  `data-lightbox-group`, que le script reconnaît comme une rangée. Le
+  dialogue et son script ne viennent qu'avec une galerie qui le demande ;
+- le script de fondu de la fiche pose son voile après le lien de la dernière
+  photo, jamais dedans ;
+- `atelier` porte le témoin ; les autres thèmes ne changent pas.
+
+Tenu par `test/storefront/productDetail.test.ts` (le lien, le groupe, un
+seul dialogue, la photo prioritaire intacte, chaque thème) et
+`test/browser/product-lightbox.spec.mjs` sous `atelier` (ouverture, clavier,
+Échap, retour du focus, vignettes, sans JavaScript).
+Livré dans le socle v0.19.0.
+
+### 13.53 Des polices embarquées, servies par la boutique (ticket #321)
+
+Treizième manque de la librairie de thèmes (#322), pour toutes les
+catégories : deux ambiances d'une même structure se distinguent d'abord par
+leur typographie, et un service de polices tiers verrait passer chaque
+visiteur. Décisions du ticket prises comme il les proposait : 150 Kio de
+woff2 par thème, licence OFL seulement, `atelier` pour témoin.
+
+- les fichiers vont dans le thème, `src/themes/<id>/fonts/*.woff2`, déclarés
+  par `@font-face` dans son `tokens.css` ; Vite les sert sous `/_astro/`, en
+  cache immuable ;
+- `fonts.ts` (facultatif) nomme par `?url` au plus deux fichiers à
+  précharger, que `Layout.astro` écrit en `<link rel="preload">`
+  (`features/themeFonts/`) ;
+- `theme:check` (`scripts/theme-fonts.mjs`) refuse un autre format que
+  woff2, une police sans `OFL.txt` à côté, plus de 150 Kio pour le thème, un
+  `@font-face` sans `font-display: swap`, et tout chargement depuis un autre
+  domaine (`url()`, `@import`, `<link>`). Une licence commerciale achetée par
+  une boutique est son contrat, qu'aucun fichier ne prouve : refusée ;
+- `check:deploy` mesure les polices que la construction livre contre le
+  même budget ;
+- le témoin : `atelier` écrit ses titres en Crimson Pro (OFL, sous-ensemble
+  latin en 400, 18 Kio), l'old style que sa pile système promettait et que
+  Linux et Android n'avaient pas.
+
+Tenu par `test/scripts/theme-fonts.test.mjs` (chaque règle mise en échec),
+`test/storefront/boundary.test.mjs` (le vérificateur refuse une police sans
+licence), `test/storefront/themeFonts.test.mjs` (chaque thème ne précharge
+que ce que sa feuille déclare) et `test/browser/theme-fonts.spec.mjs` sous
+chaque thème (rien d'un autre domaine, le fichier préchargé chargé une fois,
+la serif d'atelier en usage).
+Livré dans le socle v0.19.0.
+
+### 13.54 Le prix barré, la règle des 30 jours (ticket #316)
+
+Premier manque « moyen » de la librairie de thèmes (#322), pour toutes les
+catégories : une boutique annonce des soldes, et le droit français
+(L112-1-1 du code de la consommation) veut que le prix barré soit le plus bas
+pratiqué dans les 30 jours avant la réduction. Décisions du ticket prises
+comme il les proposait : le prix de référence est calculé, jamais saisi ; pas
+de réduction en masse ici ; la règle des 30 jours partout ; le JSON-LD au
+seul prix payé.
+
+- la réduction est un pourcentage du produit (1 à 90), qui s'applique à son
+  prix et à toutes ses variantes, les options à leur prix, du premier au
+  dernier jour compris, dans le calendrier de la boutique comme un code
+  promo ; elle commence et s'arrête à minuit sans tâche planifiée, le prix en
+  vigueur étant lu à chaque requête (`features/products/sale.ts`). Un
+  « nouveau prix » saisi pour un produit simple pourra venir plus tard ;
+- l'historique : `price_history` garde chaque prix normal depuis son
+  entrée en vigueur, `sale_history` chaque réduction pratiquée puis
+  remplacée (migration 0075). Les changements passent par déclencheurs,
+  donc par tous les écrivains ; une création écrit sa première ligne
+  elle-même (`createProduct`, `createVariant`, le plan du catalogue, les
+  graines), comme elle date sa page (0067) : `shopctl restore` réinsère les
+  lignes, et un déclencheur sur INSERT y ajouterait une ligne absente de
+  l'archive. Un écrivain qui l'oublierait perdrait le prix barré, sans
+  jamais en inventer un ;
+- la référence : le prix en vigueur à l'ouverture de la fenêtre et chaque
+  prix posé dedans, chacun avec les réductions antérieures qui la
+  chevauchent ; le minimum, et le pourcentage arrondi vers le bas. Rien de
+  plus élevé, rien d'annoncé : le prix réduit s'affiche seul ;
+- un premier jour est aujourd'hui ou plus tard, sauf celui d'une réduction
+  en cours ou à venir dont on change le pourcentage ou le dernier jour : une
+  réduction antidatée lirait sa référence dans un mois plus cher ;
+- partout le prix payé : carte, fiche, panier, Achat immédiat, `/checkout`,
+  passage en caisse JSON (`chargedUnitPriceCents()`), `/api/products`,
+  `llms.txt`, JSON-LD ; le prix barré seulement sur la carte et la fiche, par
+  le contrôle `<SalePrice>`, que les quatre thèmes impriment ;
+- le cache : une page dont une réduction commence ou finit à minuit voit son
+  `s-maxage` raccourci jusqu'à minuit, aucune écriture ne la purgeant alors
+  (`saleCacheControl()`) ;
+- le tri par prix reste sur le prix normal.
+
+Tenu par `sale.test.ts` (la règle, dont le cas du ticket : 40 € puis 35 €,
+−20 % annoncé sur 35 €), `saleForm.test.ts`, `test/storefront/salePrice.test.ts`
+(carte et fiche de chaque thème, cache à minuit) et
+`test/integration/sale-prices.mjs` sur un D1 réel (écrivains et
+déclencheurs, le cas du ticket relu par la colonne de la vitrine, le panier,
+une restauration à l'identique).
+Livré dans le socle v0.19.0.
+
+### 13.55 La livraison locale, un tarif limité à des codes postaux (ticket #317)
+
+Deuxième manque « moyen » de la librairie de thèmes (#322), pour les
+catégories 7 et 10 : un traiteur, un fleuriste ou un primeur livre lui-même
+autour de sa boutique, et seulement là. Décisions du ticket prises comme il
+les proposait : par tarif, par préfixes, sans rayon (il demanderait un
+géocodage tiers) ; le montant minimum de commande reste hors de ce ticket, et
+la date et le créneau sont le #315.
+
+- un tarif à domicile, forfaitaire ou au poids, peut porter des codes ou des
+  débuts de code (`postalCodes`, 100 au plus) : il n'est proposé qu'à une
+  adresse dont le code commence par l'un d'eux, comparé sans espace, tiret ni
+  casse (`features/shipping/postalCodes.ts`). Un retrait n'envoie rien et un
+  point relais n'est pas l'adresse : refusés sur ces deux modes ;
+- le calculateur ne le cote qu'à un appelant qui passe le `postalCode` de
+  l'adresse, et l'écarte sinon avec la raison `postal_code` : le panier et la
+  liste fixe de Stripe, qui n'ont pas d'adresse, ne le proposent jamais.
+  L'estimation du panier reste donc vraie pour toute adresse, au prix d'un
+  « dès » parfois plus haut que le tarif local ;
+- une carte vers une zone qui en a un passe par `/checkout`, comme le relais
+  (`zoneHasLocalRates`) : l'adresse est saisie avant Stripe, voyage sur la
+  réservation, et Stripe ne reçoit que le tarif choisi ;
+- le serveur recote l'adresse postée avant de réserver le stock : un
+  formulaire forgé qui choisit le tarif local pour Toulouse ne le trouve pas
+  dans la liste, et rien n'est réservé. Le passage en caisse JSON cote le
+  code de son `ship_to`, et répond `postal_code` quand aucun tarif ne le sert ;
+- le document de livraison passe en version 7, écrite seulement quand un
+  tarif a des codes : un cœur qui s'arrête à 6 proposerait le tarif à toute
+  la zone, il échoue fermé à la place ;
+- dans l'admin, un code s'écrit sans espace ni signe, les codes séparés par
+  des virgules : « 46100 46200 » serait sinon un seul code qu'aucune adresse
+  n'a, et « 12 700 » coupé servirait tout un département.
+
+Tenu par `postalCodes.test.ts`, `calculator.test.ts` et `settings.test.ts`
+(la règle, le document, l'éditeur), `test/integration/shipping.mjs` (la
+version 7 sur un D1 réel) et `test/integration/shipping-local.mjs` sur le
+Worker construit (l'éditeur, les tarifs proposés, le choix forgé refusé sans
+réservation, le JSON, la carte jusqu'à la commande).
+Livré dans le socle v0.19.0.
+
+### 13.56 Un catalogue d'exemple par catégorie, pour la galerie (ticket #323)
+
+Premier outil de la galerie des thèmes (#322) : une boutique fictive et
+complète par catégorie, chargée en une commande dans une base locale vide,
+pour que chaque thème soit photographié avec un catalogue de son métier.
+Décisions du ticket prises comme il les proposait : un jeu par catégorie,
+partagé par ses thèmes ; la première vague d'abord (catégories 1, 2, 5, 6
+et 8) ; la sauvegarde est une copie du dossier.
+
+- un jeu est un dossier hors du dépôt, sur le poste de Damien : un CSV au
+  contrat de `shopctl catalog` et ses photos, plus un `set.json` pour ce que
+  l'import ne porte pas (nom et logo de la boutique, nom, texte, rang et
+  photo des catégories, pages, menus, textes du thème, rangées de l'accueil,
+  produit mis en avant). Le socle ne connaît un jeu que par son chemin ;
+- `set.json` nomme l'outil qui a produit les photos, et refuse un jeu qui ne
+  le dit pas. Chaque problème du document est rapporté avec sa place ;
+- `scripts/gallery/set.mjs` est pur : il juge le document et en tire les
+  instructions, chaque ligne visée par son slug dans l'instruction même, et
+  les photos à envoyer, lues et nettoyées comme celles du catalogue ;
+- `scripts/gallery/load-set.mjs` (`npm run gallery:load`) applique les
+  migrations, le catalogue par le planificateur de `shopctl catalog`, puis le
+  complément, dans un état local à part (`persistTo`, ajouté à
+  `shopctl/src/catalog/store.mjs`), jamais celui de `npm run dev` ;
+- rejouer un jeu ne change rien.
+
+Tenu par `test/scripts/gallery-set.test.mjs` : les règles du document, et un
+jeu écrit à l'exécution appliqué deux fois aux vraies migrations par
+`node:sqlite` (`test/helpers/gallery-sqlite.mjs`). Le chargeur réel a été
+essayé sur le Worker construit : accueil, catégorie, page « La marque » et
+ses photos servis.
+Livré dans le socle v0.19.0.
+
+### 13.57 Les captures de chaque thème, au bureau et au téléphone (ticket #324)
+
+Deuxième outil de la galerie (#322) : une commande refait toutes les images
+d'un thème, à l'identique. Décisions du ticket prises comme il les
+proposait : les vues et leurs dimensions de la proposition, l'outil dans le
+socle (`scripts/gallery/`, à côté du chargeur qu'il réutilise). Une série
+par thème : un thème n'a qu'un `tokens.css`, donc une ambiance, tant que le
+principe « deux ou trois ambiances par structure » n'existe pas.
+
+- un thème de la librairie porte une fiche, `gallery.json` dans son dossier :
+  nom affiché, catégorie, ambiance, une phrase, le jeu d'exemple. Les quatre
+  thèmes du socle en ont une ; `shopctl new --from-theme` ne la copie pas,
+  la copie étant le thème de la boutique ;
+- `npm run gallery:capture -- --theme <id>` (ou `--all`) construit le Worker
+  pour le thème, charge son jeu dans un état temporaire, le sert, et prend
+  six vues au bureau (1440 x 900) et au téléphone (390 x 844), à l'échelle 2 :
+  l'accueil (haut et page entière), une catégorie, la fiche du produit mis en
+  avant, « La marque », le panier ouvert ;
+- les fiches et les jeux sont tous jugés avant la première construction ;
+- mouvements réduits, animations terminées, images différées chargées,
+  polices prêtes, horloge du navigateur figée : deux passages écrivent les
+  mêmes octets ;
+- la sortie : des WebP `<thème>/<vue>-<largeur>.webp`, encodés par un canvas
+  du navigateur (sans nouvelle dépendance), leur vignette de 720 pixels de
+  large au plus (`-vignette.webp`, pour garder légère la page catalogue), et
+  un `manifest.json` que lira la page catalogue (#325). Lancée à la main,
+  jamais dans `verify`.
+
+Tenu par `test/scripts/gallery-capture.test.mjs` (les fiches livrées, les
+vues, la taille écrite, le manifeste) et par le test de `shopctl new`, dont
+la liste des fichiers ajoutés exclut la fiche. Essayé sur les quatre thèmes
+avec des jeux de démonstration.
+Livré dans le socle v0.19.0.
+
+### 13.58 La page catalogue des thèmes (ticket #325)
+
+Dernier outil de la galerie (#322) : une page HTML statique, écrite depuis le
+manifeste des captures, avec ses images, dans un dossier à déposer dans le
+site de l'agence. Décisions du ticket prises comme il les proposait : un
+gabarit tiré du site (facultatif, la page sait se tenir seule), le script à
+côté de l'outil de captures. « Choisir ce thème » mène à une adresse donnée
+à la commande, qui doit transmettre le thème ; sa cible (contact, devis,
+commande) reste au choix de l'agence, comme la présentation de l'offre et
+de ses prix, à côté de la page.
+Livré dans le socle v0.19.0.
+
+- `npm run gallery:page -- --captures <dossier> --out <dossier> --choose
+  <adresse avec {theme} ou {nom}>` écrit `index.html` et copie ses images ;
+- sans JavaScript : le filtre par catégorie est fait de boutons radio et de
+  CSS (`:has()`), chaque vue est un lien vers son image ; quelques lignes de
+  script l'ouvrent dans une boîte de dialogue ;
+- légère : des vignettes aux dimensions déclarées, les autres vues dans un
+  `<details>` fermé, le chargement différé sauf pour la première image, rien
+  d'un autre domaine ;
+- `--template` : une page du site qui porte `<!-- galerie-themes -->` à
+  l'endroit de la galerie, refusée sans lui.
+
+Tenu par `test/scripts/gallery-page.test.mjs` (le filtre, les liens, les
+vignettes, l'échappement, l'adresse du choix, le gabarit). Essayée sur les
+captures des quatre thèmes.

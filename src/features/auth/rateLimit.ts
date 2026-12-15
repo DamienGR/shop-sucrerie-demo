@@ -1,7 +1,7 @@
 import type { RateLimit } from '@cloudflare/workers-types';
 import { t } from '../i18n/index.ts';
 
-export type RateLimitBucket = 'auth' | 'checkout' | 'search';
+export type RateLimitBucket = 'auth' | 'checkout' | 'search' | 'contact';
 
 /** Public routes that can spend scarce resources or amplify credential abuse. */
 export function rateLimitBucket(
@@ -17,10 +17,23 @@ export function rateLimitBucket(
     return 'search';
   }
   if (method !== 'POST') return null;
-  if (pathname === '/admin/login' || pathname === '/account/login') return 'auth';
-  if (pathname === '/api/checkout' || pathname === '/checkout' || pathname.startsWith('/pay/')) {
+  if (pathname === '/admin/login' || pathname === '/admin/token' || pathname === '/account/login') {
+    return 'auth';
+  }
+  // `/api/discount` judges a discount code, `/express` too when it is asked
+  // to show one (ADR 0033): guesses at a gift card go through the same door.
+  if (
+    pathname === '/api/checkout' ||
+    pathname === '/checkout' ||
+    pathname === '/api/discount' ||
+    pathname === '/express' ||
+    pathname.startsWith('/pay/')
+  ) {
     return 'checkout';
   }
+  // The contact form posts to the page it sits under (ADR 0025), and no other
+  // page takes a POST: each one sends an e-mail, the scarcest thing here.
+  if (pathname.startsWith('/pages/')) return 'contact';
   return null;
 }
 

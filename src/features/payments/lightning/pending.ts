@@ -1,11 +1,14 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type { PaidOrderInput, OrderItemInput, ShippingAddress } from '../../orders/db';
+import { parseDeliveryMethod, type DeliveryMethod } from '../../shipping/calculator.ts';
 
 /**
  * Pending Lightning payments — the in-flight state between minting a BOLT11
  * invoice and the customer paying it. NOT an order until settled (see
  * migrations/0014). Used only by the self-rendered backends (phoenixd / LNbits);
- * OpenNode also uses it because its webhook cannot echo application state.
+ * OpenNode also uses it because its webhook cannot echo application state, the
+ * demo rail, and the bank transfer, which waits days for the merchant's word
+ * (features/payments/bankTransferStore.ts).
  */
 export interface PendingPayment {
   id: number;
@@ -18,16 +21,22 @@ export interface PendingPayment {
   currency: string;
   email: string | null;
   items: string | null; // JSON: [{ id, q, n, p }]
+  /** Taken off the items by a discount code (ADR 0033), already out of
+   *  amount_total_cents; 0 for none and for a row older than 0065. */
+  discount_cents: number;
   shipping_cents: number;
   /** Which service was chosen, and what the shipment weighed when it was priced.
    *  Under weight bands the amount alone no longer explains itself. */
   shipping_label: string | null;
+  /** The chosen rate's instructions for the buyer (ticket #237), carried to
+   *  the order like its label; null for none and for a pre-0061 row. */
+  shipping_instructions: string | null;
   shipping_weight_grams: number | null;
-  delivery_method: string | null; // 'pickup' | 'shipping' | NULL (legacy/none)
+  delivery_method: string | null; // 'pickup' | 'shipping' | 'relay' | NULL (legacy/none)
   ship_address: string | null; // JSON (ShippingAddress) or null
   /** Explicit link for post-0021 rows; null preserves legacy settlement. */
   reservation_id: string | null;
-  status: string; // 'pending' | 'settled' | 'expired'
+  status: string; // 'pending' | 'settled' | 'expired' | 'abandoned' (a bank transfer given up, ADR 0023)
   expires_at: string | null;
   created_at: string;
 }
@@ -43,10 +52,13 @@ export interface NewPendingPayment {
   email: string | null;
   /** Pre-serialized JSON cart snapshot persisted server-side. */
   itemsJson: string | null;
+  /** A discount code's amount, already taken out of amountTotalCents. */
+  discountCents?: number;
   shippingCents?: number;
   shippingLabel?: string | null;
+  shippingInstructions?: string | null;
   shippingWeightGrams?: number | null;
-  deliveryMethod?: 'pickup' | 'shipping' | null;
+  deliveryMethod?: DeliveryMethod | null;
   /** Pre-serialized JSON ShippingAddress, or null. */
   shipAddressJson?: string | null;
   /** Inventory hold created with this payment; absent for legacy rows. */
@@ -58,8 +70,8 @@ export async function createPendingPayment(db: D1Database, p: NewPendingPayment)
   await db
     .prepare(
       `INSERT INTO pending_payments
-         (public_id, payment_hash, backend, bolt11, amount_sat, amount_total_cents, currency, email, items, shipping_cents, shipping_label, shipping_weight_grams, delivery_method, ship_address, expires_at, reservation_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (public_id, payment_hash, backend, bolt11, amount_sat, amount_total_cents, currency, email, items, shipping_cents, shipping_label, shipping_instructions, shipping_weight_grams, delivery_method, ship_address, expires_at, reservation_id, discount_cents)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       p.publicId,
@@ -73,11 +85,13 @@ export async function createPendingPayment(db: D1Database, p: NewPendingPayment)
       p.itemsJson,
       p.shippingCents ?? 0,
       p.shippingLabel ?? null,
+      p.shippingInstructions ?? null,
       p.shippingWeightGrams ?? null,
       p.deliveryMethod ?? null,
       p.shipAddressJson ?? null,
       p.expiresAt,
       p.reservationId ?? null,
+      p.discountCents ?? 0,
     )
     .run();
 }
@@ -152,10 +166,14 @@ export function pendingToPaidOrder(p: PendingPayment): PaidOrderInput {
     reservationId: p.reservation_id ?? undefined,
     email: p.email,
     amountTotalCents: p.amount_total_cents,
+    // `?? 0`: a row read before 0065 ran has no such column at all.
+    discountCents: p.discount_cents ?? 0,
     shippingCents: p.shipping_cents,
     shippingLabel: p.shipping_label,
+    // `?? null`: a row read before 0061 ran has no such column at all.
+    shippingInstructions: p.shipping_instructions ?? null,
     shippingWeightGrams: p.shipping_weight_grams,
-    deliveryMethod: p.delivery_method === 'pickup' ? 'pickup' : p.delivery_method === 'shipping' ? 'shipping' : null,
+    deliveryMethod: parseDeliveryMethod(p.delivery_method),
     shippingAddress,
     currency: p.currency,
     items,

@@ -56,14 +56,61 @@ export const COLUMNS = [
   { name: 'price', scope: 'unit', required: true, description: 'Prix TTC en unités majeures. « 19,90 » ou « 19.90 ».' },
   { name: 'stock', scope: 'unit', required: true, description: 'Quantité disponible, entier positif ou nul.' },
   { name: 'weight_grams', scope: 'unit', required: false, description: 'Poids emballé en grammes. Vide = inconnu, ce qui n\'est pas zéro.' },
+  { name: 'net_quantity', scope: 'unit', required: false, description: 'Quantité nette, sans l\'emballage : « 190 », « 0,75 ». La boutique en tire le prix au kilo ou au litre. Colonne absente : la quantité saisie dans la boutique reste ; cellule vide : elle est retirée.' },
+  { name: 'net_unit', scope: 'unit', required: false, description: 'Unité de la quantité nette : g, kg, ml, cl ou l. Obligatoire dès que net_quantity est renseignée.' },
   { name: 'requires_shipping', scope: 'product', required: false, description: 'oui/non. Défaut oui.' },
   { name: 'active', scope: 'product', required: false, description: 'oui/non. Défaut oui.' },
   { name: 'categories', scope: 'product', required: false, description: 'Slugs de catégories séparés par « | ».' },
+  { name: 'tags', scope: 'product', required: false, description: 'Étiquettes que le thème lit (« non-cousu », « nouveau »), séparées par « | ». Colonne absente : les étiquettes de la boutique restent ; colonne vide : elles sont retirées.' },
+  { name: 'seo_title', scope: 'product', required: false, description: 'Titre pour Google, affiché tel quel sans le nom de la boutique ; une soixantaine de caractères. Colonne absente : le titre saisi dans la boutique reste ; colonne vide : il est retiré, et le nom du produit reprend sa place.' },
+  { name: 'seo_description', scope: 'product', required: false, description: 'Description pour Google, 160 caractères au plus. Colonne absente : celle saisie dans la boutique reste ; colonne vide : elle est retirée, et le début de la description reprend sa place.' },
   { name: 'images', scope: 'product', required: false, description: 'Chemins d\'images relatifs au CSV, séparés par « | ». La première est la principale.' },
 ];
 
 const COLUMN_NAMES = COLUMNS.map((column) => column.name);
 const PRODUCT_SCOPED = COLUMNS.filter((column) => column.scope === 'product').map((column) => column.name);
+
+/**
+ * The technical sheet (ticket #309, ADR 0038): one column per field the shop's
+ * theme declares, `field.<key>`, of product scope. Not in COLUMNS, because the
+ * keys are the theme's: `themeFields.mjs` reads them, and judges each cell
+ * with the admin's own rule.
+ */
+export const FIELD_COLUMN = /^field\.([a-z][a-zA-Z0-9]*)$/;
+
+export const FIELD_COLUMN_DESCRIPTION =
+  'Une colonne par champ de la fiche technique que déclare le thème (« field.dimensions »), avec la règle des étiquettes : colonne absente, la valeur de la boutique reste ; cellule vide, elle est retirée. Le Markdown s\'écrit dans une cellule entre guillemets.';
+
+/** No sheet: what a file without `field.` columns is built with. */
+const NO_SHEET = { fields: [], judge: () => ({ error: 'aucun champ déclaré.' }) };
+
+/**
+ * Every sheet cell of a parsed file, once per distinct value, as the contract
+ * will read it (trimmed): what `themeProductFields()` judges in one go.
+ *
+ * @returns {Array<{ key: string, value: string }>}
+ */
+export function sheetCells(parsed) {
+  const seen = new Set();
+  const cells = [];
+  for (const column of parsed.columns) {
+    const key = FIELD_COLUMN.exec(column)?.[1];
+    if (!key) continue;
+    for (const row of parsed.rows) {
+      const value = (row.cells[column] ?? '').trim();
+      const id = `${key}\u0000${value}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      cells.push({ key, value });
+    }
+  }
+  return cells;
+}
+
+/** Whether a file says anything about the technical sheet. */
+export function hasSheetColumns(parsed) {
+  return parsed.columns.some((column) => column.startsWith('field.'));
+}
 
 /** The separator inside a multi-value cell. A comma would need quoting in half
  *  the rows of a CSV, which is exactly where a spreadsheet stops cooperating. */
@@ -80,7 +127,13 @@ const LIST_SEPARATOR = '|';
  * different URLs depending on who wrote the row.
  */
 export function slugify(input) {
-  const base = String(input)
+  return slugPart(input) || 'product';
+}
+
+/** The slug of a text, or '' when nothing survives — the twin of `slugPart()`
+ *  in `src/features/products/slug.ts`, and what a tag is held to. */
+export function slugPart(input) {
+  return String(input)
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -88,7 +141,62 @@ export function slugify(input) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
-  return base || 'product';
+}
+
+/** A tag is an identifier a theme matches on (ticket #159, ADR 0026). */
+export const TAG_MAX_LENGTH = 40;
+export const TAGS_MAX = 20;
+
+/**
+ * Normalise a product's tags: each to its slug, duplicates dropped, order kept.
+ *
+ * The twin of `normalizeTags()` in `src/features/products/tags.ts`, pinned to
+ * it over a shared corpus in test/scripts/catalog.test.mjs: a tag typed in the
+ * admin and the same tag imported must be one string, or the theme matching
+ * `non-cousu` sees one and misses the other. The messages differ — this one
+ * speaks to an operator reading a report.
+ *
+ * @param {string[]} values
+ * @returns {{ tags: string[] }|{ error: string }}
+ */
+export function normalizeTags(values) {
+  const tags = [];
+  for (const raw of values) {
+    const written = String(raw).trim();
+    if (!written) continue;
+    const tag = slugPart(written);
+    if (!tag) return { error: `« ${written} » n'est pas une étiquette : il faut au moins une lettre ou un chiffre.` };
+    if (tag.length > TAG_MAX_LENGTH) {
+      return { error: `« ${written} » fait plus de ${TAG_MAX_LENGTH} caractères une fois normalisée.` };
+    }
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  if (tags.length > TAGS_MAX) return { error: `${tags.length} étiquettes ; ${TAGS_MAX} au plus.` };
+  return { tags };
+}
+
+/** What a search engine shows of a product (ticket #216): the description
+ *  is held to this many characters, the title only guided. */
+export const SEO_DESCRIPTION_MAX = 160;
+
+/** `\s` less the no-break spaces (U+00A0, U+2007, U+202F): a file typed the
+ *  French way keeps its space before « : » and inside « » (ticket #218). The
+ *  twin of `oneLine()` in `src/features/i18n/spaces.ts`. */
+const BREAKING_SPACES = /[^\S\u00a0\u2007\u202f]+/g;
+
+/**
+ * One line of plain text for a search engine, or null when nothing is left.
+ *
+ * The twin of `seoText()` in `src/features/seo/fields.ts`, pinned to it over a
+ * shared corpus in test/scripts/catalog.test.mjs: the same text typed in the
+ * admin and imported must be one string, or every re-import reports a change.
+ *
+ * @param {string} value
+ * @returns {string|null}
+ */
+export function seoText(value) {
+  const text = String(value ?? '').replace(BREAKING_SPACES, ' ').trim();
+  return text || null;
 }
 
 /** One refusal, addressed to a place in the file. */
@@ -152,6 +260,53 @@ export function parseCount(text, { field }) {
   return { value };
 }
 
+/** The units of a net quantity (ticket #310): NET_UNITS in
+ *  src/features/products/netQuantity.ts. */
+export const NET_UNITS = ['g', 'kg', 'ml', 'cl', 'l'];
+const NET_QUANTITY_MAX = 100_000;
+
+/**
+ * A net quantity and its unit: the twin of `parseNetQuantity()` in
+ * src/features/products/netQuantity.ts, pinned by a shared corpus in
+ * test/scripts/catalog.test.mjs. Same shape, same reasons; the sentences are
+ * this file's.
+ *
+ * @returns {{ status: 'empty' } | { status: 'ok', value: { quantity: number, unit: string } } | { status: 'error', reason: string }}
+ */
+export function parseNetQuantity(rawQuantity, rawUnit) {
+  const typed = String(rawQuantity).replace(/[\s  ]/g, '').replace(',', '.');
+  if (typed === '') return { status: 'empty' };
+  if (!/^-?\d+(\.\d+)?$/.test(typed)) return { status: 'error', reason: 'not_number' };
+  const quantity = Number(typed);
+  if (!Number.isFinite(quantity)) return { status: 'error', reason: 'not_number' };
+  if (quantity <= 0) return { status: 'error', reason: 'not_positive' };
+  const decimals = typed.split('.')[1] ?? '';
+  if (decimals.replace(/0+$/, '').length > 3) return { status: 'error', reason: 'precision' };
+  if (quantity > NET_QUANTITY_MAX) return { status: 'error', reason: 'over_limit' };
+  const unit = String(rawUnit).trim().toLowerCase();
+  if (!NET_UNITS.includes(unit)) return { status: 'error', reason: 'unit' };
+  return { status: 'ok', value: { quantity, unit } };
+}
+
+/** Why a net quantity cell is refused, as a catalogue issue. */
+function netQuantityIssue(reason, rawQuantity, rawUnit) {
+  const raw = String(rawQuantity).trim();
+  switch (reason) {
+    case 'unit':
+      return String(rawUnit).trim()
+        ? { column: 'net_unit', message: `« ${String(rawUnit).trim()} » n'est pas une unité de quantité nette.`, hint: 'g, kg, ml, cl ou l.' }
+        : { column: 'net_unit', message: `la quantité nette « ${raw} » n'a pas d'unité.`, hint: 'Renseignez net_unit : g, kg, ml, cl ou l.' };
+    case 'not_positive':
+      return { column: 'net_quantity', message: `la quantité nette « ${raw} » doit être supérieure à zéro.` };
+    case 'precision':
+      return { column: 'net_quantity', message: `« ${raw} » a plus de trois décimales pour une quantité nette.` };
+    case 'over_limit':
+      return { column: 'net_quantity', message: `« ${raw} » dépasse 100 000, la plus grande quantité nette acceptée.` };
+    default:
+      return { column: 'net_quantity', message: `« ${raw} » n'est pas une quantité nette. Attendu : un nombre positif, « 190 » ou « 0,75 ».` };
+  }
+}
+
 /** oui/non, in the spellings a French and an English speaker both reach for. */
 const TRUTHY = new Set(['oui', 'o', 'yes', 'y', 'true', 'vrai', '1']);
 const FALSY = new Set(['non', 'n', 'no', 'false', 'faux', '0']);
@@ -179,20 +334,35 @@ function splitList(text) {
  * that stops at the first problem turns one pass into twenty.
  *
  * @param {{ columns: string[], rows: Array<{ line: number, cells: Record<string,string> }> }} parsed
- * @param {{ currency: string }} options
+ * @param {{ currency: string, productFields?: { fields: Array<{ key: string }>, judge: Function } }} options
+ *   `productFields`: the theme's sheet and the judge of a cell (themeFields.mjs);
+ *   a file with `field.` columns and no sheet has only unknown columns.
  * @returns {{ products: object[], issues: object[] }}
  */
-export function buildCatalogue(parsed, { currency }) {
+export function buildCatalogue(parsed, { currency, productFields = NO_SHEET }) {
   const issues = [];
 
-  const unknown = parsed.columns.filter((name) => !COLUMN_NAMES.includes(name));
+  const declaredKeys = productFields.fields.map((field) => field.key);
+  const sheetColumns = parsed.columns.filter((name) => declaredKeys.includes(FIELD_COLUMN.exec(name)?.[1]));
+  const unknown = parsed.columns.filter((name) => !COLUMN_NAMES.includes(name) && !sheetColumns.includes(name));
   for (const name of unknown) {
-    issues.push(issue(1, name, `colonne inconnue « ${name} ».`, `Colonnes du contrat : ${COLUMN_NAMES.join(', ')}.`));
+    const hint = !name.startsWith('field.')
+      ? `Colonnes du contrat : ${COLUMN_NAMES.join(', ')}.`
+      : declaredKeys.length > 0
+        ? `Champs de la fiche technique du thème : ${declaredKeys.map((key) => `field.${key}`).join(', ')}.`
+        : 'Le thème de la boutique ne déclare pas de fiche technique (productFields.ts).';
+    issues.push(issue(1, name, `colonne inconnue « ${name} ».`, hint));
   }
   for (const column of COLUMNS) {
     if (column.required && !parsed.columns.includes(column.name)) {
       issues.push(issue(1, column.name, `colonne « ${column.name} » absente ; elle est obligatoire.`, column.description));
     }
+  }
+  // A net quantity is a pair (ticket #310): its unit alone says nothing, and
+  // read alone it would clear every quantity the store holds.
+  const netColumns = parsed.columns.includes('net_quantity');
+  if (parsed.columns.includes('net_unit') && !netColumns) {
+    issues.push(issue(1, 'net_unit', 'colonne « net_unit » sans « net_quantity ».', 'Une unité ne dit rien sans la quantité : ajoutez la colonne net_quantity, ou retirez net_unit.'));
   }
   // Without the required columns every row would fail for the same reason, and
   // two hundred repetitions of one header mistake hide everything else.
@@ -266,7 +436,7 @@ export function buildCatalogue(parsed, { currency }) {
     // product disagreeing on its name, its categories or its images, where the
     // importer would otherwise pick whichever row it happened to read last.
     let conflicted = false;
-    for (const name of PRODUCT_SCOPED) {
+    for (const name of [...PRODUCT_SCOPED, ...sheetColumns]) {
       const value = cell(name);
       if (!value) continue;
       if (group.product[name] === undefined) {
@@ -303,6 +473,19 @@ export function buildCatalogue(parsed, { currency }) {
       // Unknown, which is not zero (migration 0030): a guessed weight
       // under-charges shipping on every order it touches.
       unit.weight_grams = null;
+    }
+
+    // The net quantity (ticket #310), with the rule of the tags: an absent
+    // column says nothing, so the store's stays; an empty cell removes it.
+    if (netColumns) {
+      const net = parseNetQuantity(cell('net_quantity'), cell('net_unit'));
+      if (net.status === 'error') {
+        const found = netQuantityIssue(net.reason, cell('net_quantity'), cell('net_unit'));
+        issues.push(issue(row.line, found.column, found.message, found.hint));
+      } else {
+        unit.net_quantity = net.status === 'ok' ? net.value.quantity : null;
+        unit.net_unit = net.status === 'ok' ? net.value.unit : null;
+      }
     }
 
     group.units.push(unit);
@@ -365,6 +548,48 @@ export function buildCatalogue(parsed, { currency }) {
       issues.push(issue(at('categories'), 'categories', `« ${group.key} » répète une catégorie.`));
     }
 
+    // Absent column, undefined: the plan then leaves the store's tags alone,
+    // so a catalogue written before the column existed cannot wipe what the
+    // merchant set in the admin. Present, the file is the truth, empty or not.
+    let tags;
+    if (parsed.columns.includes('tags')) {
+      const normalised = normalizeTags(splitList(value('tags')));
+      if (normalised.error) issues.push(issue(at('tags'), 'tags', normalised.error, 'Lettres, chiffres et tirets ; « Pièce unique » devient « piece-unique ».'));
+      else tags = normalised.tags;
+    }
+
+    // The same absent-or-empty rule as `tags`: a file written before the
+    // columns existed cannot wipe the titles and descriptions the merchant
+    // wrote in the admin, and a present column is the truth, an empty cell
+    // clearing the field so the store derives it again.
+    const seo = {};
+    for (const field of ['seo_title', 'seo_description']) {
+      if (parsed.columns.includes(field)) seo[field] = seoText(value(field));
+    }
+    if (seo.seo_description && [...seo.seo_description].length > SEO_DESCRIPTION_MAX) {
+      issues.push(issue(
+        at('seo_description'),
+        'seo_description',
+        `« ${group.key} » a une description pour Google de ${[...seo.seo_description].length} caractères ; ${SEO_DESCRIPTION_MAX} au plus.`,
+        'Refusée plutôt que coupée : un résumé arrêté au milieu d\'un mot se lit plus mal qu\'un résumé resserré.',
+      ));
+    }
+
+    // The sheet, column by column, with the rule of the tags: an absent column
+    // says nothing, so the store's value stays; an empty cell removes it
+    // (null). Each value judged by the admin's own rule (themeFields.mjs).
+    let fields;
+    if (sheetColumns.length > 0) {
+      fields = {};
+      for (const column of sheetColumns) {
+        const key = FIELD_COLUMN.exec(column)[1];
+        const field = productFields.fields.find((candidate) => candidate.key === key);
+        const judged = productFields.judge(field, value(column));
+        if (judged.error) issues.push(issue(at(column), column, judged.error));
+        else fields[key] = judged.value === '' ? null : judged.value;
+      }
+    }
+
     const images = splitList(value('images')).map((path) => ({ path, line: at('images') }));
     if (new Set(images.map((image) => image.path)).size !== images.length) {
       issues.push(issue(at('images'), 'images', `« ${group.key} » répète une image.`));
@@ -392,6 +617,9 @@ export function buildCatalogue(parsed, { currency }) {
       active: active.value ?? 1,
       requires_shipping: shipping.value ?? 1,
       categories,
+      ...(tags !== undefined ? { tags: tags.length > 0 ? tags.join(',') : null } : {}),
+      ...seo,
+      ...(fields !== undefined ? { fields } : {}),
       images,
       // With variants the product row is not the sellable unit: its price is
       // what a card shows ("from"), so it is the cheapest variant, and its stock
@@ -400,6 +628,15 @@ export function buildCatalogue(parsed, { currency }) {
       price_cents: group.hasVariants ? Math.min(...units.map((unit) => unit.price_cents)) : units[0].price_cents,
       stock: group.hasVariants ? units.reduce((total, unit) => total + unit.stock, 0) : units[0].stock,
       weight_grams: group.hasVariants ? null : units[0].weight_grams,
+      // Absent columns, undefined: the plan leaves the store's pair alone.
+      // With variants each carries its own, and the product's is cleared, as
+      // its weight is.
+      ...(netColumns
+        ? {
+            net_quantity: group.hasVariants ? null : units[0].net_quantity,
+            net_unit: group.hasVariants ? null : units[0].net_unit,
+          }
+        : {}),
       variants: group.hasVariants
         ? units.map((unit, position) => ({
             sku: unit.sku,
@@ -407,6 +644,7 @@ export function buildCatalogue(parsed, { currency }) {
             price_cents: unit.price_cents,
             stock: unit.stock,
             weight_grams: unit.weight_grams,
+            ...(netColumns ? { net_quantity: unit.net_quantity, net_unit: unit.net_unit } : {}),
             position,
             line: unit.line,
           }))

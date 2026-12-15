@@ -14,12 +14,20 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import {
   FREE_SHIPPING_LABEL,
+  normalizeRate,
+  type ConfiguredRate,
   type RatePricing,
   type ShippingConfig,
   type WeightBand,
 } from './calculator.ts';
 import { CATCH_ALL, countryName, isCountryCode } from './countries.ts';
 import { toGrams, type WeightUnit } from './weight.ts';
+import {
+  SHIPPING_INSTRUCTIONS_MAX,
+  normalizeShippingInstructions,
+  shippingInstructionsProblem,
+} from './instructions.ts';
+import { POSTAL_CODES_MAX, parsePostalCodeList, postalCodesText, validPostalCodes } from './postalCodes.ts';
 import { toMinorUnits } from '../../money.ts';
 import { currencyDecimals } from '../../money.ts';
 import { t } from '../i18n/index.ts';
@@ -27,9 +35,36 @@ import { t } from '../i18n/index.ts';
 export const SHIPPING_CONFIG_KEY = 'shipping_config';
 
 /** 1 = flat rates only. 2 adds pricing modes and the package-weight allowance.
- *  3 adds the pickup pricing mode. Bumped so a rollback fails CLOSED on a
- *  document it cannot fully understand instead of silently dropping rates. */
-export const SHIPPING_SCHEMA_VERSION = 3;
+ *  3 adds the pickup pricing mode. 4 adds the relay mode (ADR 0020). 5 adds a
+ *  rate's own free-over threshold (ticket #220). 6 adds a rate's instructions
+ *  for the buyer (ticket #237). 7 adds a rate's postal codes (ticket #317).
+ *  Bumped so a rollback fails CLOSED on a document it cannot fully understand
+ *  instead of silently dropping rates — or charging for one the merchant
+ *  offered, or selling a pickup without saying where, or a local delivery to
+ *  the whole country. The newest this core reads. */
+export const SHIPPING_SCHEMA_VERSION = 7;
+
+/**
+ * The version a save writes: the lowest that holds the document, from 4 up.
+ * A document with no rate threshold reads the same under v4, so a core that
+ * stops at v4 (socle v0.8.1 and before) keeps reading it after a rollback; only
+ * a document that offers a rate is closed to it, which is the point of 5. In
+ * the same way, only a rate's instructions close a document to a core that
+ * stops at 5 (socle v0.9.2 and before), which would sell the rate without them.
+ * And only a rate's postal codes close it to a core that stops at 6 (socle
+ * v0.17.0 and before), which would offer the rate to every address of its zone.
+ */
+export function shippingSchemaFor(config: Pick<RuntimeShippingConfig, 'zones'>): number {
+  const rates = config.zones.flatMap((zone) => zone.rates);
+  if (rates.some((rate) => (rate.postalCodes?.length ?? 0) > 0)) return 7;
+  if (rates.some((rate) => Boolean(rate.instructions))) return 6;
+  return rates.some((rate) => rate.freeOverCents != null) ? 5 : 4;
+}
+
+/** A provider offer code as a relay rate stores it: `<operator>-<service>`.
+ *  The shape only — whether this core can still serve the offer is decided at
+ *  checkout, so a retired offer drops out instead of failing the document. */
+const RELAY_OFFER_CODE = /^[A-Z0-9]{4}-[A-Za-z0-9]{1,60}$/;
 
 export const SHIPPING_LIMITS = {
   zones: 20,
@@ -40,6 +75,10 @@ export const SHIPPING_LIMITS = {
   bandsPerRate: 20,
   zoneName: 60,
   rateLabel: 60,
+  /** A rate's instructions, in characters (features/shipping/instructions.ts). */
+  instructions: SHIPPING_INSTRUCTIONS_MAX,
+  /** A rate's postal codes or prefixes (features/shipping/postalCodes.ts). */
+  postalCodes: POSTAL_CODES_MAX,
   json: 64 * 1024,
   amountMinorUnits: 999_999_999,
 } as const;
@@ -47,6 +86,14 @@ export const SHIPPING_LIMITS = {
 export interface RuntimeShippingRate {
   label: string;
   pricing: RatePricing;
+  /** Offered once the subtotal reaches this (schema 5). Written only when set. */
+  freeOverCents?: number | null;
+  /** What the buyer reads under the rate and on the order (schema 6),
+   *  Markdown. Written only when set. */
+  instructions?: string | null;
+  /** The codes or prefixes a home rate serves (schema 7). Written only when
+   *  some are set. */
+  postalCodes?: string[] | null;
 }
 
 export interface RuntimeShippingZone {
@@ -87,7 +134,10 @@ export interface ShippingValidationError {
     | 'amount'
     | 'freeOver'
     | 'bands'
-    | 'upTo';
+    | 'upTo'
+    | 'offer'
+    | 'instructions'
+    | 'postalCodes';
   message: string;
 }
 
@@ -326,7 +376,79 @@ export function validateShippingDocument(doc: RuntimeShippingConfig): ShippingVa
         labels.add(label.toLowerCase());
       }
 
-      const pricing = rate?.pricing;
+      const rateFreeOver = rate?.freeOverCents;
+      if (rateFreeOver != null) {
+        if (rate?.pricing?.type === 'pickup') {
+          // Nothing to deliver, so nothing to offer: a pickup's fee is its own.
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'freeOver',
+            message: t('admin.shipping.error.pickupFreeOver'),
+          });
+        } else if (!isAmount(rateFreeOver) || rateFreeOver <= 0) {
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'freeOver',
+            message: t('admin.shipping.error.amountAboveZero'),
+          });
+        }
+      }
+
+      const instructions = rate?.instructions;
+      if (instructions != null) {
+        const problem = typeof instructions === 'string' ? shippingInstructionsProblem(instructions) : 'type';
+        if (problem) {
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'instructions',
+            message:
+              problem === 'image'
+                ? t('admin.shipping.error.instructionsImage')
+                : problem === 'length'
+                  ? t('admin.shipping.error.instructionsLength', { max: SHIPPING_LIMITS.instructions })
+                  : t('admin.shipping.stored.rate'),
+          });
+        }
+      }
+
+      const postalCodes = rate?.postalCodes;
+      if (postalCodes != null && !(Array.isArray(postalCodes) && postalCodes.length === 0)) {
+        if (!validPostalCodes(postalCodes)) {
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'postalCodes',
+            message: t('admin.shipping.error.postalCodes', { max: SHIPPING_LIMITS.postalCodes }),
+          });
+        } else if (rate?.pricing?.type === 'pickup' || rate?.pricing?.type === 'relay') {
+          // A pickup delivers nothing, and a relay rate's point is not the
+          // address: only a home delivery is limited to where it goes.
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'postalCodes',
+            message: t('admin.shipping.error.postalCodesMode'),
+          });
+        }
+      }
+
+      let pricing: RatePricing | undefined = rate?.pricing;
+      if (pricing?.type === 'relay') {
+        if (typeof pricing.offer !== 'string' || !RELAY_OFFER_CODE.test(pricing.offer)) {
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'offer',
+            message: t('admin.shipping.error.relayOffer'),
+          });
+        }
+        // A relay rate is priced like a home rate; anything else is malformed.
+        const price: RatePricing | undefined = pricing.price;
+        pricing = price?.type === 'flat' || price?.type === 'weight' ? price : undefined;
+      }
       if (pricing?.type === 'flat' || pricing?.type === 'pickup') {
         if (!isAmount(pricing.amountCents)) {
           errors.push({
@@ -420,6 +542,23 @@ export function parseRuntimeShippingConfig(
         if (typeof rate?.label !== 'string' || rate?.pricing == null) {
           return { status: 'invalid', raw, error: t('admin.shipping.stored.rate') };
         }
+        // A rate threshold is version 5's: an older document claiming one was
+        // not written by a core, and one that is not a number is not an amount.
+        const freeOver = (rate as RuntimeShippingRate).freeOverCents;
+        if (freeOver != null && (doc.schema < 5 || typeof freeOver !== 'number')) {
+          return { status: 'invalid', raw, error: t('admin.shipping.stored.rate') };
+        }
+        // Instructions are version 6's, by the same reasoning.
+        const instructions = (rate as RuntimeShippingRate).instructions;
+        if (instructions != null && (doc.schema < 6 || typeof instructions !== 'string')) {
+          return { status: 'invalid', raw, error: t('admin.shipping.stored.rate') };
+        }
+        // Postal codes are version 7's: a rate limited to some codes, read by a
+        // core that ignored them, would be offered to the whole zone.
+        const postalCodes = (rate as RuntimeShippingRate).postalCodes;
+        if (postalCodes != null && (doc.schema < 7 || !Array.isArray(postalCodes))) {
+          return { status: 'invalid', raw, error: t('admin.shipping.stored.rate') };
+        }
       }
     }
   } else if (typeof doc.enabled !== 'boolean') {
@@ -444,6 +583,14 @@ export function parseRuntimeShippingConfig(
           pricing:
             rate?.pricing ??
             ({ type: 'flat', amountCents: legacy.amountCents ?? NaN } as RatePricing),
+          // Schema 1 is migrated, never trusted: only a version 5 rate has one.
+          ...((doc.schema as number) >= 5 &&
+            typeof rate?.freeOverCents === 'number' && { freeOverCents: rate.freeOverCents }),
+          ...((doc.schema as number) >= 6 &&
+            typeof rate?.instructions === 'string' && { instructions: rate.instructions }),
+          // Kept as stored, for the validator below to judge each code.
+          ...((doc.schema as number) >= 7 &&
+            Array.isArray(rate?.postalCodes) && { postalCodes: rate.postalCodes }),
         };
       }),
       freeOverCents: typeof zone?.freeOverCents === 'number' ? zone.freeOverCents : null,
@@ -488,7 +635,13 @@ export function validateBuildTimeShipping(cfg: ShippingConfig): string | null {
       countries: zone.countries,
       rates: zone.rates.map((rate) =>
         'pricing' in rate
-          ? { label: rate.label, pricing: rate.pricing }
+          ? {
+              label: rate.label,
+              pricing: rate.pricing,
+              ...(rate.freeOverCents != null && { freeOverCents: rate.freeOverCents }),
+              ...(rate.instructions != null && { instructions: rate.instructions }),
+              ...(rate.postalCodes != null && { postalCodes: [...rate.postalCodes] }),
+            }
           : { label: rate.label, pricing: { type: 'flat' as const, amountCents: rate.amountCents } },
       ),
       freeOverCents: zone.freeOverCents,
@@ -603,7 +756,7 @@ export async function saveRuntimeShippingConfig(
   config: Omit<RuntimeShippingConfig, 'schema' | 'revision'>,
 ): Promise<ShippingSaveResult> {
   const next: RuntimeShippingConfig = {
-    schema: SHIPPING_SCHEMA_VERSION,
+    schema: shippingSchemaFor(config),
     revision: expectedRevision + 1,
     ...config,
   };
@@ -654,7 +807,7 @@ export async function replaceInvalidShippingConfig(
     return { ok: false, reason: 'conflict' };
   }
 
-  const next: RuntimeShippingConfig = { schema: SHIPPING_SCHEMA_VERSION, revision: 1, ...config };
+  const next: RuntimeShippingConfig = { schema: shippingSchemaFor(config), revision: 1, ...config };
   const errors = validateShippingDocument(next);
   if (errors.length > 0) return { ok: false, reason: 'invalid', errors };
 
@@ -692,9 +845,24 @@ export interface ShippingFormBand {
 export interface ShippingFormRate {
   token: string;
   label: string;
-  mode: 'flat' | 'weight' | 'pickup';
+  mode: 'flat' | 'weight' | 'pickup' | 'relay';
+  /** Relay mode: the offer, and whether its price is flat or by weight. */
+  relayOffer: string;
+  relayPricing: 'flat' | 'weight';
   amountValue: string;
   bands: ShippingFormBand[];
+  /** « Offert dès » (ticket #220); blank = never. Not on a pickup rate. */
+  freeOverValue: string;
+  /** « Instructions pour l'acheteur » (ticket #237), as typed; blank = none. */
+  instructionsValue: string;
+  /** « Codes postaux desservis » (ticket #317), as typed; blank = the whole
+   *  zone. Only on a home rate, flat or by weight. */
+  postalCodesValue: string;
+}
+
+/** Whether a form rate is priced by weight bands, a relay rate's own included. */
+export function rateUsesBands(rate: Pick<ShippingFormRate, 'mode' | 'relayPricing'>): boolean {
+  return rate.mode === 'weight' || (rate.mode === 'relay' && rate.relayPricing === 'weight');
 }
 
 export interface ShippingFormZone {
@@ -731,6 +899,39 @@ function decimalsFor(currency: string): number {
   }
 }
 
+/** One configured rate → its editor row. `grams` renders a band's maximum. */
+function rateToForm(
+  configured: ConfiguredRate,
+  currency: string,
+  grams: (value: number) => string,
+): ShippingFormRate {
+  const rate = normalizeRate(configured);
+  const pricing = rate.pricing;
+  const relay = pricing.type === 'relay' ? pricing : null;
+  // The fields a relay rate edits are its own price's.
+  const price = pricing.type === 'relay' ? pricing.price : pricing;
+  return {
+    token: nextToken('r'),
+    label: rate.label,
+    mode: rate.pricing.type,
+    relayOffer: relay?.offer ?? '',
+    relayPricing: relay?.price.type ?? 'flat',
+    amountValue: price.type !== 'weight' ? amountToValue(price.amountCents, currency) : '',
+    freeOverValue: rate.freeOverCents == null ? '' : amountToValue(rate.freeOverCents, currency),
+    instructionsValue: rate.instructions ?? '',
+    postalCodesValue: postalCodesText(rate.postalCodes),
+    bands:
+      price.type === 'weight'
+        ? price.bands.map((band) => ({
+            token: nextToken('b'),
+            upToValue: band.upToGrams == null ? '' : grams(band.upToGrams),
+            noMax: band.upToGrams == null,
+            amountValue: amountToValue(band.amountCents, currency),
+          }))
+        : [],
+  };
+}
+
 /** Document → editable form model (for rendering an existing configuration). */
 export function documentToForm(
   doc: RuntimeShippingConfig,
@@ -747,22 +948,7 @@ export function documentToForm(
       name: zone.name,
       countries: [...zone.countries],
       freeOverValue: zone.freeOverCents == null ? '' : amountToValue(zone.freeOverCents, currency),
-      rates: zone.rates.map((rate) => ({
-        token: nextToken('r'),
-        label: rate.label,
-        mode: rate.pricing.type,
-        amountValue:
-          rate.pricing.type !== 'weight' ? amountToValue(rate.pricing.amountCents, currency) : '',
-        bands:
-          rate.pricing.type === 'weight'
-            ? rate.pricing.bands.map((band) => ({
-                token: nextToken('b'),
-                upToValue: band.upToGrams == null ? '' : formatGrams(band.upToGrams, unit),
-                noMax: band.upToGrams == null,
-                amountValue: amountToValue(band.amountCents, currency),
-              }))
-            : [],
-      })),
+      rates: zone.rates.map((rate) => rateToForm(rate, currency, (g) => formatGrams(g, unit))),
     })),
   };
 }
@@ -789,26 +975,7 @@ export function migrationCandidate(
       name: zone.name ?? legacyZoneName(zone.countries, index),
       countries: [...zone.countries],
       freeOverValue: zone.freeOverCents == null ? '' : amountToValue(zone.freeOverCents, currency),
-      rates: zone.rates.map((rate) => ({
-        token: nextToken('r'),
-        label: rate.label,
-        mode: 'pricing' in rate ? rate.pricing.type : ('flat' as const),
-        amountValue:
-          'pricing' in rate
-            ? rate.pricing.type !== 'weight'
-              ? amountToValue(rate.pricing.amountCents, currency)
-              : ''
-            : amountToValue(rate.amountCents, currency),
-        bands:
-          'pricing' in rate && rate.pricing.type === 'weight'
-            ? rate.pricing.bands.map((band) => ({
-                token: nextToken('b'),
-                upToValue: band.upToGrams == null ? '' : String(band.upToGrams),
-                noMax: band.upToGrams == null,
-                amountValue: amountToValue(band.amountCents, currency),
-              }))
-            : [],
-      })),
+      rates: zone.rates.map((rate) => rateToForm(rate, currency, String)),
     })),
   };
 }
@@ -842,7 +1009,12 @@ const splitTokens = (raw: string, cap: number) =>
  */
 export function parseShippingForm(
   form: FormLike,
-  options: { currency: string; unit: WeightUnit },
+  options: {
+    currency: string;
+    unit: WeightUnit;
+    /** The relay offers a rate may name on save: the provider's catalogue. */
+    relayOffers?: readonly string[];
+  },
 ): {
   model: ShippingFormModel;
   document: Omit<RuntimeShippingConfig, 'schema' | 'revision'>;
@@ -898,13 +1070,44 @@ export function parseShippingForm(
       const ratePrefix = `${prefix}[rate][${rateToken}]`;
       const label = str(form, `${ratePrefix}[label]`);
       const rawMode = str(form, `${ratePrefix}[mode]`);
-      const mode = rawMode === 'weight' ? 'weight' : rawMode === 'pickup' ? 'pickup' : 'flat';
+      const mode =
+        rawMode === 'weight' || rawMode === 'pickup' || rawMode === 'relay' ? rawMode : 'flat';
+      const relayOffer = mode === 'relay' ? str(form, `${ratePrefix}[relay_offer]`) : '';
+      const relayPricing = str(form, `${ratePrefix}[relay_pricing]`) === 'weight' ? 'weight' : 'flat';
       const amountValue = str(form, `${ratePrefix}[amount]`);
+      const byWeight = rateUsesBands({ mode, relayPricing });
+      // A pickup rate shows no « Offert dès »: a value left from another mode goes.
+      const freeOverValue = mode === 'pickup' ? '' : str(form, `${ratePrefix}[free_over]`);
+      let rateFreeOverCents: number | null = null;
+      if (freeOverValue !== '') {
+        const freeMajor = Number(freeOverValue);
+        if (!Number.isFinite(freeMajor) || freeMajor < 0) {
+          errors.push({
+            zoneIndex,
+            rateIndex,
+            field: 'freeOver',
+            message: t('admin.shipping.error.amountAboveZero'),
+          });
+        } else {
+          rateFreeOverCents = toMinorUnits(freeMajor, currency);
+        }
+      }
 
-      const bandTokens =
-        mode === 'weight'
-          ? splitTokens(str(form, `${ratePrefix}[band_order]`), SHIPPING_LIMITS.bandsPerRate)
-          : [];
+      // Saved through the editor, a relay rate names an offer this core can buy.
+      // A stored one is only shape-checked (by the validator, which reports a
+      // malformed code itself), so an offer a later core retires drops out of
+      // checkout instead of failing the whole document.
+      if (
+        mode === 'relay' &&
+        RELAY_OFFER_CODE.test(relayOffer) &&
+        !(options.relayOffers ?? []).includes(relayOffer)
+      ) {
+        errors.push({ zoneIndex, rateIndex, field: 'offer', message: t('admin.shipping.error.relayOffer') });
+      }
+
+      const bandTokens = byWeight
+        ? splitTokens(str(form, `${ratePrefix}[band_order]`), SHIPPING_LIMITS.bandsPerRate)
+        : [];
       const bands: ShippingFormBand[] = [];
       const documentBands: WeightBand[] = [];
 
@@ -947,13 +1150,54 @@ export function parseShippingForm(
           ? toMinorUnits(major, currency)
           : Number.NaN;
 
-      rates.push({ token: rateToken, label, mode, amountValue, bands });
+      // Kept as typed for the form; stored folded and trimmed, and only when
+      // something is left.
+      const instructionsValue = String(form.get(`${ratePrefix}[instructions]`) ?? '');
+      const instructions = normalizeShippingInstructions(instructionsValue);
+
+      // A pickup or relay rate shows no « Codes postaux »: a value left from
+      // another mode goes, as « Offert dès » does from a pickup.
+      const postalCodesValue = mode === 'flat' || mode === 'weight' ? str(form, `${ratePrefix}[postal_codes]`) : '';
+      const postal = parsePostalCodeList(postalCodesValue);
+      if ('error' in postal) {
+        errors.push({
+          zoneIndex,
+          rateIndex,
+          field: 'postalCodes',
+          message:
+            postal.error === 'count'
+              ? t('admin.shipping.error.postalCodesCount', { max: SHIPPING_LIMITS.postalCodes })
+              : t('admin.shipping.error.postalCode', { code: postal.code ?? '' }),
+        });
+      }
+      const postalCodes = 'codes' in postal ? postal.codes : [];
+
+      rates.push({
+        token: rateToken,
+        label,
+        mode,
+        relayOffer,
+        relayPricing,
+        amountValue,
+        bands,
+        freeOverValue,
+        instructionsValue,
+        postalCodesValue,
+      });
+      const price = byWeight
+        ? ({ type: 'weight', bands: documentBands } as const)
+        : ({ type: 'flat', amountCents: flatCents } as const);
       documentRates.push({
         label,
         pricing:
-          mode === 'weight'
-            ? { type: 'weight', bands: documentBands }
-            : { type: mode, amountCents: flatCents },
+          mode === 'relay'
+            ? { type: 'relay', offer: relayOffer, price }
+            : mode === 'pickup'
+              ? { type: 'pickup', amountCents: flatCents }
+              : price,
+        ...(rateFreeOverCents != null && { freeOverCents: rateFreeOverCents }),
+        ...(instructions && { instructions }),
+        ...(postalCodes.length > 0 && { postalCodes }),
       });
     });
 

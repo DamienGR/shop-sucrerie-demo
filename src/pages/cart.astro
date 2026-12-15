@@ -4,14 +4,25 @@ import Layout from '../layouts/Layout.astro';
 import { formatPrice, getConfig } from '../config';
 import { readTermsGate } from '../features/legal/terms';
 import { readCart, resolveCart } from '../features/cart/cart';
+import { saleContext } from '../features/products/saleContext';
+import { customizationText } from '../features/products/customization';
 import { shippingFor } from '../features/shipping/effective';
 import { shipmentWeightFor } from '../features/shipping/lines';
 import { stripeDestination } from '../features/shipping/destination';
+import { cartShipping } from '../features/shipping/cartEstimate';
+import ShippingEstimate from '../features/shipping/ShippingEstimate.astro';
 import ProductImage from '../features/products/ProductImage.astro';
+import OrderCommentField from '../features/orders/OrderCommentField.astro';
 import { enabledMethods, isMethodAvailable } from '../features/payments';
 import { paymentMethodCopy } from '../features/payments/labels';
 import { t, tn } from '../features/i18n';
 import { catalogPath } from '../features/settings/home';
+import { discountLabel } from '../features/discounts/code';
+import { readAppliedCode } from '../features/discounts/cookie';
+import { checkDiscountCode } from '../features/discounts/db';
+import { discountFieldShown, discountsOn } from '../features/discounts/enabled';
+import DiscountCodeField from '../features/discounts/DiscountCodeField.astro';
+import AgeConfirmation from '../features/legal/AgeConfirmation.astro';
 
 // Cart switched off in Réglages → Général (browse-only catalog), no cart page.
 if (!(Astro.locals.settings?.cartEnabled ?? true)) return Astro.redirect('/', 302);
@@ -33,7 +44,7 @@ const methodRows = methods.map((m) => ({
 }));
 
 const cart = readCart(Astro.cookies);
-const { lines, subtotalCents } = await resolveCart(env.DB, cart);
+const { lines, subtotalCents } = await resolveCart(env.DB, cart, saleContext(settings).today);
 const error = Astro.url.searchParams.get('error');
 
 // Destination pre-selector for Stripe's hosted checkout: Stripe shows a static
@@ -45,20 +56,55 @@ const error = Astro.url.searchParams.get('error');
 // the zones and the on/off switch. An all-digital cart never needs a destination,
 // so the selector is also gated on some line actually requiring shipping.
 const effectiveShipping = shippingFor(settings).config;
+const shipment = shipmentWeightFor(lines);
+const geoCountry = Astro.request.headers.get('cf-ipcountry');
 const destination = stripeDestination(
   settings,
   effectiveShipping,
-  shipmentWeightFor(lines).shippingRequired,
-  Astro.request.headers.get('cf-ipcountry'),
+  shipment.shippingRequired,
+  geoCountry,
 );
+// What the next step will charge, announced under the subtotal (ticket #221):
+// the same quote, for the destination the payment buttons would send. With a
+// selector, one block per zone, revealed by the country checked (base.css).
+const shippingLines = cartShipping({
+  settings,
+  shipping: effectiveShipping,
+  shipment,
+  subtotalCents,
+  destination,
+  geoCountry,
+});
+const shownEstimate =
+  shippingLines.shownZone == null ? undefined : shippingLines.estimates.get(shippingLines.shownZone);
 // The catalog is at / until the home page is pointed elsewhere.
 const shopHref = catalogPath(Astro.locals.settings?.homePage);
 // Same predicate the server enforces (features/legal/terms.ts): the box appears
 // exactly when a checkout without it would be refused.
 const terms = await readTermsGate(env.DB, getConfig().legal);
+// Every quantity field belongs to ONE form, the checkout form when there is
+// one, so a quantity typed and never "updated" still goes with the payment
+// button (certification, étape 9). The update buttons post the same fields to
+// /api/cart through `formaction`.
+const linesForm = 'cart-lines';
+// The code the buyer applied (ADR 0033), judged again on this basket: an item
+// removed since can put it under its minimum, and the field then says so.
+const appliedCode = discountsOn(settings) ? readAppliedCode(Astro.cookies) : '';
+const codeOn = await discountFieldShown(env.DB, settings, appliedCode);
+const codeJudged = appliedCode && lines.length > 0
+  ? await checkDiscountCode(env.DB, appliedCode, {
+      subtotalCents,
+      currency: getConfig().currency,
+      timeZone: settings?.timeZone ?? getConfig().timeZone,
+    })
+  : null;
+const discount = codeJudged?.ok ? codeJudged.discount : null;
+const codeError = codeJudged && !codeJudged.ok ? codeJudged.message : null;
+// Out of search indexes (ticket #275): a basket is nobody's search result,
+// and every page of the shop links here.
 ---
 
-<Layout title={t('cart.title')}>
+<Layout title={t('cart.title')} noindex alcoholBanner>
   <h1 class="mb-10 font-serif text-4xl tracking-tight">{t('cart.title')}</h1>
 
   {
@@ -73,7 +119,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
     lines.length === 0 ? (
       <p class="text-muted">
         {t('cart.empty')}{' '}
-        <a href={shopHref} class="border-b border-brand text-brand">
+        <a href={shopHref} class="border-b border-accent text-accent">
           {t('cart.continueShopping')}
         </a>
         .
@@ -88,7 +134,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
             <li class="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-line py-4">
               <a
                 href={`/products/${l.product.slug}`}
-                class="flex min-w-0 flex-1 basis-64 items-center gap-4 hover:text-brand"
+                class="flex min-w-0 flex-1 basis-64 items-center gap-4 hover:text-accent"
               >
                 <ProductImage
                   imageKey={l.product.image_key}
@@ -105,6 +151,9 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                       {[l.variant?.label, ...l.extras.map((e) => e.label)].filter(Boolean).join(' · ')}
                     </span>
                   )}
+                  {l.customization.map((entry) => (
+                    <span class="block break-words text-xs text-muted">{customizationText(entry)}</span>
+                  ))}
                   <span class="block text-xs tabular-nums text-muted">
                     {formatPrice(l.unitPriceCents)} {t('cart.unitPrice')}
                   </span>
@@ -121,25 +170,31 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
               </a>
 
               <div class="ml-auto flex items-center gap-4">
-                <form method="POST" action="/api/cart" class="flex items-center gap-2">
-                  <input type="hidden" name="_action" value="update" />
-                  <input type="hidden" name="key" value={l.key} />
+                <div class="flex items-center gap-2">
                   <input
                     type="number"
-                    name="qty"
+                    form={linesForm}
+                    name={`qty:${l.key}`}
                     min="0"
                     max="99"
                     value={l.qty}
                     aria-label={t('cart.quantity')}
                     class="w-14 border-b border-line bg-transparent py-1 text-center tabular-nums focus:border-brand focus:outline-none"
                   />
+                  {/* formnovalidate: the terms box is required for paying, not
+                      for changing a quantity. */}
                   <button
                     type="submit"
-                    class="text-xs uppercase tracking-widest text-faint hover:text-brand"
+                    form={linesForm}
+                    formaction="/api/cart"
+                    formnovalidate
+                    name="_action"
+                    value="update_all"
+                    class="text-xs uppercase tracking-widest text-faint hover:text-accent"
                   >
                     {t('cart.update')}
                   </button>
-                </form>
+                </div>
                 <span class="w-20 text-right tabular-nums">{formatPrice(l.lineTotalCents)}</span>
                 <form method="POST" action="/api/cart" class="flex items-center">
                   <input type="hidden" name="_action" value="remove" />
@@ -160,19 +215,53 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
         {/* Checkout panel — full-width on mobile, right-aligned card on desktop.
             Subtotal on top, payment methods stacked beneath it. */}
         <div class="mt-10 flex justify-end">
-          <div class="w-full sm:max-w-sm">
+          <div class="w-full sm:max-w-sm" data-ship-estimates={destination.showSelect || undefined}>
             <div class="flex items-center justify-between">
               <span class="text-xs uppercase tracking-widest text-muted">{t('cart.subtotal')}</span>
               <span class="text-lg tabular-nums">{formatPrice(subtotalCents)}</span>
             </div>
+            {discount && (
+              <div class="mt-1 flex items-center justify-between text-sm" data-discount-line>
+                <span class="text-muted">{discountLabel(discount.code)}</span>
+                <span class="tabular-nums">{t('discount.amount', { montant: formatPrice(discount.amountCents) })}</span>
+              </div>
+            )}
+            {destination.showSelect
+              ? [...shippingLines.estimates].map(([zone, estimate]) => (
+                  <ShippingEstimate estimate={estimate} zone={zone} class="mt-2" />
+                ))
+              : shownEstimate && <ShippingEstimate estimate={shownEstimate} class="mt-2" />}
 
             {methods.length === 0 ? (
-              <p class="mt-4 rounded-lg border border-dashed border-line px-5 py-4 text-center text-sm text-muted">
-                {t('cart.unavailable')}
-              </p>
+              <Fragment>
+                <p class="mt-4 rounded-lg border border-dashed border-line px-5 py-4 text-center text-sm text-muted">
+                  {t('cart.unavailable')}
+                </p>
+                {/* Nothing to pay with, but quantities still change. */}
+                <form id={linesForm} method="POST" action="/api/cart"></form>
+              </Fragment>
             ) : (
-            <form method="POST" action="/api/checkout" class="mt-4 space-y-2">
+            <form id={linesForm} method="POST" action="/api/checkout" class="mt-4 space-y-2">
               <input type="hidden" name="source" value="cart" />
+              {/* Posted with the payment button too: a code typed and never
+                  applied still applies, an emptied field removes it. */}
+              {codeOn && (
+                <div class="mb-3">
+                  <DiscountCodeField value={appliedCode} applyAction="/api/discount" error={codeError} />
+                  {appliedCode && (
+                    <button
+                      type="submit"
+                      formaction="/api/discount"
+                      formnovalidate
+                      name="_action"
+                      value="remove"
+                      class="mt-1 text-xs uppercase tracking-widest text-faint hover:text-accent"
+                    >
+                      {t('discount.remove')}
+                    </button>
+                  )}
+                </div>
+              )}
               {destination.showSelect && (
                 <label class="mb-2 flex items-center justify-between gap-2 text-xs uppercase tracking-widest text-muted">
                   {t('cart.shipTo')}
@@ -181,7 +270,11 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                     class="rounded-md border border-line px-2 py-1.5 text-sm normal-case tracking-normal text-ink"
                   >
                     {destination.countries.map((c) => (
-                      <option value={c} selected={c === destination.defaultCountry}>
+                      <option
+                        value={c}
+                        selected={c === destination.defaultCountry}
+                        data-ship-zone={shippingLines.zoneOf(c) ?? undefined}
+                      >
                         {destination.label(c)}
                       </option>
                     ))}
@@ -193,6 +286,15 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                   Stripe-unsupported country the filter removed. */}
               {destination.hiddenOnly && (
                 <input type="hidden" name="country" value={destination.countries[0]} />
+              )}
+
+              {/* The buyer's comment (ADR 0028): posted with the payment button,
+                  carried to /checkout when the rail goes there. An update of the
+                  quantities posts it to /api/cart, which does not keep it. */}
+              {settings?.orderCommentEnabled && (
+                <div class="mb-3">
+                  <OrderCommentField />
+                </div>
               )}
 
               {
@@ -207,7 +309,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                     />
                     <span>
                       {t('terms.accept')}{' '}
-                      <a href={terms.href} class="underline hover:text-brand">
+                      <a href={terms.href} class="underline hover:text-accent">
                         {t('terms.linkLabel')}
                       </a>{' '}
                       ({t('terms.version', { version: terms.version })}).
@@ -215,6 +317,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                   </label>
                 )
               }
+              <AgeConfirmation class="mb-3" />
 
               {/* One control per offered method. Ready (configured/demo) → a submit
                   whose name/value sends method=<rail>. Unconfigured real rails → a
@@ -246,7 +349,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
                 ) : (
                   <a
                     href={`/payment-setup?method=${m}`}
-                    class="flex w-full items-center justify-between gap-3 rounded-lg border border-dashed border-line px-5 py-3 text-left text-faint transition hover:border-brand hover:text-brand"
+                    class="flex w-full items-center justify-between gap-3 rounded-lg border border-dashed border-line px-5 py-3 text-left text-faint transition hover:border-accent hover:text-accent"
                   >
                     <span>
                       <span class="block text-sm font-medium">{copy.label}</span>

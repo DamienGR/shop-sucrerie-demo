@@ -9,6 +9,14 @@ export interface Page {
   published: number;
   /** Layout preset key; see features/pages/layouts.ts. */
   layout: string;
+  /** The theme's page model, '' for « Basique » (migration 0056, ADR 0031). */
+  model: string;
+  /** What the model's zones hold, as JSON (features/pageModels/zones.ts). */
+  zones: string;
+  /** What a search engine shows of the page (migration 0057,
+   *  features/seo/fields.ts); null = derived from the title and the text. */
+  seo_title: string | null;
+  seo_description: string | null;
   public_id: string | null;
   created_at: string;
   updated_at: string;
@@ -51,6 +59,15 @@ export async function getPublishedPageBySlug(
     .first<Page>();
 }
 
+/** The storefront path of a published page, by id; null for a draft or a gap. */
+export async function publishedPagePath(db: D1Database, id: number): Promise<string | null> {
+  const row = await db
+    .prepare('SELECT slug FROM pages WHERE id = ? AND published = 1')
+    .bind(id)
+    .first<{ slug: string }>();
+  return row ? `/pages/${row.slug}` : null;
+}
+
 /** Admin listing: drafts included, newest activity first. */
 export async function listPages(db: D1Database): Promise<Page[]> {
   const { results } = await db
@@ -65,10 +82,11 @@ export async function listPublishedPageLinks(db: D1Database): Promise<PageLink[]
 }
 
 /** Every published page, for the sitemap and llms.txt (no footer cap). */
-export async function listPublishedPages(db: D1Database): Promise<PageLink[]> {
+export async function listPublishedPages(db: D1Database): Promise<(PageLink & { updated_at: string })[]> {
+  // With the date the sitemap gives each one (ticket #277).
   const { results } = await db
-    .prepare('SELECT title, slug FROM pages WHERE published = 1 ORDER BY title COLLATE NOCASE, id')
-    .all<PageLink>();
+    .prepare('SELECT title, slug, updated_at FROM pages WHERE published = 1 ORDER BY title COLLATE NOCASE, id')
+    .all<PageLink & { updated_at: string }>();
   return results ?? [];
 }
 

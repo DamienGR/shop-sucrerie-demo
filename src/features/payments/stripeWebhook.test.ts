@@ -56,7 +56,7 @@ beforeEach(() => {
           id: 'shr_known',
           object: 'shipping_rate',
           display_name: 'Retrait en boutique',
-          metadata: { delivery: 'pickup' },
+          metadata: { delivery: 'pickup', instructions: '12 rue des Lilas, le mercredi.' },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
@@ -171,8 +171,31 @@ describe('a paid checkout', () => {
       currency: 'eur',
     });
     expect(result.order?.shippingAddress).toMatchObject({ city: 'Nantes', country: 'FR' });
+    // A rate that said nothing to the buyer leaves the order without a word.
+    expect(result.order?.shippingInstructions).toBeNull();
     // The rate was inline, so nothing had to be fetched back.
     expect(outbound).toEqual([]);
+  });
+
+  it('folds the phone Stripe collected into the address snapshot', async () => {
+    const shipped = {
+      collected_information: {
+        shipping_details: {
+          name: 'Camille Durand',
+          address: { line1: '3 quai Ceineray', city: 'Nantes', postal_code: '44000', country: 'FR' },
+        },
+      },
+    };
+    const withPhone = await verify(
+      event(
+        'checkout.session.completed',
+        session({ ...shipped, customer_details: { email: 'cliente@exemple.fr', phone: '+33639980001' } }),
+      ),
+    );
+    expect(withPhone.order?.shippingAddress).toMatchObject({ city: 'Nantes', phone: '+33639980001' });
+    // A session that never asked keeps the snapshot it always had.
+    const without = await verify(event('checkout.session.completed', session(shipped)));
+    expect(without.order?.shippingAddress).not.toHaveProperty('phone');
   });
 
   it('reads the address from the pre-collected_information shape too', async () => {
@@ -250,6 +273,8 @@ describe('a paid checkout', () => {
     expect(outbound.some((url) => url.includes('/v1/shipping_rates/shr_known'))).toBe(true);
     expect(result.order?.shippingLabel).toBe('Retrait en boutique');
     expect(result.order?.deliveryMethod).toBe('pickup');
+    // Its instructions for the buyer ride the rate's metadata (ticket #237).
+    expect(result.order?.shippingInstructions).toBe('12 rue des Lilas, le mercredi.');
   });
 
   it('does not guess the mode when the rate cannot be read', async () => {
@@ -357,5 +382,43 @@ describe('any other event', () => {
   it('verifies and reports its type without acting', async () => {
     const result = await verify(event('payment_intent.created', { id: 'pi_x' }));
     expect(result).toEqual({ type: 'payment_intent.created' });
+  });
+});
+
+describe('the mode a shop takes payments in', () => {
+  // MINSHOP_ENV makes a production take live payments only (./stripeMode.ts).
+  // A test endpoint pointed at it signs its events like any other, so the
+  // signature alone would let a test card write an order.
+  const only = (livemode: boolean) => createStripeProvider(SECRET_KEY, WEBHOOK_SECRET, { livemode });
+  async function verifyAs(livemode: boolean, payload: unknown) {
+    const body = JSON.stringify(payload);
+    return only(livemode).verifyWebhook(body, await signed(body));
+  }
+
+  it('settles a live payment in a live-only shop', async () => {
+    const result = await verifyAs(true, { ...event('checkout.session.completed', session()), livemode: true });
+    expect(result.order?.providerSessionId).toBe('cs_test_1');
+  });
+
+  it('refuses a test payment in a live-only shop, before reading it', async () => {
+    await expect(
+      verifyAs(true, { ...event('checkout.session.completed', session()), livemode: false }),
+    ).rejects.toThrow(/test-mode event refused/i);
+    await expect(
+      verifyAs(true, { ...event('checkout.session.expired', session()), livemode: false }),
+    ).rejects.toThrow(/test-mode event refused/i);
+  });
+
+  it('refuses a live event in a test-only shop', async () => {
+    await expect(
+      verifyAs(false, { ...event('charge.refunded', { id: 'ch_1', payment_intent: 'pi_1', amount_refunded: 1 }), livemode: true }),
+    ).rejects.toThrow(/live-mode event refused/i);
+  });
+
+  it('acts on either mode when the shop names none', async () => {
+    for (const livemode of [true, false]) {
+      const result = await verify({ ...event('checkout.session.expired', session()), livemode });
+      expect(result.releaseReservationId).toBe('ord_abc');
+    }
   });
 });

@@ -72,13 +72,45 @@ export const COLUMN_POLICY = {
   orders: {
     email: { action: 'subject', why: "L'identité du client dans une boutique en commande invitée." },
     ship_address: { action: 'address', why: 'Nom, rue, ville et code postal du destinataire.' },
+    bill_address: {
+      action: 'address',
+      why: "L'adresse de facturation, quand l'acheteur en a donné une autre (ADR 0036). Sa facture en garde une copie, que l'effacement ne touche pas.",
+    },
     tracking_number: { action: 'erase', why: "Désigne chez le transporteur un colis et l'adresse qui l'a reçu." },
     label_url: { action: 'erase', why: "L'étiquette porte l'adresse de livraison en toutes lettres." },
+    tracking_url: { action: 'erase', why: 'Ouvre le suivi du colis chez le transporteur, comme le numéro.' },
+    relay_point: {
+      action: 'address',
+      why: "Le point relais choisi par le client : une adresse près de chez lui, réduite au pays comme l'adresse de livraison.",
+    },
     provider_session_id: { action: 'processor', why: 'La session Stripe qui détient les mêmes données chez le sous-traitant.' },
     provider_payment_id: { action: 'processor', why: 'Le paiement Stripe : la ligne bancaire se rapproche par lui.' },
     refund_review_reason: { action: 'review', why: "Texte libre saisi par l'exploitant au moment d'un remboursement." },
     refund_reviewed_by: { action: 'internal', why: "L'identité d'un opérateur de la boutique, pas celle du client." },
     settlement_token: { action: 'internal', why: "Une revendication d'idempotence du règlement, jamais communiquée au client." },
+    buyer_comment: {
+      action: 'erase',
+      why: "Le message que le client a laissé sur sa commande (un prénom à broder, un mot pour un cadeau) : il peut nommer quelqu'un.",
+    },
+  },
+  checkout_reservations: {
+    buyer_comment: {
+      action: 'erase',
+      why: 'Le commentaire du client, effacé au règlement, ou trois jours après un abandon.',
+    },
+    relay_point: { action: 'address', why: 'La copie du point relais que la commande recopie au règlement.' },
+    customization: {
+      action: 'erase',
+      why: "Le texte de personnalisation saisi par le client, effacé au règlement, ou trois jours après un abandon.",
+    },
+    ship_address: {
+      action: 'address',
+      why: "L'adresse saisie à /checkout pour un paiement par carte, effacée au règlement, ou trois jours après un abandon.",
+    },
+    bill_address: {
+      action: 'address',
+      why: "L'adresse de facturation saisie à /checkout, effacée au règlement, ou trois jours après un abandon.",
+    },
   },
   pending_payments: {
     email: { action: 'subject', why: "L'adresse saisie à un paiement qui n'a jamais abouti." },
@@ -87,8 +119,23 @@ export const COLUMN_POLICY = {
   order_guest_access: {
     access_token: { action: 'revoke', why: "Ouvre la page d'une commande sans authentification." },
   },
+  order_items: {
+    customization: {
+      action: 'erase',
+      why: "Le texte que le client a saisi sur un produit personnalisable (un nom à broder) : il peut nommer quelqu'un. La ligne garde son libellé, son prix et sa quantité.",
+    },
+  },
   order_notifications: {
     last_error: { action: 'erase', why: "Le refus d'un fournisseur d'e-mail cite le destinataire." },
+  },
+  invoices: {
+    document: {
+      action: 'review',
+      why:
+        "La facture ou l'avoir émis garde le nom, l'adresse et l'e-mail de l'acheteur : une pièce comptable " +
+        "conservée dix ans (art. L. 123-22 du Code de commerce), qu'un effacement ne réécrit pas et que la base " +
+        'refuse de modifier (ADR 0036).',
+    },
   },
   refund_sync_events: {
     last_error: { action: 'erase', why: "Une erreur de rapprochement peut citer le payeur." },
@@ -128,6 +175,10 @@ export const NOT_PERSONAL = {
     "Empreinte HMAC du réseau de qui essaie le mot de passe de l'administration, jamais l'adresse ; " +
     "effacée quinze minutes après, elle ne se rattache à aucun acheteur.",
   'categories.name': 'Catalogue.',
+  'categories.page_text': 'Contenu éditorial du marchand : le texte long de la page de catégorie.',
+  'discount_codes.note':
+    "La note interne du marchand sur un code promo (ticket #301) : pourquoi le code existe, lue par " +
+    "l'administration seule. Le code n'est rattaché à aucun acheteur ; une commande garde sa propre copie du code, jamais la note.",
   'media.original_name': "Le nom du fichier que le marchand a téléversé, pas celui d'un client.",
   'menu_items.label': 'Navigation de la boutique.',
   'order_items.name': "Le libellé du produit, figé à la commande. Il décrit un article, pas un acheteur.",
@@ -136,21 +187,32 @@ export const NOT_PERSONAL = {
   'orders.shipping_label': "Le libellé du tarif d'expédition retenu (« Colissimo »), pas une étiquette.",
   'pages.body_markdown': 'Contenu éditorial du marchand.',
   'pending_payments.shipping_label': 'Même libellé de tarif que sur la commande.',
+  'product_custom_fields.help_text': "Catalogue : l'aide que le marchand affiche sous le champ.",
+  'product_custom_fields.label': "Catalogue : le libellé d'un champ que le marchand demande, pas ce que le client y écrit.",
   'product_extras.label': 'Catalogue.',
   'product_variants.label': 'Catalogue.',
   'products.name': 'Catalogue.',
   'products.variant_label': 'Catalogue.',
   'products.file_name': 'Catalogue.',
+  'sweep_cursors.name':
+    "Le nom d'un balayage du socle (« guest-access-hide »). Le curseur porte au plus un identifiant " +
+    "public de commande, que la commande anonymisée garde aussi : il ne nomme personne.",
 };
 
 /**
  * Tables that hold a buyer's rows without a foreign key to follow.
  *
- * `via` names the column of `orders` whose value they carry. All four exist for
- * the same reason: they were written to survive the order row being read by a
- * public page, so they key on the public identifier rather than the rowid.
+ * `via` names the column of `orders` whose value they carry. The four that key
+ * on an order public identifier were written to survive the order row being
+ * read by a public page, so they key on it rather than the rowid. The
+ * reservation shares the order's public identifier because it exists first:
+ * it is claimed before the shopper leaves, and the order is written from it.
+ * A reservation that never became an order is reached by no one, and holds no
+ * one for long: its cart, at most a relay point (a business's address), and an
+ * address typed for a card payment, cleared three days after the checkout ended.
  */
 export const EXTRA_LINKS = [
+  { table: 'checkout_reservations', column: 'public_id', via: 'public_id' },
   { table: 'order_guest_access', column: 'order_public_id', via: 'public_id' },
   { table: 'order_item_ids', column: 'order_public_id', via: 'public_id' },
   { table: 'order_reference_aliases', column: 'order_public_id', via: 'public_id' },
@@ -169,7 +231,7 @@ export const ADDRESS_KEPT = ['country'];
 
 /** Columns whose NAME could hold a person. Deliberately over-broad. */
 export const SUSPECT_COLUMN =
-  /(^|_)(email|mail|address|adresse|phone|tel|name|city|postal|zip|country|token|url|note|reason|error|ip|user|customer|client|tracking|session|label|body)(s)?($|_)/i;
+  /(^|_)(email|mail|address|adresse|phone|tel|name|city|postal|zip|country|token|url|note|reason|error|ip|user|customer|client|tracking|session|label|body|relay|point|customization|comment|text)(s)?($|_)/i;
 
 /** Columns whose NAME says the row hangs off an order. */
 export const LINK_COLUMN = /^(order_id|order_public_id|provider_payment_id)$/;
@@ -242,3 +304,22 @@ export const WITHHELD_ACTIONS = new Set(['internal', 'revoke']);
 
 /** Actions the anonymisation writes over. The rest survive it, on purpose. */
 export const REWRITTEN_ACTIONS = new Set(['subject', 'erase', 'address']);
+
+/**
+ * Work the shop would still do for the person once they are erased, closed in
+ * the same statement that rewrites the table.
+ *
+ * Not personal columns, so not in `COLUMN_POLICY`: what they hold is a queue.
+ * A notification still `pending` (or `processing` under a lease) is retried by
+ * the cron, and it reads its recipient from the order at send time — the
+ * pseudonym the erasure has just written (certification step 8: a receipt
+ * Resend had refused kept retrying to `…@exemple.invalid` until its fifth
+ * attempt). Closed as `skipped`, the state the outbox itself gives a message it
+ * decided not to send; one already sent keeps its history.
+ */
+export const CLOSED_ON_ERASURE = {
+  order_notifications: {
+    open: "state IN ('pending', 'processing')",
+    set: { state: "'skipped'", lease_expires_at: 'NULL' },
+  },
+};

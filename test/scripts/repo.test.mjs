@@ -3,13 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 // .mjs like its neighbours: tsconfig pins `types` to the Cloudflare types, so
 // node builtins have no declarations in a .ts file here.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { EXIT_CODES } from '../../shopctl/src/errors.mjs';
 import { parseGithubRemote, repositoryNameFor, repositoryUrl } from '../../shopctl/src/forge.mjs';
-import { setupRepository, tokenFor } from '../../shopctl/src/commands/repo.mjs';
+import { BACKUP_ENVIRONMENT, backupTokenFor, setupRepository, tokenFor } from '../../shopctl/src/commands/repo.mjs';
 import { Reporter } from '../../shopctl/src/report.mjs';
 import { shop } from '../helpers/provisioned-shop.mjs';
 
@@ -88,6 +88,15 @@ describe('which token an environment gets', () => {
     expect(tokenFor('production', { CLOUDFLARE_API_TOKEN: 'shared' }).from).toBe('CLOUDFLARE_API_TOKEN');
     expect(tokenFor('production', {})).toBeNull();
   });
+
+  // The backup environment asks nobody's approval. A token that deploys,
+  // placed there, would be production's reviewers bypassed every night.
+  it('gives the nightly backup its own token or none, never one that deploys', () => {
+    expect(backupTokenFor({ CLOUDFLARE_API_TOKEN: 'shared' })).toBeNull();
+    expect(backupTokenFor({ CLOUDFLARE_API_TOKEN_BACKUP: 'lecture' })).toEqual({ value: 'lecture', from: 'CLOUDFLARE_API_TOKEN_BACKUP' });
+    expect(() => backupTokenFor({ CLOUDFLARE_API_TOKEN_PRODUCTION: 'prod', CLOUDFLARE_API_TOKEN_BACKUP: 'prod' })).toThrow(/CLOUDFLARE_API_TOKEN_PRODUCTION/);
+    expect(() => backupTokenFor({ CLOUDFLARE_API_TOKEN: 'shared', CLOUDFLARE_API_TOKEN_BACKUP: 'shared' })).toThrow(/jeton de CLOUDFLARE_API_TOKEN/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -121,7 +130,49 @@ describe('shopctl repo', () => {
 
       const github = target.github();
       expect(github.repos[target.nameWithOwner].visibility).toBe('private');
-      expect(Object.keys(github.repos[target.nameWithOwner].environments)).toEqual(['staging', 'production']);
+      expect(Object.keys(github.repos[target.nameWithOwner].environments)).toEqual(['staging', 'production', BACKUP_ENVIRONMENT]);
+    });
+
+    // ADR 0005's RPO, once staging is gone (certification step 9): production
+    // backed up every night, from an environment no other branch can read.
+    it('limits the backup environment to the default branch, before any secret is in it', () => {
+      const target = forgeShop();
+      const { report } = target.json(['repo'], TOKENS);
+      const backup = target.github().repos[target.nameWithOwner].environments[BACKUP_ENVIRONMENT];
+      expect(backup.branchPolicy).toEqual({ protected_branches: false, custom_branch_policies: true });
+      expect(backup.branches).toEqual(['main']);
+      expect(backup.reviewers).toBe(0);
+      // No token of its own: the environment exists, and nothing is in it.
+      expect(backup.secrets).toEqual({});
+      expect(report.missingTokens).toEqual([]);
+
+      // A second run adds no second policy, and keeps the first.
+      target.run(['repo'], TOKENS);
+      const again = target.github().repos[target.nameWithOwner].environments[BACKUP_ENVIRONMENT];
+      expect(again.branches).toEqual(['main']);
+      expect(again.branchPolicy).toEqual({ protected_branches: false, custom_branch_policies: true });
+    });
+
+    it('places the backup token, production’s account and the key in the backup environment', () => {
+      const target = forgeShop({ cloudflare: { productionAccountId: '0123456789abcdef0123456789abcdef' } });
+      expect(target.run(['backup', 'keygen']).status).toBe(EXIT_CODES.ok);
+      const key = readFileSync(join(target.root, '.shopctl/backup.key'), 'utf8').trim();
+      const result = target.run(['repo'], { ...TOKENS, CLOUDFLARE_API_TOKEN_BACKUP: 'cf-backup' });
+      expect(result.status, result.stderr).toBe(EXIT_CODES.ok);
+      const backup = target.github().repos[target.nameWithOwner].environments[BACKUP_ENVIRONMENT];
+      expect(backup.secrets).toEqual({
+        CLOUDFLARE_API_TOKEN: 'cf-backup',
+        CLOUDFLARE_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
+        SHOPCTL_BACKUP_KEY: key,
+      });
+      expect(`${result.stdout}${result.stderr}`).not.toContain('cf-backup');
+    });
+
+    it('refuses a deploying token as the backup token, before writing anything', () => {
+      const target = forgeShop();
+      const result = target.run(['repo'], { CLOUDFLARE_API_TOKEN_PRODUCTION: 'cf-prod', CLOUDFLARE_API_TOKEN_BACKUP: 'cf-prod' });
+      expect(result.status).toBe(EXIT_CODES.input);
+      expect(target.github().repos).toEqual({});
     });
 
     // The default that matters most. A repository that was public for an hour
@@ -214,11 +265,58 @@ describe('shopctl repo', () => {
       expect(environments.production.secrets.CLOUDFLARE_ACCOUNT_ID).toBe('0123456789abcdef0123456789abcdef');
     });
 
-    it('refuses to run when no account id can be found', () => {
+    // Refused BEFORE anything is created (ticket #82): the refusal used to come
+    // after the repository, the push and three environments.
+    it('refuses to run when no account id can be found, and creates nothing', () => {
       const target = forgeShop({ accountId: null });
       const result = target.run(['repo'], TOKENS);
       expect(result.status).toBe(EXIT_CODES.precondition);
       expect(result.stderr).toMatch(/aucun identifiant de compte Cloudflare/);
+      expect(result.stderr).toContain('shopctl repo --no-environments');
+      expect(target.github().repos).toEqual({});
+    });
+  });
+
+  // Ticket #82. A mock-up or a demo shop no Cloudflare account carries yet:
+  // its repository was made by hand with `gh repo create`, bypassing the
+  // command's choices (private, shop-<slug>, the push).
+  describe('--no-environments', () => {
+    it('creates the repository and pushes, with no environment and no secret', () => {
+      const target = forgeShop({ accountId: null });
+      const { status, report, stderr } = target.json(['repo', '--no-environments']);
+      expect(status, stderr).toBe(EXIT_CODES.ok);
+      expect(report).toMatchObject({
+        repository: { nameWithOwner: target.nameWithOwner, created: true, visibility: 'private' },
+        branch: { name: 'main', pushed: true },
+        environments: [],
+        secrets: [],
+        skipped: ['environments'],
+      });
+      const repo = target.github().repos[target.nameWithOwner];
+      expect(repo.environments).toEqual({});
+      expect(target.github().calls.some(({ argv }) => argv[0] === 'secret')).toBe(false);
+      // And it says how the environments come later.
+      expect(stderr).toMatch(/staging, production, backup non créés \(--no-environments\)/);
+      expect(stderr).toContain('relancez `shopctl repo` sans l\'option');
+    });
+
+    it('leaves the environments to a second run, once the account is known', () => {
+      const target = forgeShop({ accountId: null });
+      expect(target.run(['repo', '--no-environments']).status).toBe(EXIT_CODES.ok);
+
+      const second = target.json(['repo'], { ...TOKENS, CLOUDFLARE_ACCOUNT_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90' });
+      expect(second.status, second.stderr).toBe(EXIT_CODES.ok);
+      expect(second.report.repository.created).toBe(false);
+      const environments = target.github().repos[target.nameWithOwner].environments;
+      expect(Object.keys(environments)).toEqual(['staging', 'production', BACKUP_ENVIRONMENT]);
+      expect(environments.staging.secrets.CLOUDFLARE_ACCOUNT_ID).toBe('a1b2c3d4e5f60718293a4b5c6d7e8f90');
+    });
+
+    it('is refused beside --fleet, which creates no environment anyway', () => {
+      const target = forgeShop();
+      const result = target.run(['repo', '--no-environments', '--fleet', 'agence/minshop-fleet']);
+      expect(result.status).toBe(EXIT_CODES.usage);
+      expect(target.github().repos).toEqual({});
     });
   });
 
@@ -419,5 +517,71 @@ describe('shopctl repo', () => {
     expect(status).toBe(EXIT_CODES.ok);
     expect(report.missingTokens).toEqual(['production']);
     expect(target.github().repos[target.nameWithOwner].environments.production.secrets).toEqual({});
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The shared Cloudflare account (ADR 0019): no token can be limited to one
+// shop's database, so a shop's repository holds none, and names the fleet
+// repository that holds them.
+
+describe('shopctl repo --fleet', () => {
+  const FLEET = 'agence/minshop-fleet';
+
+  it('creates the repository and names the fleet, with no environment and no Cloudflare secret', () => {
+    const target = forgeShop();
+    const result = target.json(['repo', '--fleet', FLEET], TOKENS);
+    expect(result.status, result.stderr).toBe(EXIT_CODES.ok);
+    const repo = target.github().repos[target.nameWithOwner];
+    expect(repo.variables).toEqual({ MINSHOP_FLEET: FLEET });
+    expect(repo.environments).toEqual({});
+    expect(repo.secrets ?? {}).toEqual({});
+    expect(result.report).toMatchObject({ repository: { created: true }, fleet: { repository: FLEET, variable: 'MINSHOP_FLEET', leftovers: [] }, environments: [], secrets: [] });
+    // The exported token is said to be ignored, never placed, never printed.
+    expect(result.stderr).toMatch(/jetons Cloudflare sont exportés : ignorés/);
+    expect(`${result.stdout}${result.stderr}`).not.toContain(TOKENS.CLOUDFLARE_API_TOKEN);
+    expect(target.github().calls.some(({ argv }) => argv[0] === 'secret' && argv[1] === 'set')).toBe(false);
+  });
+
+  // A shop set up before the fleet: its tokens are named, with the command
+  // that removes each, and left in place — removing one is the operator's act,
+  // once the fleet deploys the shop.
+  it('names the Cloudflare secrets a shop set up before the fleet still holds, and deletes none', () => {
+    const target = forgeShop();
+    target.run(['repo'], TOKENS);
+    const { report, stderr } = target.json(['repo', '--fleet', FLEET]);
+    expect(report.fleet.leftovers).toEqual(expect.arrayContaining([
+      { env: 'staging', name: 'CLOUDFLARE_API_TOKEN' },
+      { env: 'production', name: 'CLOUDFLARE_ACCOUNT_ID' },
+    ]));
+    expect(stderr).toContain(`gh secret delete CLOUDFLARE_API_TOKEN --env production --repo ${target.nameWithOwner}`);
+    // Not said to be the shared account's: after a migration (lot 8) they are
+    // the old account's, and the way back needs them until it is closed.
+    expect(stderr).toMatch(/ou l'ancien compte de la boutique/);
+    expect(stderr).toMatch(/et son ancien compte fermé s'il en a un/);
+    expect(Object.keys(target.github().repos[target.nameWithOwner].environments.production.secrets)).toContain('CLOUDFLARE_API_TOKEN');
+  });
+
+  // The fleet's workflows find the shop in fleet.json, by its slug, with this
+  // repository: the nearest registry is asked whether it says so.
+  it('says whether the nearest fleet.json lists the shop with this repository', () => {
+    const target = forgeShop();
+    const registry = (repository) =>
+      writeFileSync(join(target.root, 'fleet.json'), `${JSON.stringify({ schemaVersion: 1, shops: [{ slug: target.slug, path: '.', ...(repository ? { repository } : {}) }] })}\n`);
+    registry(null);
+    const unlisted = target.run(['repo', '--fleet', FLEET]);
+    expect(`${unlisted.stdout}${unlisted.stderr}`).toMatch(/n'a pas de "repository"/);
+    registry(target.nameWithOwner);
+    const listed = target.json(['repo', '--fleet', FLEET]);
+    expect(listed.report.fleet.registered).toBe(target.nameWithOwner);
+    expect(listed.stderr).not.toMatch(/Inscrivez-la/);
+  });
+
+  it('refuses a --fleet that is not owner/repo, before touching GitHub', () => {
+    const target = forgeShop();
+    const result = target.run(['repo', '--fleet', 'pas un dépôt']);
+    expect(result.status).toBe(EXIT_CODES.input);
+    expect(result.stderr).toMatch(/n'est pas un dépôt GitHub/);
+    expect(target.github().repos).toEqual({});
   });
 });

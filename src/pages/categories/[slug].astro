@@ -1,27 +1,33 @@
 ---
+import { saleContext } from '../../features/products/saleContext';
+import { saleCacheControl } from '../../features/cache/public';
 import { env } from 'cloudflare:workers';
 import Layout from '../../layouts/Layout.astro';
-import { getCategoryBySlug, childrenOf, productsInCategory } from '../../features/categories/db';
-import { readCategoryRows } from '../../features/storefront/reads';
-import ProductCard from '#theme/ProductCard.astro';
-import { buildProductCard } from '../../features/storefront/productCard';
+import { getVisibleCategoryBySlug, childrenOf } from '../../features/categories/db';
+import { categoryPageStatement, readCategoryRows } from '../../features/storefront/reads';
+import type { ListedProduct } from '../../features/products/cardVariants';
+import { buildCategoryPageModel } from '../../features/storefront/listingPages';
+import { CategoryPageTemplate } from '../../features/storefront/activeListingPages';
+import { requestThemeTexts } from '../../features/themeTexts/request';
 import { getConfig } from '../../config';
-import { orderByClause, parseStoreSortQuery } from '../../features/products/sort';
+import { categoryOrderClause, parseCategorySortQuery } from '../../features/products/sort';
 import {
   MAX_PUBLIC_PAGE,
   paginate,
   queryHref,
   requestedPage,
 } from '../../pagination';
-import Pagination from '../../components/Pagination.astro';
-import CatalogSort from '../../features/storefront/controls/CatalogSort.astro';
-import { buildSortModel } from '../../features/storefront/catalog';
+import { buildCategorySortModel, categorySortParams, paginationFor } from '../../features/storefront/catalog';
 import { catalogPath } from '../../features/settings/home';
 import { addCacheTags, productCacheTags } from '../../features/cache/tags';
 import { t } from '../../features/i18n';
+import { renderMarkdown } from '../../features/pages/markdown';
+import { breadcrumbList, jsonLdText } from '../../features/seo/structuredData';
+import { publicOrigin } from '../../features/http/origin';
 
 const { slug } = Astro.params;
-const category = slug ? await getCategoryBySlug(env.DB, slug) : null;
+// A hidden category, or one under it, is a 404 like a draft page (ticket #240).
+const category = slug ? await getVisibleCategoryBySlug(env.DB, slug) : null;
 
 if (!category) {
   // `t` reads as unused to astro check, which stops analysing frontmatter at the
@@ -29,11 +35,14 @@ if (!category) {
   return new Response(t('http.notFound'), { status: 404 });
 }
 
-const { sort, dir } = parseStoreSortQuery(
+// The bare path is the merchant's order when there is one (ticket #239), and
+// the same rows as Nouveautés ↓ when there is not: whether there is comes back
+// with the batch, and only decides how the sort links read.
+const sortQuery = parseCategorySortQuery(
   Astro.url.searchParams.get('sort'),
   Astro.url.searchParams.get('dir'),
 );
-const order = orderByClause(sort, dir);
+const order = categoryOrderClause(sortQuery);
 
 const PAGE_SIZE = 24;
 // One D1 batch for everything but the category itself (features/storefront/
@@ -44,7 +53,7 @@ const read = await readCategoryRows(env.DB, category.id, {
   offset: (asked - 1) * PAGE_SIZE,
   order,
 });
-const { trail, categories, total } = read;
+const { trail, categories, total, ordered } = read;
 const subcats = childrenOf(categories, category.id);
 const { page, offset, totalPages } = paginate(
   Astro.url.searchParams,
@@ -55,83 +64,62 @@ const { page, offset, totalPages } = paginate(
 const products =
   page === asked
     ? read.products
-    : await productsInCategory(env.DB, category.id, PAGE_SIZE, offset, order);
+    : ((await categoryPageStatement(env.DB, category.id, { pageSize: PAGE_SIZE, offset, order }).all<ListedProduct>())
+        .results ?? []);
 addCacheTags(Astro.response.headers, productCacheTags(products.map((product) => product.public_id)));
-// Presentation models are built here, where the store's image settings are
-// known; only the first card is the LCP image.
-const cards = products.map((product, i) =>
-  buildProductCard(product, {
-    baseUrl: getConfig().images.baseUrl,
-    currency: getConfig().currency,
-    delivery: Astro.locals.settings?.imageDelivery,
-    sizes: '(min-width: 1024px) 352px, calc(50vw - 36px)',
-    priority: i === 0,
-  }),
-);
 const base = `/categories/${category.slug}`;
 const hrefFor = (p: number) =>
   queryHref(base, {
-    sort: sort === 'newest' ? undefined : sort,
-    dir: dir === 'desc' ? undefined : dir,
+    ...categorySortParams(sortQuery, ordered),
     page: p > 1 ? p : undefined,
   });
+// Rendered by the storefront's one renderer, as a product description is
+// (invariant 11): raw HTML escaped, no page-only blocks.
+const pageTextHtml =
+  category.page_text && page === 1
+    ? renderMarkdown(category.page_text, { baseUrl: getConfig().images.baseUrl })
+    : null;
 // The catalog is at / until the home page is pointed elsewhere.
 const shopHref = catalogPath(Astro.locals.settings?.homePage);
+// The breadcrumb below, for search engines (ticket #279).
+const breadcrumb = jsonLdText(
+  breadcrumbList(publicOrigin(Astro.url.origin, env.CANONICAL_ORIGIN), [
+    { name: t('shell.nav.store'), path: shopHref },
+    ...trail.map((c) => ({ name: c.name, path: `/categories/${c.slug}` })),
+  ]),
+);
+// What the template draws (ticket #312): the active theme's CategoryPage.astro,
+// else the core's, which is the page as it always was. Presentation models are
+// built here, where the store's image settings are known.
+// Today in the shop's calendar (ticket #316): the reductions in force, and a
+// shorter shared TTL when one on the page changes tonight.
+const sale = saleContext(Astro.locals.settings);
+const shortTtl = saleCacheControl(products, sale);
+if (shortTtl) Astro.response.headers.set('cache-control', shortTtl);
+const model = buildCategoryPageModel({
+  category,
+  trail,
+  children: subcats,
+  shopHref,
+  products,
+  sort: buildCategorySortModel(base, sortQuery, ordered),
+  pagination: paginationFor(page, totalPages, hrefFor),
+  pageTextHtml,
+  texts: requestThemeTexts(Astro.locals),
+  image: {
+    baseUrl: getConfig().images.baseUrl,
+    delivery: Astro.locals.settings?.imageDelivery,
+    currency: getConfig().currency,
+    sale,
+  },
+});
 ---
 
-<Layout title={category.name}>
-  <nav class="mb-4 flex flex-wrap gap-x-2 text-xs uppercase tracking-widest text-faint">
-    <a href={shopHref} class="hover:text-brand">{t('shell.nav.store')}</a>
-    {
-      trail.map((c) => (
-        <span class="flex gap-x-2">
-          <span aria-hidden="true">/</span>
-          <a href={`/categories/${c.slug}`} class="hover:text-brand">
-            {c.name}
-          </a>
-        </span>
-      ))
-    }
-  </nav>
-
-  <h1 class="mb-8 font-serif text-4xl tracking-tight sm:text-5xl">{category.name}</h1>
-
-  {
-    subcats.length > 0 && (
-      <div class="mb-12 flex flex-wrap gap-x-6 gap-y-2 text-xs uppercase tracking-widest text-muted">
-        {subcats.map((c) => (
-          <a
-            href={`/categories/${c.slug}`}
-            class="border-b border-transparent pb-0.5 hover:border-brand hover:text-brand"
-          >
-            {c.name}
-          </a>
-        ))}
-      </div>
-    )
-  }
-
-  <CatalogSort model={buildSortModel(base, sort, dir)} />
-
-  {
-    /* Same contract as the catalogue's own empty state, which the storefront
-       suite pins on every theme: role="status", non-empty. A listing that goes
-       silently blank tells a screen-reader user nothing about why — and this
-       one was also the last English sentence left on the French storefront. */
-    products.length === 0 && (
-      <p role="status" class="text-muted">
-        {t('catalog.empty.category')}
-      </p>
-    )
-  }
-
-  <ul class="grid grid-cols-2 gap-x-6 gap-y-12 lg:grid-cols-3">
-    {
-      cards.map((card, i) => (
-        <ProductCard card={card} index={i} />
-      ))
-    }
-  </ul>
-
-  <Pagination page={page} totalPages={totalPages} hrefFor={hrefFor} />
+<Layout
+  title={category.name}
+  seoTitle={category.seo_title}
+  description={category.seo_description ?? undefined}
+>
+  <script is:inline type="application/ld+json" set:html={breadcrumb} />
+  <CategoryPageTemplate model={model} />
 </Layout>

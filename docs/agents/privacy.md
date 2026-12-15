@@ -19,8 +19,17 @@ shopctl/src/privacy/   map      ← declared, and GATED
   and the order's public id stay; the identity is rewritten. `orders.email`
   becomes a pseudonym, `ship_address` is reduced to its `country` (which is what
   justifies the VAT rate applied), and everything naming a parcel at a carrier
-  goes to NULL. Exactly one row is deleted: `order_guest_access` — a token whose
+  goes to NULL — so does the text a buyer typed on a personalised product
+  (`order_items.customization`, ADR 0022): the line keeps its name, price and
+  quantity, never what was embroidered on it. The comment the buyer left on the
+  order (`orders.buyer_comment`, ADR 0028) goes to NULL too. Exactly one row is deleted: `order_guest_access` — a token whose
   order was anonymised is still a working key to that order's page.
+- **what would still go out to the person is closed.** A notification still
+  `pending` or `processing` reads its recipient from the order when it is sent:
+  after the rewrite, that is the pseudonym. `CLOSED_ON_ERASURE` turns it to
+  `skipped` in the same statement that erases its `last_error`; a sent one
+  keeps its history (certification step 8, a refused receipt retried to
+  `…@exemple.invalid`).
 - **the pseudonym is drawn from the CSPRNG, one per ROW.** A hash of the address
   is not anonymous — the set of a shop's buyer addresses enumerates, so a
   merchant with a mailing list reads the anonymised orders straight back. One
@@ -32,7 +41,10 @@ shopctl/src/privacy/   map      ← declared, and GATED
   TEXT), so `privacy/map.mjs` writes it down — and a name heuristic refuses any
   suspect column the map has no opinion about, so a new migration cannot slip
   one past. Which ROWS are theirs is pure derivation: foreign keys to `orders`,
-  plus the four tables keyed on a public id, declared under their own gate.
+  plus the five tables keyed on a public id or the payment id, declared under
+  their own gate — the checkout reservation among them, for the relay point it
+  hands to the order and the address and personalisation text it holds while
+  a payment is open.
 - **the export is cleartext JSON, 0600, in `privacy/`** (gitignored). Article 20
   asks for a structured machine-readable format and the file is FOR the
   requester; encrypting it would only move the problem to sending the key. It
@@ -44,6 +56,13 @@ shopctl/src/privacy/   map      ← declared, and GATED
   a report that ends up in a ticket. The Stripe ids stay because erasing them
   would remove the merchant's only handle for asking Stripe to erase the same
   person; the report lists them as a separate request.
+- **an issued invoice is never rewritten** (ADR 0036). Its `document` names
+  the buyer, and so do its PDF and its copy under `invoices/` in R2: the law
+  that makes the order an accounting record makes the invoice one too, and
+  forbids altering it (RGPD art. 17 § 3 b). The map declares the column
+  `review`: the export carries it, the erasure leaves it and the report says
+  so, for the reply to the person. Migration 0068's triggers would refuse the
+  write anyway.
 - **the rewrite verifies itself.** The same predicates are re-evaluated after
   the write: the roots must find nothing, every rewritten column is re-read.
   That is what catches an order placed by the same person between the read and

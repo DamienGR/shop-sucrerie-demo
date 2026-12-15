@@ -1,14 +1,16 @@
 ---
-import type { ProductPurchaseModel } from '../models';
+import type { ProductPurchaseModel, StorefrontExtra } from '../models';
 import { t } from '../../i18n';
+import CustomFieldInput from './CustomFieldInput.astro';
 
 /**
  * The purchase controls — the one part of the storefront a template must never
  * reimplement.
  *
- * It owns the form actions and methods, the hidden public IDs, the variant and
- * extra field names (`variant_id`, `extra`), the required/disabled states that
- * keep a sold-out option unselectable, and `data-fullpage` on Buy now.
+ * It owns the form actions and methods, the hidden public IDs, the variant,
+ * extra and personalisation field names (`variant_id`, `extra`,
+ * `custom:<cfld_…>`), the required/disabled states that keep a sold-out option
+ * unselectable, and `data-fullpage` on Buy now.
  *
  * `data-fullpage` is the subtle one: the shell's cart script intercepts submits
  * to open the drawer, and this attribute is what tells it to stand back so
@@ -20,6 +22,19 @@ import { t } from '../../i18n';
  * add-ons; Buy now overrides method and action so /express is a safe history
  * entry (Back never asks to resubmit). Without options there is nothing to
  * share, so each button is its own minimal form.
+ *
+ * Except with personalisation fields: then Buy now POSTS to /express. A GET
+ * would put the buyer's text in the URL, and URLs are what request logs keep;
+ * the cost is a resubmit prompt if Back returns to /express.
+ *
+ * The variant checked on load is the one the page's address names
+ * (`?variant=`, ticket #278), marked `data-from-address` so the page's script
+ * opens the gallery on its photo, or else the first in stock.
+ *
+ * A personalisation field that goes with an extra (migration 0064) is drawn
+ * under that extra's box, in a `[data-extra-choice]` group: base.css shows it
+ * only while the box is ticked, with or without a script, and the product
+ * page's script disables it while hidden, so it is neither sent nor required.
  */
 interface Props {
   model: ProductPurchaseModel;
@@ -27,6 +42,8 @@ interface Props {
 
 const { model } = Astro.props;
 const showAny = model.showAddToCart || model.showBuyNow;
+const alwaysAsked = model.customFields.filter((field) => field.extraId === null);
+const askedWith = (extra: StorefrontExtra) => model.customFields.filter((field) => field.extraId === extra.id);
 ---
 
 {
@@ -58,7 +75,12 @@ const showAny = model.showAddToCart || model.showBuyNow;
                       required
                       disabled={variant.soldOut}
                       checked={variant.defaultSelected}
+                      data-from-address={variant.fromAddress ? '' : undefined}
                       data-price={variant.priceCents}
+                      data-unit-price={variant.unitPrice ?? ''}
+                      data-compare-at={variant.compareAtPrice ?? ''}
+                      data-discount={variant.discountPercent === null ? '' : t('product.price.discount', { pourcentage: String(variant.discountPercent) })}
+                      data-net-quantity={variant.netQuantity ?? ''}
                       data-image-id={variant.imageAnchor}
                       class="accent-brand"
                     />
@@ -67,7 +89,10 @@ const showAny = model.showAddToCart || model.showBuyNow;
                       {variant.soldOut && t('product.option.soldOut')}
                     </span>
                   </span>
-                  <span class="tabular-nums text-muted">{variant.formattedPrice}</span>
+                  <span class="text-right tabular-nums text-muted">
+                    {variant.formattedPrice}
+                    {variant.unitPrice && <span class="block text-xs text-faint">{variant.unitPrice}</span>}
+                  </span>
                 </label>
               ))}
             </div>
@@ -78,20 +103,46 @@ const showAny = model.showAddToCart || model.showBuyNow;
           <fieldset class="mb-6">
             <legend class="mb-2 text-xs uppercase tracking-widest text-muted">{t('product.extras')}</legend>
             <div class="flex flex-col gap-2">
-              {model.extras.map((extra) => (
-                <label class="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-line px-4 py-2.5 text-sm transition hover:border-brand">
-                  <span class="flex items-center gap-3">
-                    <input
-                      type="checkbox"
-                      name="extra"
-                      value={extra.id}
-                      data-price={extra.priceDeltaCents}
-                      class="accent-brand"
-                    />
-                    <span>{extra.label}</span>
-                  </span>
-                  <span class="tabular-nums text-muted">+{extra.formattedPriceDelta}</span>
-                </label>
+              {model.extras.map((extra) => {
+                const fields = askedWith(extra);
+                const box = (
+                  <label class="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-line px-4 py-2.5 text-sm transition hover:border-brand">
+                    <span class="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        name="extra"
+                        value={extra.id}
+                        data-price={extra.priceDeltaCents}
+                        class="accent-brand"
+                      />
+                      <span>{extra.label}</span>
+                    </span>
+                    <span class="tabular-nums text-muted">+{extra.formattedPriceDelta}</span>
+                  </label>
+                );
+                return fields.length === 0 ? (
+                  box
+                ) : (
+                  <div class="flex flex-col gap-2" data-extra-choice>
+                    {box}
+                    <div class="flex flex-col gap-4 px-4 pb-2" data-extra-fields>
+                      {fields.map((field) => (
+                        <CustomFieldInput field={field} />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </fieldset>
+        )}
+
+        {alwaysAsked.length > 0 && (
+          <fieldset class="mb-6">
+            <legend class="mb-2 text-xs uppercase tracking-widest text-muted">{t('product.customization')}</legend>
+            <div class="flex flex-col gap-4">
+              {alwaysAsked.map((field) => (
+                <CustomFieldInput field={field} />
               ))}
             </div>
           </fieldset>
@@ -106,7 +157,7 @@ const showAny = model.showAddToCart || model.showBuyNow;
             {model.showAddToCart && (
               <button
                 type="submit"
-                class="rounded-md border border-line px-8 py-3 text-sm font-medium uppercase tracking-wider text-muted transition hover:border-brand hover:text-brand"
+                class="rounded-md border border-line px-8 py-3 text-sm font-medium uppercase tracking-wider text-muted transition hover:border-accent hover:text-accent"
               >
                 {t('product.addToCart')}
               </button>
@@ -115,7 +166,7 @@ const showAny = model.showAddToCart || model.showBuyNow;
               <button
                 type="submit"
                 formaction={model.expressAction}
-                formmethod="GET"
+                formmethod={model.customFields.length > 0 ? 'POST' : 'GET'}
                 data-fullpage
                 class="rounded-md bg-brand px-8 py-3 text-sm font-medium uppercase tracking-wider text-on-brand transition hover:bg-brand-hover"
               >
@@ -138,7 +189,7 @@ const showAny = model.showAddToCart || model.showBuyNow;
             <input type="hidden" name="product_id" value={model.productId} />
             <button
               type="submit"
-              class="rounded-md border border-line px-8 py-3 text-sm font-medium uppercase tracking-wider text-muted transition hover:border-brand hover:text-brand"
+              class="rounded-md border border-line px-8 py-3 text-sm font-medium uppercase tracking-wider text-muted transition hover:border-accent hover:text-accent"
             >
               {t('product.addToCart')}
             </button>

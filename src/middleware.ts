@@ -5,17 +5,12 @@ import { verifyAccessJwt } from './features/auth/access';
 import { accessGateDecision } from './features/auth/accessGate';
 import { verifySession } from './features/auth/session';
 import { adminCredential } from './features/auth/admin';
-import {
-  getStoreSettings,
-  parseStoreSettings,
-  STORE_SETTINGS_SQL,
-} from './features/settings/db';
-import {
-  MENU_ITEMS_SQL,
-  EMPTY_MENUS,
-  groupMenus,
-  type MenuItemRow,
-} from './features/navigation/db';
+import { ADMIN_HINT_COOKIE, ADMIN_HINT_MAX_AGE } from './features/auth/adminHint';
+import { getStoreSettings } from './features/settings/db';
+import { EMPTY_MENUS } from './features/navigation/db';
+import { readDocumentRows } from './features/storefront/reads';
+import { activeThemeTextSlots } from './features/themeTexts/active';
+import { activeTitleMarks } from './features/titleMarks/active';
 import {
   checkRateLimit,
   rateLimitBucket,
@@ -44,7 +39,8 @@ import {
  *   2. Admin password set in D1 (via the setup wizard) → form login at
  *      `/admin/login` (password + optional Turnstile) that issues a signed session
  *      cookie; protected requests without a valid cookie are redirected to the
- *      login form (APIs get 401).
+ *      login form (APIs get 401). `/admin/token` issues the same session for a
+ *      one-time token written by `shopctl admin token` (ADR 0032).
  *   3. Cloudflare Access assertion present → ALWAYS verify the JWT signature
  *      against the team JWKS (forge-proof, even against direct *.workers.dev
  *      hits). Access mode REQUIRES CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD; without
@@ -70,33 +66,53 @@ function isProtected(pathname: string): boolean {
   );
 }
 
+/**
+ * Mark a browser the gate has just let into the admin, for the storefront's
+ * edit shortcut (ticket #178). The mark is a hint, never an authority: the
+ * shortcut asks /api/admin/session before it shows anything
+ * (features/auth/adminHint.ts). Written only when absent, so an admin page
+ * does not send a Set-Cookie on every response.
+ */
+function markAdminBrowser(context: APIContext): void {
+  if (context.cookies.get(ADMIN_HINT_COOKIE)?.value === '1') return;
+  context.cookies.set(ADMIN_HINT_COOKIE, '1', {
+    path: '/',
+    httpOnly: false,
+    sameSite: 'lax',
+    secure: context.url.protocol === 'https:',
+    maxAge: ADMIN_HINT_MAX_AGE,
+  });
+}
+
 async function gate(context: APIContext, next: MiddlewareNext): Promise<Response> {
   // Runtime settings overlay (store name etc.) — only for HTML page requests, so
   // the storefront/admin can reflect wizard-set values without a redeploy. APIs and
   // static assets skip it (one indexed D1 read per page, not per asset/API call).
   const path = context.url.pathname;
+  // A map's tiles (ADR 0029) are images, a dozen per map: none needs the
+  // settings or the menus, and none should pay a D1 read for them.
   const isDocument =
     !path.startsWith('/api/') &&
     !path.startsWith('/_') &&
-    !path.startsWith('/partials/');
+    !path.startsWith('/partials/') &&
+    !path.startsWith('/map-tiles/');
   if (isDocument) {
-    // Storefront documents also need the header/footer menus. Both reads go in
-    // ONE batch so /cart, /checkout, /account, /order, and /pay — which are never
-    // edge-cached — don't pay a second D1 round trip.
+    // Storefront documents also need the header/footer menus and, when the
+    // theme declares any, the merchant's texts (ticket #225). All go in ONE
+    // batch so /cart, /checkout, /account, /order, and /pay — which are never
+    // edge-cached — don't pay a second D1 round trip. A theme without texts
+    // reads none.
     const wantsMenus = !path.startsWith('/admin');
     try {
       if (wantsMenus) {
-        const [settings, menus] = await env.DB.batch<Record<string, string>>([
-          env.DB.prepare(STORE_SETTINGS_SQL),
-          env.DB.prepare(MENU_ITEMS_SQL),
-        ]);
-        context.locals.settings = parseStoreSettings(
-          (settings.results ?? []) as Array<{ key: string; value: string }>,
-        );
-        context.locals.menus = groupMenus(
-          (menus.results ?? []) as unknown as MenuItemRow[],
-          context.locals.settings.homePage,
-        );
+        const rows = await readDocumentRows(env.DB, {
+          themeTexts: activeThemeTextSlots.length > 0,
+          // A page's title in a menu is plain text: the theme's codes go (ticket #251).
+          titleMarks: activeTitleMarks,
+        });
+        context.locals.settings = rows.settings;
+        context.locals.menus = rows.menus;
+        context.locals.themeTexts = rows.themeTexts;
       } else {
         context.locals.settings = await getStoreSettings(env.DB);
       }
@@ -104,8 +120,9 @@ async function gate(context: APIContext, next: MiddlewareNext): Promise<Response
       // A batch is all-or-nothing, so a missing `menu_items` table (pre-migration)
       // would take settings down with it — and losing settings silently
       // disables the first-run setup funnel below. Retry settings alone.
-      // Empty menus render a bare header and a copyright-only footer: degraded
-      // but navigable. Losing settings is not.
+      // Empty menus render a bare header and a copyright-only footer, the
+      // theme's texts their defaults: degraded but navigable. Losing settings
+      // is not.
       try {
         context.locals.settings = await getStoreSettings(env.DB);
         context.locals.menus = EMPTY_MENUS;
@@ -136,12 +153,12 @@ async function gate(context: APIContext, next: MiddlewareNext): Promise<Response
     normalizeSearchQuery(context.url.searchParams.get('q') ?? '') !== '',
   );
   if (bucket) {
-    const limiter =
-      bucket === 'auth'
-        ? env.AUTH_RATE_LIMITER
-        : bucket === 'checkout'
-          ? env.CHECKOUT_RATE_LIMITER
-          : env.SEARCH_RATE_LIMITER;
+    const limiter = {
+      auth: env.AUTH_RATE_LIMITER,
+      checkout: env.CHECKOUT_RATE_LIMITER,
+      search: env.SEARCH_RATE_LIMITER,
+      contact: env.CONTACT_RATE_LIMITER,
+    }[bucket];
     try {
       if (!(await checkRateLimit(limiter, context.request, path))) {
         console.warn(JSON.stringify({ event: 'rate_limited', bucket, path }));
@@ -164,19 +181,27 @@ async function gate(context: APIContext, next: MiddlewareNext): Promise<Response
   if (!isProtected(context.url.pathname)) return next();
 
   // 1. Localhost dev has no Access edge — don't lock yourself out.
-  if (import.meta.env.DEV) return next();
+  if (import.meta.env.DEV) {
+    markAdminBrowser(context);
+    return next();
+  }
 
   // 2. Steady state: an admin password is set (via the setup wizard) → require a
   //    valid signed session. Checked before the Access header so it can't be
   //    bypassed by forging it.
   const cred = await adminCredential(env.DB);
   if (cred.enabled) {
-    // The login page itself must be reachable unauthenticated (to log in).
-    if (path === '/admin/login') return next();
+    // The login page itself must be reachable unauthenticated (to log in), and
+    // so must the one-time token page beside it (ticket #227, ADR 0032): both
+    // open a session only on a credential, and share one attempt counter.
+    if (path === '/admin/login' || path === '/admin/token') return next();
     const session = context.cookies.get('admin_session')?.value ?? null;
     // Sign/verify with AUTH_SECRET (high-entropy key); the credential is the bound tag.
     const signingKey = env.AUTH_SECRET || cred.tagSource;
-    if (await verifySession(session, signingKey, cred.tagSource, Date.now() / 1000)) return next();
+    if (await verifySession(session, signingKey, cred.tagSource, Date.now() / 1000)) {
+      markAdminBrowser(context);
+      return next();
+    }
     // Not authenticated: humans go to the login form, API callers get 401.
     if (path.startsWith('/api/')) {
       return new Response(t('admin.shell.gate.authRequired'), { status: 401 });
@@ -210,6 +235,7 @@ async function gate(context: APIContext, next: MiddlewareNext): Promise<Response
     }
     if (identity) {
       context.locals.adminEmail = identity.email;
+      markAdminBrowser(context);
       return next();
     }
     return new Response(t('admin.shell.gate.invalidAccessToken'), { status: 403 });

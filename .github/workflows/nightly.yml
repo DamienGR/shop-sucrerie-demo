@@ -10,7 +10,11 @@
 #
 #   - in EVERY repository — the core and each shop — the full suite on a clean
 #     D1 (`npm run verify`, whose integration stage builds a database from the
-#     migrations and nothing else) and the dependency audit;
+#     migrations and nothing else) and the dependency audit. The audit runs
+#     every night everywhere; the suite every night in the core, and on
+#     Mondays (or on demand) in a shop, a private repository that pays its
+#     minutes, whose Verify passes the suite on each commit of `main` (ticket
+#     #181, scripts/ci-context.mjs);
 #   - in a SHOP repository only (one with `client/client.yaml`), the same
 #     questions asked of its deployed staging: a backup to the environment's
 #     `-backups` bucket, that backup restored into a throwaway D1 on the runner
@@ -19,11 +23,35 @@
 #     the webhook gives its unit back, and a test e-mail through the saved
 #     configuration.
 #
-# Staging, never production — with ONE read-only exception: production's
-# error rate and quotas (`shopctl monitor`, docs/operations/README.md), read
-# with a token that can read analytics and nothing else. Not through the
+# Staging, never production — with TWO exceptions, neither through the
 # `production` environment: its required reviewers would hold the run for an
 # approval every night, and the deploy token it carries can write.
+#
+#   - production's error rate and quotas (`shopctl monitor`,
+#     docs/operations/README.md), read with a token that can read analytics
+#     and nothing else;
+#   - production's backup (ADR 0005: RPO 24 h), twice a day — in the night's
+#     run, and alone in a second one at 15:17 UTC (see `schedule`) — taken in
+#     the `backup` environment `shopctl repo` limits to the default branch, with a token
+#     that reads D1 and writes R2 and cannot deploy. The archive goes to
+#     production's own `-backups` bucket and is verified with the key on the
+#     runner; it is never restored there (`restore` refuses a production
+#     archive locally). Until certification step 9 the staging half covers
+#     the RPO; from then on, with staging destroyed, this job does.
+#
+# Once staging is destroyed (`shopctl destroy --env staging`, at the launch —
+# ADR 0015), the repository variable STAGING_RETIRED — the date it went — turns
+# the staging half off, said in the run rather than red every night. A shop
+# that never had one — built straight on its production, the default since
+# 2026-10-27 — declares none (no stagingDomain, no STAGING_URL), and the run
+# says that instead.
+#
+# A shop on the shared Cloudflare account (ADR 0019) holds no Cloudflare token:
+# none can be limited to one shop's database. The repository variable
+# MINSHOP_FLEET (set by `shopctl repo --fleet`) names the fleet repository whose
+# own Nightly backs its production up and watches it; here, the suite, the audit
+# and the staging's remote gates still run, and the steps that need a token say
+# where they went instead.
 #
 # Each check that needs a credential runs only when its credential is
 # configured, and says so when it is skipped rather than passing silently:
@@ -39,12 +67,25 @@
 #                                 secret so it is masked (a variable, still
 #                                 accepted, is printed in clear)
 #   vars.STAGING_URL              the staging origin, when the manifest
-#                                 declares no stagingDomain (a workers.dev URL)
+#                                 declares no stagingDomain (a workers.dev URL);
+#                                 a REPOSITORY variable, which is how the run
+#                                 learns there is a staging at all
+#
+# in the `backup` environment, placed by `shopctl repo` from
+# CLOUDFLARE_API_TOKEN_BACKUP:
+#
+#   CLOUDFLARE_API_TOKEN          on the account production lives on: D1 Read,
+#                                 Workers R2 Storage Write, Account Settings
+#                                 Read, plus the user's Memberships and User
+#                                 Details: Read for wrangler whoami
+#   CLOUDFLARE_ACCOUNT_ID, SHOPCTL_BACKUP_KEY
 #
 # and, as repository secrets for the production watch:
 #
-#   MONITOR_CLOUDFLARE_API_TOKEN  Account Analytics: Read and D1: Read, on the
-#                                 account production lives on — nothing more
+#   MONITOR_CLOUDFLARE_API_TOKEN  read-only, on the account production lives on:
+#                                 Account Analytics, D1 and Account Settings:
+#                                 Read, plus the user's Memberships and User
+#                                 Details: Read for wrangler whoami — nothing more
 #   MONITOR_CLOUDFLARE_ACCOUNT_ID that account
 #
 # GitHub suspends a schedule after sixty days without activity in a public
@@ -58,6 +99,14 @@ on:
     # reads land in a fresh day, and off the top of the hour, when GitHub's
     # scheduler is busiest and runs late.
     - cron: '17 3 * * *'
+    # 15:17 UTC: production's backup ALONE, every job but `detect` and
+    # `production-backup` skipped. GitHub started the 03:17 run between 08:00
+    # and 09:00 UTC during the certification, and two archives ended up 24 h 54
+    # and 24 h 18 apart: one run a day cannot hold ADR 0005's 24-hour RPO.
+    # Twelve hours apart, a delay of several hours on either run still leaves
+    # every gap far below it (certification, step 11). The second backup reads
+    # every row of the database a second time, which a shop's D1 quota counts.
+    - cron: '17 15 * * *'
   workflow_dispatch:
 
 permissions:
@@ -70,6 +119,8 @@ concurrency:
 jobs:
   suite:
     name: Clean D1 and full suite
+    needs: detect
+    if: ${{ github.event.schedule != '17 15 * * *' && needs.detect.outputs.suite == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -81,6 +132,7 @@ jobs:
 
   audit:
     name: Dependency audit
+    if: ${{ github.event.schedule != '17 15 * * *' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -91,6 +143,7 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
+          check-latest: true
 
       # What ships is the gate: the storefront Worker and the MCP Worker's
       # runtime dependencies, at `high` and above. Build tooling (astro's
@@ -124,25 +177,65 @@ jobs:
     timeout-minutes: 5
     outputs:
       shop: ${{ steps.shop.outputs.slug }}
+      staging: ${{ steps.shop.outputs.staging }}
+      suite: ${{ steps.suite.outputs.suite }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      # Every night in the core; in a shop, on Mondays and on demand (ticket
+      # #181). What a night adds to a `main` whose every commit passed Verify
+      # is drift with no commit — a new Node 22 release, a runner image, a
+      # date — and a week does not let it pile up, for a seventh of the minutes.
+      - name: Decide whether the full suite runs
+        id: suite
+        if: ${{ github.event.schedule != '17 15 * * *' }}
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          node scripts/ci-context.mjs nightly --event "$EVENT"
+
+      # A staging is DECLARED, never presumed: by the manifest's stagingDomain,
+      # or for one on workers.dev by the repository variable STAGING_URL. A shop
+      # built straight on its production (ADR 0015, amended 2026-10-27) has
+      # neither, and its night is the production's backup and watch, not a red
+      # staging job asking for an origin that was never meant to exist. Nor
+      # has a shop not deployed yet (ticket #80): a mock-up, a demonstration,
+      # a shop whose repository `shopctl repo --no-environments` made. Its night
+      # is green, the production jobs warning that their token is absent, and
+      # the first deploy turns the checks on with nothing to re-enable.
       - name: Read the manifest
         id: shop
+        env:
+          STAGING_RETIRED: ${{ vars.STAGING_RETIRED }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          FLEET: ${{ vars.MINSHOP_FLEET }}
         run: |
+          if [ -n "$FLEET" ]; then
+            echo "::notice::Boutique du compte mutualisé : sa production est sauvegardée et surveillée par le Nightly du dépôt de flotte $FLEET (ADR 0019)."
+          fi
           if [ -f client/client.yaml ]; then
             slug="$(node --input-type=module -e "import { resolveShop } from './shopctl/src/shop.mjs'; console.log(resolveShop(process.cwd()).manifest.client.slug)")"
+            domain="$(node --input-type=module -e "import { resolveShop } from './shopctl/src/shop.mjs'; console.log(resolveShop(process.cwd()).manifest.cloudflare.stagingDomain ?? '')")"
             echo "slug=$slug" >> "$GITHUB_OUTPUT"
-            echo "Boutique : $slug — les contrôles de staging tournent."
+            if [ -n "$STAGING_RETIRED" ]; then
+              echo "::notice::Staging détruit le $STAGING_RETIRED (variable STAGING_RETIRED) : ses contrôles ne tournent plus ; la production est sauvegardée et surveillée."
+            elif [ -n "$domain" ] || [ -n "$STAGING_URL" ]; then
+              echo "staging=true" >> "$GITHUB_OUTPUT"
+              echo "Boutique : $slug — les contrôles de staging tournent."
+            else
+              echo "::notice::Aucun staging déclaré (ni cloudflare.stagingDomain, ni variable de dépôt STAGING_URL) : ses contrôles ne tournent pas ; la production est sauvegardée et surveillée."
+            fi
           else
             echo "Pas de client/client.yaml : le socle n'a pas de staging à interroger."
           fi
 
   staging:
-    name: Staging (${{ needs.detect.outputs.shop }})
+    # Static names: GitHub evaluates a job's name only when the job runs, and a
+    # skipped one showed its expression verbatim. The shop is the repository.
+    name: Staging
     needs: detect
-    if: ${{ needs.detect.outputs.shop != '' }}
+    if: ${{ needs.detect.outputs.staging == 'true' && github.event.schedule != '17 15 * * *' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: staging
@@ -162,6 +255,7 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
+          check-latest: true
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -177,16 +271,26 @@ jobs:
           domain="$(node --input-type=module -e "import { resolveShop } from './shopctl/src/shop.mjs'; console.log(resolveShop(process.cwd()).manifest.cloudflare.stagingDomain ?? '')")"
           origin="${STAGING_URL:-${domain:+https://$domain}}"
           if [ -z "$origin" ]; then
-            echo "::error::Ni cloudflare.stagingDomain dans le manifeste, ni la variable STAGING_URL dans l'environnement staging."
+            echo "::error::Ni cloudflare.stagingDomain dans le manifeste, ni la variable de dépôt STAGING_URL."
             exit 1
           fi
           echo "url=$origin" >> "$GITHUB_OUTPUT"
+
+      # On the shared account the token these three steps need is not in this
+      # repository: said once, rather than three red steps.
+      - name: Leave the account to the fleet
+        if: ${{ vars.MINSHOP_FLEET != '' }}
+        env:
+          FLEET: ${{ vars.MINSHOP_FLEET }}
+        run: |
+          echo "::notice::Compte mutualisé (ADR 0019) : sauvegarde, restauration d'essai et surveillance du staging sautées, aucun jeton Cloudflare dans le dépôt de la boutique ($FLEET les porte)."
 
       # The archive stays on the runner for the restore below and goes to the
       # environment's `-backups` bucket, on the shop's account and in its
       # jurisdiction (decided 2026-10-06). Never to a GitHub artifact.
       - name: Back up staging
         id: backup
+        if: ${{ vars.MINSHOP_FLEET == '' }}
         run: |
           set -euo pipefail
           node shopctl/bin/shopctl.mjs backup --env staging --upload --json | tee backup.json
@@ -195,12 +299,16 @@ jobs:
       # Into the runner's own D1, which is thrown away with it: the archive
       # opens with the key, every table goes back, and the comparison against
       # the archive's digests holds — the RPO half of jalon 8, every night.
+      # The pull first: the backup did not re-read the media the bucket's pool
+      # already had (ADR 0019), so the drill brings them back from there and
+      # checks them, which is the one read those copies get.
       - name: Restore it into a throwaway database
         if: ${{ steps.backup.outcome == 'success' }}
         env:
           ARCHIVE: ${{ steps.backup.outputs.id }}
         run: |
           set -euo pipefail
+          node shopctl/bin/shopctl.mjs backup pull "$ARCHIVE" --env staging --json | tee pull.json
           node shopctl/bin/shopctl.mjs restore --env staging --from "$ARCHIVE" --local --json | tee restore.json
 
       - name: Remote security gate
@@ -209,9 +317,19 @@ jobs:
           BASE_URL: ${{ steps.origin.outputs.url }}
         run: npm run test:security:remote
 
+      # Without --with-deps, as in verify.yml (whose comment says why): the
+      # system packages only when a launch says one is missing.
       - name: Install Chromium
         if: ${{ !cancelled() && steps.origin.outcome == 'success' }}
-        run: npx playwright install --with-deps chromium
+        run: |
+          npx playwright install chromium
+          node --input-type=module -e "
+            import { chromium } from '@playwright/test';
+            await (await chromium.launch()).close();
+          " || {
+            echo '::warning title=Install Chromium::Chromium ne démarre pas sans ses dépendances système : installation par apt.'
+            npx playwright install-deps chromium
+          }
 
       - name: Browser gate against staging
         if: ${{ !cancelled() && steps.origin.outcome == 'success' }}
@@ -220,7 +338,7 @@ jobs:
         run: npm run test:browser:remote
 
       - name: Error rate and quotas
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && vars.MINSHOP_FLEET == '' }}
         run: |
           set -euo pipefail
           node shopctl/bin/shopctl.mjs monitor --env staging --hours 24 --json | tee monitor.json
@@ -260,20 +378,86 @@ jobs:
       # The reports, not the data: identifiers, counts, digests, verdicts.
       - name: Keep the nightly reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-${{ needs.detect.outputs.shop }}-${{ github.run_id }}
           path: |
             backup.json
+            pull.json
             restore.json
             monitor.json
           retention-days: 30
           if-no-files-found: warn
 
-  production-watch:
-    name: Production error rate and quotas (${{ needs.detect.outputs.shop }})
+  production-backup:
+    name: Production backup
     needs: detect
-    if: ${{ needs.detect.outputs.shop != '' }}
+    if: ${{ needs.detect.outputs.shop != '' && vars.MINSHOP_FLEET == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: backup
+
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      SHOPCTL_BACKUP_KEY: ${{ secrets.SHOPCTL_BACKUP_KEY }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # wrangler, for the database and the buckets; nothing else is used.
+      - name: Install dependencies
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
+        run: npm ci
+
+      # To production's own `-backups` bucket, private and in its jurisdiction,
+      # like the archive every production deploy takes first. Never to a GitHub
+      # artifact.
+      - name: Back up production
+        id: backup
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN absent de l'environnement backup : pas de sauvegarde de la production cette nuit (ADR 0005). Attendu tant que la boutique n'est pas en ligne ; sinon, posez CLOUDFLARE_API_TOKEN_BACKUP et relancez shopctl repo."
+            exit 0
+          fi
+          node shopctl/bin/shopctl.mjs backup --env production --upload --json | tee backup-production.json
+          echo "id=$(node -p "JSON.parse(require('node:fs').readFileSync('backup-production.json','utf8')).id")" >> "$GITHUB_OUTPUT"
+
+      # Opened with the key and every digest re-derived from the rows, without
+      # restoring it: a production archive is never restored on a runner.
+      - name: Verify the archive
+        if: ${{ steps.backup.outputs.id != '' }}
+        env:
+          ARCHIVE: ${{ steps.backup.outputs.id }}
+        run: |
+          set -euo pipefail
+          node shopctl/bin/shopctl.mjs backup verify "$ARCHIVE" --json | tee verify-production.json
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-${{ needs.detect.outputs.shop }}-production-backup-${{ github.run_id }}
+          path: |
+            backup-production.json
+            verify-production.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  production-watch:
+    name: Production error rate and quotas
+    needs: detect
+    if: ${{ needs.detect.outputs.shop != '' && vars.MINSHOP_FLEET == '' && github.event.schedule != '17 15 * * *' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -289,6 +473,7 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
+          check-latest: true
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -301,14 +486,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::warning::MONITOR_CLOUDFLARE_API_TOKEN absent des secrets du dépôt : la production n'est pas surveillée cette nuit."
+            echo "::warning::MONITOR_CLOUDFLARE_API_TOKEN absent des secrets du dépôt : pas de surveillance de la production cette nuit. Attendu tant que la boutique n'est pas en ligne ; sinon, posez ce secret et MONITOR_CLOUDFLARE_ACCOUNT_ID."
             exit 0
           fi
           node shopctl/bin/shopctl.mjs monitor --env production --hours 24 --json | tee monitor-production.json
 
       - name: Keep the report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-${{ needs.detect.outputs.shop }}-production-${{ github.run_id }}
           path: monitor-production.json

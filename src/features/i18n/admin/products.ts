@@ -43,6 +43,26 @@ export const products = {
   'admin.products.form.sku': 'Référence (SKU)',
   'admin.products.form.skuHint': '(votre propre référence — celle sur laquelle s’appuie l’import du catalogue)',
   'admin.products.form.skuPlaceholder': 'aucune',
+  'admin.products.form.tags': 'Étiquettes',
+  'admin.products.form.tagsHint': '(facultatives, séparées par des virgules)',
+  'admin.products.form.tagsPlaceholder': 'non-cousu, nouveau',
+  'admin.products.form.tagsHelp': 'Le thème les lit : selon lui, une étiquette retire une mention de la fiche ou affiche un badge. Elles sont enregistrées en minuscules, sans accents ni espaces : « Pièce unique » devient piece-unique.',
+  // Fiche technique (ticket #309) : les champs que le thème déclare, un par ligne de la fiche.
+  'admin.products.fields.legend': 'Fiche technique',
+  'admin.products.fields.intro':
+    'Les caractéristiques que votre thème présente sur la fiche du produit. Un champ laissé vide n’y apparaît pas.',
+  'admin.products.fields.max': '{max} caractères au plus',
+  'admin.products.fields.markdown':
+    'Markdown : **gras**, *italique*, [lien](https://…), listes. Le HTML est affiché tel quel, jamais interprété.',
+  'admin.products.fields.tooLongNow':
+    'La valeur enregistrée ({longueur} caractères) dépasse désormais la limite du thème : la fiche ne l’affiche plus. Raccourcissez-la pour la rétablir.',
+  'admin.products.fields.error.tooLong':
+    '« {libelle} » est trop long : {longueur} caractères pour {max} au plus. Rien n’a été enregistré.',
+  'admin.products.fields.error.image':
+    '« {libelle} » ne peut pas afficher d’image : la fiche technique est du texte. Mettez la photo dans la galerie du produit. Rien n’a été enregistré.',
+  'admin.products.tags.error.empty': '« {etiquette} » n’est pas une étiquette : il faut au moins une lettre ou un chiffre.',
+  'admin.products.tags.error.long': '« {etiquette} » est trop longue : {max} caractères au plus.',
+  'admin.products.tags.error.many': '{max} étiquettes au plus par produit.',
   'admin.products.form.description': 'Description',
   'admin.products.form.descriptionHint.before': 'Texte brut ou Markdown — paragraphes, listes, liens et médias',
   'admin.products.form.descriptionHint.after': 's’affichent sur la fiche produit.',
@@ -55,6 +75,11 @@ export const products = {
   'admin.products.form.weightHint': 'Poids de l’article emballé, hors forfait d’emballage commun défini dans Livraison.',
   'admin.products.form.weightRequired': 'Obligatoire : toutes les zones de livraison facturent au poids, ce produit ne peut donc pas être vendu sans.',
   'admin.products.form.weightOptional': 'Facultatif tant qu’un tarif forfaitaire est disponible.',
+  // La quantité nette, d’où la boutique tire le prix au kilo ou au litre (ticket #310).
+  'admin.products.form.netQuantity': 'Quantité nette',
+  'admin.products.form.netUnit': 'Unité',
+  'admin.products.form.netUnitNone': 'aucune',
+  'admin.products.form.netQuantityHint': 'Le contenu sans l’emballage, par exemple 190 g ou 75 cl. La boutique en tire le prix au kilo ou au litre. Laissez vide pour un produit qui ne se vend ni au poids ni au volume.',
   'admin.products.form.digital': 'Livraison numérique',
   'admin.products.form.attached': 'Fichier joint :',
   'admin.products.form.fileFallbackName': 'fichier',
@@ -77,12 +102,21 @@ export const products = {
   'admin.products.error.weightPrecision': 'Le poids comporte trop de décimales pour l’unité {unite}.',
   'admin.products.error.weightOverLimit': 'Le poids dépasse la limite d’un envoi en colis.',
   'admin.products.error.weightNotNumber': 'Le poids doit être un nombre.',
+  'admin.products.error.netQuantityNotNumber': 'La quantité nette doit être un nombre, par exemple 190 ou 0,75.',
+  'admin.products.error.netQuantityNotPositive': 'La quantité nette doit être supérieure à zéro.',
+  'admin.products.error.netQuantityPrecision': 'La quantité nette prend trois décimales au plus.',
+  'admin.products.error.netQuantityOverLimit': 'La quantité nette ne peut pas dépasser {max}.',
+  'admin.products.error.netUnit': 'Choisissez l’unité de la quantité nette : g, kg, ml, cl ou l.',
+  // Le stock a bougé pendant que la fiche était ouverte (ticket #292) : le reste est enregistré, pas ce stock.
+  'admin.products.error.stockChanged': 'Le stock a changé pendant votre modification (une vente ou un panier en cours) : il est maintenant de {stock}. Vérifiez-le et enregistrez à nouveau.',
+  'admin.products.error.variantStockChanged': 'Le stock de la variante « {variante} » a changé pendant votre modification (une vente ou un panier en cours) : il est maintenant de {stock}. Vérifiez-le et enregistrez à nouveau.',
   'admin.products.error.variantRow': 'Variante {numero} : {erreur}',
   'admin.products.error.fileEmpty': 'Le fichier à livrer est vide.',
   'admin.products.error.fileTooLarge': 'Le fichier à livrer ne doit pas dépasser 25 Mo.',
   'admin.products.error.fileType': 'Utilisez un fichier PDF, ZIP, EPUB, MP3, M4A ou texte brut.',
   'admin.products.error.variantGone': 'Une des variantes n’existe plus — rechargez la page et réessayez.',
   'admin.products.error.extraGone': 'Une des options supplémentaires n’existe plus — rechargez la page et réessayez.',
+  'admin.products.error.customFieldGone': 'Un des champs de personnalisation n’existe plus — rechargez la page et réessayez.',
   'admin.products.error.variantPhotoGone': 'Une des photos de variante n’existe plus — rechargez la page et réessayez.',
   'admin.products.error.chooseImage': 'Choisissez une image.',
   'admin.products.error.imageNotFound': 'Image introuvable.',
@@ -103,13 +137,10 @@ export const products = {
 
   // ─── Variantes et options supplémentaires ──────────────────────────────────────
   'admin.products.variants.title': 'Variantes et options supplémentaires',
-  'admin.products.variants.intro.optional': 'Facultatif.',
-  'admin.products.variants.intro.variants': 'Les variantes',
-  'admin.products.variants.intro.variantsText': 'sont des choix qui ont leur propre prix et leur propre stock (par ex. la taille) — l’acheteur en choisit une, et c’est la variante qui est suivie en stock.',
-  'admin.products.variants.intro.extras': 'Les options supplémentaires',
-  'admin.products.variants.intro.extrasText': 'sont des cases à cocher qui s’ajoutent au prix de la ligne (par ex. un emballage cadeau), sans stock propre.',
-  'admin.products.variants.intro.saveBefore': 'Tout ce qui se trouve ici s’enregistre avec le bouton',
-  'admin.products.variants.intro.saveAfter': 'en haut de la page.',
+  // One sentence per key, the bold words marked (features/i18n/rich.ts), so the
+  // page cannot lose the spaces around them (ticket #160).
+  'admin.products.variants.intro': 'Facultatif. **Les variantes** sont des choix qui ont leur propre prix et leur propre stock (par ex. la taille) — l’acheteur en choisit une, et c’est la variante qui est suivie en stock. **Les options supplémentaires** sont des cases à cocher qui s’ajoutent au prix de la ligne (par ex. un emballage cadeau), sans stock propre.',
+  'admin.products.section.saveHint': 'Tout ce qui se trouve ici s’enregistre avec le bouton **{bouton}** en haut de la page.',
   'admin.products.variants.groupLabel': 'Nom du groupe de variantes',
   'admin.products.variants.groupLabelPlaceholder': 'par ex. Taille, Couleur',
   'admin.products.variants.heading': 'Variantes',
@@ -123,11 +154,41 @@ export const products = {
   'admin.products.variants.labelPlaceholder': 'par ex. Grand',
   'admin.products.variants.weightInherits': 'hérité',
   'admin.products.variants.weightHint': 'Laissez vide pour reprendre le poids du produit. Saisissez 0 pour une variante sans poids.',
+  'admin.products.variants.netInherits': 'hérité',
+  'admin.products.variants.netHint': 'Laissez vide pour reprendre la quantité nette du produit.',
   'admin.products.variants.add': 'Ajouter une variante',
   'admin.products.extras.heading': 'Options supplémentaires',
   'admin.products.extras.labelPlaceholder': 'par ex. Emballage cadeau',
   'admin.products.extras.priceDelta': 'Supplément de prix ({devise})',
   'admin.products.extras.add': 'Ajouter une option',
+
+  // ─── Personnalisation (ticket #125) ────────────────────────────────────────────
+  'admin.products.customization.title': 'Personnalisation',
+  'admin.products.customization.intro': 'Facultatif. Des champs de texte libre que l’acheteur remplit sur la fiche produit (par ex. un nom à broder). Le texte saisi suit la ligne dans le panier, puis dans la commande, l’e-mail de confirmation et l’avis de nouvelle commande.',
+  'admin.products.customization.heading': 'Champs de personnalisation',
+  'admin.products.customization.label': 'Libellé',
+  'admin.products.customization.labelPlaceholder': 'par ex. Nom à broder',
+  'admin.products.customization.help': 'Texte d’aide',
+  'admin.products.customization.helpPlaceholder': 'par ex. En lettres capitales',
+  'admin.products.customization.maxLength': 'Caractères au plus',
+  'admin.products.customization.required': 'Saisie',
+  'admin.products.customization.required.yes': 'Obligatoire',
+  'admin.products.customization.required.no': 'Facultative',
+  'admin.products.customization.extra': 'Afficher',
+  'admin.products.customization.extra.always': 'Toujours',
+  'admin.products.customization.extra.with': 'Avec « {option} »',
+  'admin.products.customization.extraHint': 'Réglé sur « Avec … », un champ n’apparaît sur la fiche, et sa saisie n’est demandée, que si l’acheteur coche cette option. Une nouvelle option se choisit ici une fois le produit enregistré.',
+  'admin.products.customization.add': 'Ajouter un champ',
+  'admin.products.customization.error.row': 'Champ de personnalisation {numero} : {erreur}',
+  'admin.products.customization.error.labelTooLong': 'le libellé dépasse {max} caractères.',
+  'admin.products.customization.error.helpTooLong': 'le texte d’aide dépasse {max} caractères.',
+  'admin.products.customization.error.maxLength': 'le nombre de caractères doit être un entier de 1 à {max}.',
+  'admin.products.customization.error.extraRemoved': 'il dépend de l’option « {option} », que vous supprimez. Choisissez « Toujours » ou retirez aussi le champ.',
+  'admin.products.customization.error.tooMany': 'Un produit demande au plus {max} champs de personnalisation.',
+
+  // ─── Raccourci de la vitrine (ticket #178) ──────────────────────────────────────
+  // Shown on the storefront's product page, to the admin alone.
+  'admin.products.storefrontEdit': 'Modifier ce produit',
 
   // ─── Barre de filtres (FilterBar, partagée avec les commandes) ─────────────────
   'admin.filterBar.apply': 'Appliquer',
@@ -136,4 +197,22 @@ export const products = {
   // (produit, commande); the default is `admin.filterBar.result`.
   'admin.filterBar.count.one': '{count} {nom}',
   'admin.filterBar.count.other': '{count} {nom}s',
+
+  // ─── Réduction (ProductSaleSection, ticket #316) ──────────────────────────────
+  'admin.products.sale.title': 'Réduction',
+  'admin.products.sale.hint': 'Un pourcentage retiré du prix du produit et de toutes ses variantes, les options à leur prix. Le prix barré n’est pas à saisir\u202f: la boutique affiche le prix le plus bas pratiqué dans les 30 jours avant le premier jour, comme la loi le demande.',
+  'admin.products.sale.percent': 'Réduction (%)',
+  'admin.products.sale.startsOn': 'Premier jour',
+  'admin.products.sale.endsOn': 'Dernier jour',
+  'admin.products.sale.datesHint': 'Jours compris, à l’heure de la boutique. Sans dernier jour, la réduction dure jusqu’à ce que vous la retiriez. Videz le pourcentage pour la retirer.',
+  'admin.products.sale.status.upcoming': 'Réduction prévue à partir du {date}.',
+  'admin.products.sale.status.active': 'Réduction en cours\u202f: la boutique affiche {prix}.',
+  'admin.products.sale.status.ended': 'Cette réduction est terminée\u202f: la boutique affiche le prix normal.',
+  'admin.products.sale.reference': 'Prix barré\u202f: {prix}, soit −{pourcentage}\u202f%.',
+  'admin.products.sale.noReference': 'Aucun prix plus élevé dans les 30 jours avant le premier jour\u202f: la boutique affiche le prix réduit sans prix barré.',
+  'admin.products.sale.error.percent': 'La réduction est un nombre entier de 1 à {max}.',
+  'admin.products.sale.error.start': 'Indiquez le premier jour de la réduction.',
+  'admin.products.sale.error.end': 'Le dernier jour de la réduction n’est pas une date valide.',
+  'admin.products.sale.error.order': 'Le dernier jour de la réduction précède le premier.',
+  'admin.products.sale.error.past': 'Une nouvelle réduction commence aujourd’hui ou plus tard\u202f: son prix barré se lit dans les 30 jours qui la précèdent.',
 } satisfies Catalog;

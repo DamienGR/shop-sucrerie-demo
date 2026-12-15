@@ -7,10 +7,17 @@ import { orderNumber } from '../../features/orders/number';
 import { isLegacyPublicId, publicIdToken } from '../../features/ids/publicId.ts';
 import { isAccessToken } from '../../features/ids/token.ts';
 import { resolveAccessToken } from '../../features/orders/guestAccess.ts';
+import { getPendingByPublicId } from '../../features/payments/lightning/pending';
 import { clearCart } from '../../features/cart/cart';
 import { catalogPath } from '../../features/settings/home';
 import { paymentMethodName } from '../../features/payments/labels';
+import { orderRelayPoint, relayPointLines } from '../../features/shipping/relay.ts';
+import { shippingInstructionsHtml } from '../../features/shipping/instructions.ts';
 import { formatNumber, t } from '../../features/i18n';
+import { orderVatExemption } from '../../features/legal/vat';
+import { customizationText, parseCustomization } from '../../features/products/customization';
+import { discountLabel } from '../../features/discounts/code';
+import { listOrderDocuments } from '../../features/invoices/db';
 
 // Guest access: new orders are addressed ONLY by their otk_ access token
 // (resolved through the registry); legacy orders keep their pre-cutover
@@ -18,8 +25,9 @@ import { formatNumber, t } from '../../features/i18n';
 // as an unknown token.
 const { token } = Astro.params;
 let order = null;
+let access: Awaited<ReturnType<typeof resolveAccessToken>> = null;
 if (token && isAccessToken(token)) {
-  const access = await resolveAccessToken(env.DB, token);
+  access = await resolveAccessToken(env.DB, token);
   order = access ? await getOrderByPublicId(env.DB, access.order_public_id) : null;
 } else if (token && isLegacyPublicId(token)) {
   order = await getOrderByPublicId(env.DB, token);
@@ -30,6 +38,14 @@ if (token && isAccessToken(token)) {
 // This page carries a capability URL: never cache it, never leak it in referrers.
 Astro.response.headers.set('cache-control', 'private, no-store');
 Astro.response.headers.set('referrer-policy', 'no-referrer');
+
+// A bank transfer has no order until the merchant records it, days later
+// (ADR 0023): its page is the transfer page, not a "confirming" loop that
+// would refresh every three seconds for a week.
+if (!order && access) {
+  const pending = await getPendingByPublicId(env.DB, access.order_public_id);
+  if (pending?.backend === 'bank_transfer') return Astro.redirect(`/pay/${token}`, 303);
+}
 
 // The webhook creates the order asynchronously, so the customer can land here
 // before it exists. If found, it's confirmed — clear the cart and show it.
@@ -46,6 +62,23 @@ const orderRef = order
 
 // Human label for the rail the order was paid on (NULL = legacy, hidden).
 const paymentLabel = order?.payment_method ? paymentMethodName(order.payment_method) : null;
+// Where the parcel is to be collected, as the checkout served the point.
+const relayPoint = order ? orderRelayPoint(order) : null;
+// The chosen rate's instructions (ticket #237), from the copy the order took
+// when it was paid: a rate edited since changes nothing here.
+const deliveryInstructions = order?.shipping_instructions
+  ? shippingInstructionsHtml(order.shipping_instructions)
+  : null;
+const vatExemption = order ? orderVatExemption(order) : null;
+// Computed here rather than as `rate && (…)` in the template: an exempt order
+// records a rate of 0, and Astro prints a falsy 0 where it would drop a false.
+const vatIncluded =
+  order && order.vat_amount_cents != null && order.vat_rate_bps
+    ? { rateBps: order.vat_rate_bps, amountCents: order.vat_amount_cents }
+    : null;
+// The order's invoice and credit notes (ADR 0036), behind the access token
+// like the downloads: a legacy link never had one issued anyway.
+const documents = order && token && isAccessToken(token) ? await listOrderDocuments(env.DB, order.id) : [];
 // The catalog is at / until the home page is pointed elsewhere.
 const shopHref = catalogPath(Astro.locals.settings?.homePage);
 ---
@@ -74,7 +107,12 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
             <tbody>
               {items.map((it) => (
                 <tr class="border-t border-line">
-                  <td class="px-4 py-2">{it.name}</td>
+                  <td class="px-4 py-2">
+                    {it.name}
+                    {parseCustomization(it.customization).map((entry) => (
+                      <span class="block break-words text-xs text-muted">{customizationText(entry)}</span>
+                    ))}
+                  </td>
                   <td class="px-4 py-2">{it.quantity}</td>
                   <td class="px-4 py-2">
                     {formatPrice(it.price_cents * it.quantity, order.currency)}
@@ -85,19 +123,57 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
           </table>
         </div>
 
-        <p class="mt-4 text-lg font-semibold">
-          {t('order.total', { montant: formatPrice(order.amount_total_cents, order.currency) })}
-        </p>
         {
-          order.vat_amount_cents != null && order.vat_rate_bps && (
-            <p class="text-sm text-muted">
-              {t('order.vatIncluded', {
-                taux: formatNumber(order.vat_rate_bps / 100),
-                montant: formatPrice(order.vat_amount_cents, order.currency),
+          order.discount_cents > 0 && (
+            <p class="mt-4 text-sm text-muted" data-discount-line>
+              {t('discount.summary', {
+                libelle: discountLabel(order.discount_code),
+                montant: formatPrice(order.discount_cents, order.currency),
               })}
             </p>
           )
         }
+        <p class={`${order.discount_cents > 0 ? 'mt-1' : 'mt-4'} text-lg font-semibold`}>
+          {t('order.total', { montant: formatPrice(order.amount_total_cents, order.currency) })}
+        </p>
+        {
+          vatIncluded && (
+            <p class="text-sm text-muted">
+              {t('order.vatIncluded', {
+                taux: formatNumber(vatIncluded.rateBps / 100),
+                montant: formatPrice(vatIncluded.amountCents, order.currency),
+              })}
+            </p>
+          )
+        }
+        {/* What the ORDER was sold under, never today's configuration: a seller
+            leaving the franchise en base keeps the mention on what it sold
+            before (ADR 0024). */}
+        {vatExemption && <p class="text-sm text-muted">{t(`vat.exemption.${vatExemption}`)}</p>}
+        {deliveryInstructions && (
+          <section class="mt-8 rounded-lg border border-line bg-surface p-5" data-order-delivery>
+            <h2 class="font-serif text-2xl">{t('order.delivery')}</h2>
+            {order.shipping_label && <p class="mt-3 font-medium">{order.shipping_label}</p>}
+            <div class="shipping-instructions mt-2" set:html={deliveryInstructions} />
+          </section>
+        )}
+        {relayPoint && (
+          <section class="mt-8 rounded-lg border border-line bg-surface p-5">
+            <h2 class="font-serif text-2xl">{t('order.relayPoint')}</h2>
+            <p class="mt-3">
+              {relayPointLines(relayPoint).map((line) => (
+                <span class="block">{line}</span>
+              ))}
+            </p>
+          </section>
+        )}
+        {/* What the buyer wrote before paying (ADR 0028), read back as they wrote it. */}
+        {order.buyer_comment && (
+          <section class="mt-8 rounded-lg border border-line bg-surface p-5">
+            <h2 class="font-serif text-2xl">{t('order.comment')}</h2>
+            <p class="mt-3 whitespace-pre-line break-words" data-order-comment>{order.buyer_comment}</p>
+          </section>
+        )}
         {items.some((item) => item.file_key) && isAccessToken(token) && (
           <section class="mt-8 rounded-lg border border-line bg-surface p-5">
             <h2 class="font-serif text-2xl">{t('order.downloads')}</h2>
@@ -142,6 +218,19 @@ const shopHref = catalogPath(Astro.locals.settings?.homePage);
                   ),
                 })}
           </p>
+        )}
+        {documents.length > 0 && (
+          <ul class="mt-4 space-y-1 text-sm" data-order-invoices>
+            {documents.map((document) => (
+              <li>
+                <a href={`/order/${token}/invoice/${document.number}`} class="text-accent hover:underline">
+                  {document.kind === 'credit_note'
+                    ? t('invoice.downloadCreditNote', { numero: document.number })
+                    : t('invoice.download', { numero: document.number })}
+                </a>
+              </li>
+            ))}
+          </ul>
         )}
         <a href={shopHref} class="mt-6 inline-block text-accent hover:underline">
           &larr; {t('order.continueShopping')}

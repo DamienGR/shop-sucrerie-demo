@@ -1,6 +1,9 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import { catalogPath, resolveHomePath } from '../settings/home.ts';
 import { withPublicId } from '../ids/publicId.ts';
+import { t } from '../i18n/index.ts';
+import { HIDDEN_CATEGORY_IDS } from '../categories/visibility.ts';
+import { plainTitle } from '../titleMarks/marks.ts';
 
 export type MenuLocation = 'header' | 'footer';
 export type MenuTargetType = 'home' | 'catalog' | 'page' | 'product' | 'category';
@@ -32,11 +35,13 @@ export const MENU_CAPS: Record<MenuLocation, number> = { header: 6, footer: 50 }
  *
  * Exported so the resolution query and the admin form read the same values —
  * admin tells the merchant what a blank label will fall back to, and that
- * promise has to match what the storefront actually renders.
+ * promise has to match what the storefront actually renders. Catalog words,
+ * since a customer reads them; the query quotes them as SQL literals, which
+ * holds because the catalog only uses the typographic apostrophe.
  */
 export const SINGLETON_LABELS: Record<'home' | 'catalog', string> = {
-  home: 'Home',
-  catalog: 'Shop',
+  home: t('shell.nav.home'),
+  catalog: t('shell.nav.catalog'),
 };
 
 /** Label overrides are merchant free text; bound it before it reaches the DOM. */
@@ -140,7 +145,7 @@ SELECT
     WHEN 'catalog'  THEN 1
     WHEN 'page'     THEN CASE WHEN pg.published = 1 THEN 1 ELSE 0 END
     WHEN 'product'  THEN CASE WHEN pr.active = 1 THEN 1 ELSE 0 END
-    WHEN 'category' THEN CASE WHEN c.id IS NOT NULL THEN 1 ELSE 0 END
+    WHEN 'category' THEN CASE WHEN c.id IS NOT NULL AND c.id NOT IN ${HIDDEN_CATEGORY_IDS} THEN 1 ELSE 0 END
   END AS available
 FROM bounded mi
 LEFT JOIN pages      pg ON mi.target_type = 'page'     AND pg.id = mi.target_id
@@ -172,8 +177,18 @@ export function resolveMenuHref(
   }
 }
 
-/** Row → renderable item. `text` is the override, else the target's own name. */
-export function toMenuItem(row: MenuItemRow, homePage: string | null | undefined): MenuItem {
+/**
+ * Row → renderable item. `text` is the override, else the target's own name:
+ * for a page, its title without the theme's codes (ticket #251), since a menu
+ * prints it as plain text. `targetName` keeps the title as written.
+ */
+export function toMenuItem(
+  row: MenuItemRow,
+  homePage: string | null | undefined,
+  titleMarks: readonly string[],
+): MenuItem {
+  const name =
+    row.target_type === 'page' && row.target_name !== null ? plainTitle(row.target_name, titleMarks) : row.target_name;
   return {
     id: row.id,
     publicId: row.public_id,
@@ -182,7 +197,7 @@ export function toMenuItem(row: MenuItemRow, homePage: string | null | undefined
     targetId: row.target_id,
     position: row.position,
     label: row.label,
-    text: row.label ?? row.target_name ?? '',
+    text: row.label ?? name ?? '',
     targetName: row.target_name,
     href: resolveMenuHref(row.target_type, row.target_slug, homePage),
     available: row.available === 1,
@@ -192,10 +207,14 @@ export function toMenuItem(row: MenuItemRow, homePage: string | null | undefined
 }
 
 /** Split a flat result set into the two menus, preserving order. */
-export function groupMenus(rows: MenuItemRow[], homePage: string | null | undefined): Menus {
+export function groupMenus(
+  rows: MenuItemRow[],
+  homePage: string | null | undefined,
+  titleMarks: readonly string[],
+): Menus {
   const menus: Menus = { header: [], footer: [] };
   for (const row of rows) {
-    const item = toMenuItem(row, homePage);
+    const item = toMenuItem(row, homePage, titleMarks);
     // Defensive: a location outside the CHECK constraint would otherwise throw.
     if (item.location === 'header' || item.location === 'footer') menus[item.location].push(item);
   }
@@ -210,9 +229,10 @@ export function visibleItems(items: MenuItem[]): MenuItem[] {
 export async function getMenus(
   db: D1Database,
   homePage: string | null | undefined,
+  titleMarks: readonly string[],
 ): Promise<Menus> {
   const { results } = await db.prepare(MENU_ITEMS_SQL).all<MenuItemRow>();
-  return groupMenus(results ?? [], homePage);
+  return groupMenus(results ?? [], homePage, titleMarks);
 }
 
 export const isMenuLocation = (v: unknown): v is MenuLocation =>
@@ -275,7 +295,7 @@ export async function addMenuItem(
                     (?2 IN ('home', 'catalog') AND ?3 IS NULL)
                  OR (?2 = 'page'     AND EXISTS (SELECT 1 FROM pages      WHERE id = ?3 AND published = 1))
                  OR (?2 = 'product'  AND EXISTS (SELECT 1 FROM products   WHERE id = ?3 AND active = 1))
-                 OR (?2 = 'category' AND EXISTS (SELECT 1 FROM categories WHERE id = ?3))
+                 OR (?2 = 'category' AND EXISTS (SELECT 1 FROM categories WHERE id = ?3 AND id NOT IN ${HIDDEN_CATEGORY_IDS}))
               )
               AND NOT (
                     ?2 IN ('home', 'catalog')

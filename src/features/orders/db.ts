@@ -4,7 +4,17 @@ import {
   type StockTransitionPurger,
 } from '../products/stock.ts';
 import { generatePublicId } from '../ids/publicId.ts';
-import { vatIncludedCents } from '../legal/vat.ts';
+import { orderVat } from '../legal/vat.ts';
+import type { DeliveryMethod } from '../shipping/calculator.ts';
+import { serializeCustomization, withCustomization, type CustomizationEntry } from '../products/customization.ts';
+import { publicIdToken } from '../ids/publicId.ts';
+import {
+  buildInvoiceDocument,
+  documentDigest,
+  serializeDocument,
+  vatIsKnown,
+} from '../invoices/document.ts';
+import { issueInvoiceStatement, type InvoicingContext } from '../invoices/issue.ts';
 
 export interface ShippingAddress {
   name: string | null;
@@ -14,6 +24,9 @@ export interface ShippingAddress {
   state: string | null;
   postal: string | null;
   country: string | null;
+  /** The recipient's phone, for the carrier. Present only when checkout asked
+   *  for it (features/shipping/recipient.ts); older snapshots have none. */
+  phone?: string | null;
 }
 
 export interface Order {
@@ -24,8 +37,14 @@ export interface Order {
   amount_total_cents: number;
   shipping_cents: number;
   shipping_label: string | null;
+  /** The chosen rate's instructions for the buyer (ticket #237), Markdown, as
+   *  the rate said them when the order was paid; null when it said none. */
+  shipping_instructions: string | null;
   shipping_weight_grams: number | null;
   discount_cents: number;
+  /** The code that took it off (ADR 0033), as the buyer had it applied; null
+   *  for none and for an order older than migration 0065. */
+  discount_code: string | null;
   tax_cents: number;
   currency: string;
   status: string; // payment status (e.g. 'paid' | 'refunded')
@@ -40,12 +59,20 @@ export interface Order {
   fulfillment_status: string; // 'unfulfilled' | 'fulfilled'
   tracking_carrier: string | null;
   tracking_number: string | null;
+  /** The carrier's page for the parcel, as the label provider returned it
+   *  (Boxtal); null for a number typed by hand, which trackingUrl() links. */
+  tracking_url: string | null;
   fulfilled_at: string | null;
-  /** Purchased label PDF (Shippo), or null for manual fulfillment. */
+  /** Purchased label PDF (Shippo), or null: a Boxtal label is re-read on demand. */
   label_url: string | null;
-  /** 'pickup' | 'shipping' | NULL (pre-0035 or no shipping). Unknown = shipping. */
+  /** 'pickup' | 'shipping' | 'relay' | NULL (pre-0035 or no shipping). Unknown = shipping. */
   delivery_method: string | null;
   ship_address: string | null; // JSON snapshot (ShippingAddress) or null
+  /** The billing address, JSON like ship_address, when the buyer gave one apart
+   *  (migration 0068); null otherwise, and the invoice took the delivery one. */
+  bill_address: string | null;
+  /** The relay point picked at checkout, JSON (features/shipping/relay.ts), or null. */
+  relay_point: string | null;
   /** Terms version the buyer accepted, or null when the gate was open. */
   terms_version: string | null;
   /** When they accepted, UTC "YYYY-MM-DD HH:MM:SS". Null with terms_version. */
@@ -54,6 +81,15 @@ export interface Order {
   vat_rate_bps: number | null;
   /** VAT contained in amount_total_cents (prices are TTC), not added to it. */
   vat_amount_cents: number | null;
+  /** Why the order carries no VAT — 'franchise' (art. 293 B du CGI, ADR 0024)
+   *  — or null. An exempt order records a rate and an amount of 0. */
+  vat_exemption: string | null;
+  /** What the buyer wrote before paying (ADR 0028), line breaks kept, or null.
+   *  Their text: shown escaped, never logged, emptied by the erasure. */
+  buyer_comment: string | null;
+  /** When the buyer certified being of age, UTC "YYYY-MM-DD HH:MM:SS", on a
+   *  shop that sells alcohol (ADR 0039); null when nothing was asked. */
+  age_confirmed_at: string | null;
   created_at: string;
 }
 
@@ -68,6 +104,8 @@ export interface OrderItemInput {
   fileName?: string | null;
   fileMime?: string | null;
   fileSizeBytes?: number | null;
+  /** What the buyer typed in the product's personalisation fields (ticket #125). */
+  customization?: CustomizationEntry[] | null;
 }
 
 /** A persisted order_items row. */
@@ -85,6 +123,8 @@ export interface OrderItem {
   file_mime: string | null;
   file_size_bytes: number | null;
   downloads: number;
+  /** JSON [{ label, value }] — read it with parseCustomization(); NULL once erased. */
+  customization: string | null;
 }
 
 export interface InventoryException {
@@ -157,6 +197,17 @@ export async function resolveInventoryException(
   return (result.meta.changes ?? 0) > 0;
 }
 
+/** A stored JSON address snapshot, or null when there is none or it is not one. */
+export function parseAddress(raw: string | null | undefined): ShippingAddress | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as ShippingAddress | null;
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A paid order to persist, in provider-agnostic terms. */
 export interface PaidOrderInput {
   providerSessionId: string;
@@ -171,11 +222,16 @@ export interface PaidOrderInput {
   /** The service the shopper actually chose, and the weight it was priced at.
    *  Snapshotted so later catalog or rate edits cannot rewrite history. */
   shippingLabel?: string | null;
+  /** The chosen rate's instructions (ticket #237), copied like its label. */
+  shippingInstructions?: string | null;
   shippingWeightGrams?: number | null;
-  deliveryMethod?: 'pickup' | 'shipping' | 'unknown' | null;
+  deliveryMethod?: DeliveryMethod | 'unknown' | null;
   discountCents?: number;
   taxCents?: number;
   shippingAddress?: ShippingAddress | null;
+  /** The billing address the provider's page collected (Stripe), when it
+   *  collected one. /checkout's travels on the reservation instead. */
+  billingAddress?: ShippingAddress | null;
   currency: string;
   /** Which rail settled it ('stripe' | 'lightning' | 'opennode'). */
   paymentMethod?: string;
@@ -193,6 +249,12 @@ export interface PaidOrderInput {
    * so a payment is never marked settled unless ITS order row actually landed.
    */
   settlePaymentHash?: string | null;
+  /**
+   * Issue the order's invoice in the same batch (ADR 0036), with these terms;
+   * absent or null, none. The caller resolves it (features/invoices/context.ts):
+   * the module switched on for this shop, the seller complete, a real rail.
+   */
+  invoicing?: InvoicingContext | null;
 }
 
 /**
@@ -370,7 +432,7 @@ export async function fulfillOrder(
     .prepare(
       `UPDATE orders
          SET fulfillment_status = 'fulfilled', tracking_carrier = ?, tracking_number = ?,
-             fulfilled_at = datetime('now')
+             tracking_url = NULL, fulfilled_at = datetime('now')
        WHERE id = ?
          AND NOT EXISTS (
            SELECT 1 FROM shipping_labels
@@ -393,7 +455,7 @@ export async function unfulfillOrder(db: D1Database, id: number): Promise<void> 
     .prepare(
       `UPDATE orders
          SET fulfillment_status = 'unfulfilled', tracking_carrier = NULL,
-             tracking_number = NULL, fulfilled_at = NULL
+             tracking_number = NULL, tracking_url = NULL, fulfilled_at = NULL
        WHERE id = ?`,
     )
     .bind(id)
@@ -410,21 +472,32 @@ export async function listOrderItems(db: D1Database, orderId: number): Promise<O
 }
 
 export interface OrderItemWithImage extends OrderItem {
+  /** The line's photo: its variant's when the variant has one, else the product's. */
   image_key: string | null;
   /** The product's prefixed public ID; null when the product row is gone. */
   product_public_id: string | null;
 }
 
-/** Line items joined to the product's current image_key + public ID (emails, admin). */
+/**
+ * Line items joined to their current photo + the product's public ID (emails,
+ * admin). A line that sold a variant with its own photo shows that photo, the
+ * one the storefront showed when the buyer chose it (ticket #299); any other
+ * line, or a variant or photo since removed, falls back to the product's
+ * primary. The variant and its photo must still belong to the line's product,
+ * as the storefront's card reads them (`cardVariants.ts`). Both joins are on a
+ * primary key: one row each per line, whatever the catalogue holds.
+ */
 export async function listOrderItemsWithImages(
   db: D1Database,
   orderId: number,
 ): Promise<OrderItemWithImage[]> {
   const { results } = await db
     .prepare(
-      `SELECT oi.*, p.image_key, p.public_id AS product_public_id
+      `SELECT oi.*, COALESCE(vi.image_key, p.image_key) AS image_key, p.public_id AS product_public_id
          FROM order_items oi
          LEFT JOIN products p ON p.id = oi.product_id
+         LEFT JOIN product_variants v ON v.id = oi.variant_id AND v.product_id = oi.product_id
+         LEFT JOIN product_images vi ON vi.id = v.image_id AND vi.product_id = v.product_id
         WHERE oi.order_id = ? ORDER BY oi.id`,
     )
     .bind(orderId)
@@ -479,25 +552,6 @@ export async function recordPaidOrder(
     }
     throw new Error('inventory exception identity collision retry exhausted');
   };
-  const orderValues = [
-    o.providerSessionId,
-    publicId,
-    o.email,
-    o.amountTotalCents,
-    o.shippingCents ?? 0,
-    o.shippingLabel ?? null,
-    o.shippingWeightGrams ?? null,
-    o.deliveryMethod ?? null,
-    o.discountCents ?? 0,
-    o.taxCents ?? 0,
-    o.currency,
-    o.shippingAddress ? JSON.stringify(o.shippingAddress) : null,
-    o.paymentMethod ?? null,
-    // Stripe PaymentIntent. Refund webhooks identify the charge and its payment
-    // but not the session, so this is what charge.refunded resolves an order by.
-    o.providerPaymentId ?? null,
-  ] as const;
-  const settlementStatuses = "('active', 'payment_pending', 'expired', 'failed')";
   // The terms acceptance and the VAT rate are READ OFF the reservation rather
   // than passed in. Settlement runs in a webhook that never saw the shopper, so
   // every rail would otherwise have to carry both through its own provider
@@ -507,33 +561,85 @@ export async function recordPaidOrder(
   // ONE place: `vatIncludedCents` is what the tests exercise, and a SQL copy of
   // the same arithmetic would eventually disagree with it. The insert's
   // reservation guard still decides whether the row is written at all.
+  //
+  // The relay point travels the same way, and for the same reason. So does
+  // the address, when /checkout took it for a rail that returns none (a card
+  // payment that went through it: Stripe then collects no address). And so
+  // does what the buyer typed on a personalised product: the Lightning page
+  // settles from the pending row's own item list, which never carries it. And
+  // so does the comment they left on the order (ADR 0028), for every rail,
+  // and the discount code they applied (ADR 0033), whose uses the order then
+  // counts in place of the reservation.
   const carried = o.reservationId
     ? await db
         .prepare(
-          'SELECT terms_version, terms_accepted_at, vat_rate_bps FROM checkout_reservations WHERE public_id = ?',
+          'SELECT terms_version, terms_accepted_at, vat_rate_bps, vat_exemption, relay_point, ship_address, bill_address, customization, buyer_comment, discount_code_id, discount_code, age_confirmed_at FROM checkout_reservations WHERE public_id = ?',
         )
         .bind(o.reservationId)
         .first<{
           terms_version: string | null;
           terms_accepted_at: string | null;
+          age_confirmed_at: string | null;
           vat_rate_bps: number | null;
+          vat_exemption: string | null;
+          relay_point: string | null;
+          ship_address: string | null;
+          bill_address: string | null;
+          customization: string | null;
+          buyer_comment: string | null;
+          discount_code_id: number | null;
+          discount_code: string | null;
         }>()
     : null;
-  const vatRateBps = carried?.vat_rate_bps ?? null;
-  const consentValues = [
+  const orderValues = [
+    o.providerSessionId,
+    publicId,
+    o.email,
+    o.amountTotalCents,
+    o.shippingCents ?? 0,
+    o.shippingLabel ?? null,
+    o.shippingInstructions ?? null,
+    o.shippingWeightGrams ?? null,
+    o.deliveryMethod ?? null,
+    o.discountCents ?? 0,
+    o.taxCents ?? 0,
+    o.currency,
+    o.shippingAddress ? JSON.stringify(o.shippingAddress) : (carried?.ship_address ?? null),
+    o.paymentMethod ?? null,
+    // Stripe PaymentIntent. Refund webhooks identify the charge and its payment
+    // but not the session, so this is what charge.refunded resolves an order by.
+    o.providerPaymentId ?? null,
+  ] as const;
+  const settlementStatuses = "('active', 'payment_pending', 'expired', 'failed')";
+  // Taken on the total the buyer actually paid, not summed per line; an exempt
+  // reservation records 0 and its exemption (ADR 0024).
+  const vat = carried
+    ? orderVat(o.amountTotalCents, { rateBps: carried.vat_rate_bps, exemption: carried.vat_exemption })
+    : null;
+  const carriedValues = [
     carried?.terms_version ?? null,
     carried?.terms_accepted_at ?? null,
-    vatRateBps,
-    // Taken on the total the buyer actually paid, not summed per line.
-    vatRateBps ? vatIncludedCents(o.amountTotalCents, vatRateBps) : null,
+    vat?.rateBps ?? null,
+    vat?.amountCents ?? null,
+    vat?.exemption ?? null,
+    carried?.relay_point ?? null,
+    carried?.buyer_comment ?? null,
+    carried?.discount_code_id ?? null,
+    carried?.discount_code ?? null,
+    // The buyer certified being of age (ADR 0039), on a shop that sells alcohol.
+    carried?.age_confirmed_at ?? null,
   ] as const;
+  // The billing address: the one the buyer typed at /checkout, carried by the
+  // reservation, or the one Stripe's page collected. Neither, and the invoice
+  // takes the delivery address.
+  const billAddress = carried?.bill_address ?? (o.billingAddress ? JSON.stringify(o.billingAddress) : null);
   const orderColumns =
-    'provider_session_id, public_id, email, amount_total_cents, shipping_cents, shipping_label, shipping_weight_grams, delivery_method, discount_cents, tax_cents, currency, ship_address, status, payment_method, settlement_token, provider_payment_id, terms_version, terms_accepted_at, vat_rate_bps, vat_amount_cents';
+    'provider_session_id, public_id, email, amount_total_cents, shipping_cents, shipping_label, shipping_instructions, shipping_weight_grams, delivery_method, discount_cents, tax_cents, currency, ship_address, status, payment_method, settlement_token, provider_payment_id, terms_version, terms_accepted_at, vat_rate_bps, vat_amount_cents, vat_exemption, relay_point, buyer_comment, discount_code_id, discount_code, age_confirmed_at, bill_address';
   const insertOrder = o.reservationId
     ? db
         .prepare(
           `INSERT INTO orders (${orderColumns})
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, NULL, ?, ?, ?, ?, ?
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             WHERE EXISTS (
               SELECT 1 FROM checkout_reservations
                WHERE public_id = ? AND status IN ${settlementStatuses}
@@ -541,15 +647,15 @@ export async function recordPaidOrder(
            ON CONFLICT(provider_session_id) DO NOTHING
            RETURNING id`,
         )
-        .bind(...orderValues, ...consentValues, o.reservationId)
+        .bind(...orderValues, ...carriedValues, billAddress, o.reservationId)
     : db
         .prepare(
           `INSERT INTO orders (${orderColumns})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, NULL, ?, NULL, NULL, NULL, NULL)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)
            ON CONFLICT(provider_session_id) DO NOTHING
            RETURNING id`,
         )
-        .bind(...orderValues);
+        .bind(...orderValues, billAddress);
   const stmts = [
     insertOrder,
     // Only one delivery can change NULL to its unique token. Every following
@@ -569,7 +675,13 @@ export async function recordPaidOrder(
     quantity: number;
   }> = [];
 
-  const items = (o.items ?? []).map((item) => ({ ...item, needsClaim: !item.publicId }));
+  // Items that already carry the text (the reservation's own snapshot) keep it;
+  // a list built elsewhere takes it from the reservation, line for line.
+  const given = o.items ?? [];
+  const withText = given.some((item) => item.customization?.length)
+    ? given
+    : withCustomization(given, carried?.customization);
+  const items = withText.map((item) => ({ ...item, needsClaim: !item.publicId }));
   for (const item of items) {
     if (item.publicId) {
       const claim = await db
@@ -621,8 +733,8 @@ export async function recordPaidOrder(
         .prepare(
           `INSERT INTO order_items
              (order_id, product_id, variant_id, name, price_cents, quantity,
-              public_id, file_key, file_name, file_mime, file_size_bytes)
-           SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM orders
+              public_id, file_key, file_name, file_mime, file_size_bytes, customization)
+           SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM orders
             WHERE provider_session_id = ? AND settlement_token = ?`,
         )
         .bind(
@@ -636,6 +748,7 @@ export async function recordPaidOrder(
           it.fileName ?? null,
           it.fileMime ?? null,
           it.fileSizeBytes ?? null,
+          serializeCustomization(it.customization),
           o.providerSessionId,
           settlementToken,
         ),
@@ -741,11 +854,53 @@ export async function recordPaidOrder(
     }
   }
 
+  // The invoice (ADR 0036), written with the order or not at all. Only for an
+  // order whose reservation carried its VAT: the legacy path, which predates
+  // reservations, records no split for an invoice to print.
+  if (o.invoicing && carried && vat && vatIsKnown(vat)) {
+    const document = buildInvoiceDocument({
+      specimen: o.invoicing.specimen,
+      issuedAt: new Date(),
+      timeZone: o.invoicing.timeZone,
+      currency: o.currency,
+      seller: o.invoicing.seller,
+      tradeName: o.invoicing.tradeName,
+      email: o.email,
+      billingAddress: parseAddress(billAddress),
+      shippingAddress: o.shippingAddress ?? parseAddress(carried.ship_address),
+      orderReference: publicIdToken(publicId, 'order') ?? '',
+      paymentMethod: o.paymentMethod ?? null,
+      items: items.map((item) => ({
+        name: item.name,
+        priceCents: item.priceCents,
+        quantity: item.quantity,
+        digital: !!item.fileKey,
+      })),
+      shippingLabel: o.shippingLabel ?? null,
+      shippingCents: o.shippingCents ?? 0,
+      discountCode: carried.discount_code ?? null,
+      discountCents: o.discountCents ?? 0,
+      totalCents: o.amountTotalCents,
+      vat,
+      exemptionMention: o.invoicing.exemptionMention,
+    });
+    const text = serializeDocument(document);
+    stmts.push(
+      issueInvoiceStatement(
+        db,
+        { document, text, digest: await documentDigest(text), prefix: o.invoicing.prefix },
+        { providerSessionId: o.providerSessionId, settlementToken },
+      ),
+    );
+  }
+
   if (o.reservationId) {
     stmts.push(
       db
         .prepare(
-          `UPDATE checkout_reservations SET status = 'settled'
+          // The order now holds the address, the buyer's personalisation text
+          // and their comment; the reservation lets all three go.
+          `UPDATE checkout_reservations SET status = 'settled', ship_address = NULL, bill_address = NULL, customization = NULL, buyer_comment = NULL
             WHERE public_id = ? AND status IN ${settlementStatuses} AND EXISTS (
               SELECT 1 FROM orders
                WHERE provider_session_id = ? AND settlement_token = ?
