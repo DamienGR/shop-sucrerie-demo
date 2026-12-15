@@ -996,10 +996,6 @@ a:hover > .sd-logo-mark {
 .markdown-content.sd-page p:has(> img) {
   margin-block: 2.25rem;
 }
-.markdown-content.sd-page p > img:only-child {
-  aspect-ratio: 3 / 2;
-  object-fit: cover;
-}
 .markdown-content.sd-page p:has(> img + img) {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
