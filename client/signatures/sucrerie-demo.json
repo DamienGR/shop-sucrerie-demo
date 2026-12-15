@@ -151,15 +151,15 @@
   },
   "/pages/about · lien de prose": {
     "backgroundColor": "rgba(0, 0, 0, 0)",
-    "color": "rgb(194, 24, 91)",
+    "color": "rgb(176, 18, 79)",
     "fontFamily": "Nunito, ui-rounded, ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
     "fontSize": "17px",
     "fontWeight": "500",
     "lineHeight": "29.75px",
     "letterSpacing": "normal",
     "textTransform": "none",
-    "borderTopColor": "rgb(194, 24, 91)",
-    "borderBottomColor": "rgb(194, 24, 91)",
+    "borderTopColor": "rgb(176, 18, 79)",
+    "borderBottomColor": "rgb(176, 18, 79)",
     "borderBottomWidth": "0px",
     "borderRadius": "0px",
     "boxShadow": "none"
