@@ -1,6 +1,7 @@
 ---
 import type { ProductCardModel } from '../../features/storefront/models';
 import StoreImage from '../../features/storefront/controls/StoreImage.astro';
+import SalePrice from '../../features/storefront/controls/SalePrice.astro';
 import { t } from '../../features/i18n';
 import { candyFor, candyStyle, pebble } from './candy';
 
@@ -43,5 +44,7 @@ const style = `${candyStyle(candyFor(card.href))};${pebble(index)}`;
       <Heading class="sd-card-name">{card.name}</Heading>
       <span class="sd-card-price">{card.formattedPrice}</span>
     </div>
+    <SalePrice price={card} class="mt-1 px-1 text-[0.8125rem] font-semibold" />
+    {card.unitPrice && <p class="mt-1 px-1 text-[0.75rem] tabular-nums text-muted">{card.unitPrice}</p>}
   </a>
 </li>
