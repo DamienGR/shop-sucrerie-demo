@@ -74,33 +74,45 @@ export function jurisdictionFlags(manifest, remote) {
  * parser this CLI would then have to carry: what is being checked is that this
  * shop's name family appears in the configuration wrangler is about to read.
  *
+ * The remedy depends on where the import goes. A DEPLOYED database is named
+ * by its id, which only the account knows: `prepare-client.mjs --env` renders
+ * the right names around a placeholder id, the name check then passes, and
+ * wrangler fails on a database that does not exist. `provision` renders the
+ * real id and creates nothing on a second run, so that is what a remote import
+ * is told to run.
+ *
  * @param {string} root the tree wrangler will run in
  * @param {string} bucket this shop's images bucket, from imagesBucket()
+ * @param {{ remote?: boolean, env?: string|null }} [target] where the import writes
  */
-export function assertWranglerNamesShop(root, bucket) {
+export function assertWranglerNamesShop(root, bucket, { remote = false, env = null } = {}) {
+  const render =
+    remote && env
+      ? `\`npm run shopctl -- provision --env ${env}\` : il la rend avec l'identifiant réel de la base, et ne crée rien sur un environnement déjà provisionné`
+      : `\`node scripts/prepare-client.mjs <slug>${env ? ` --env ${env}` : ''}\``;
   const file = resolve(root, 'wrangler.jsonc');
   if (!existsSync(file)) {
     throw preconditionError(
       `${root} n'a pas de wrangler.jsonc ; wrangler ne saurait pas quelle base écrire.`,
-      'Rendez-le avec `node scripts/prepare-client.mjs <slug> [--env <staging|production>]`, ou laissez `shopctl provision --env <env>` le faire.',
+      `Rendez la configuration de cette boutique : ${render}.`,
     );
   }
   if (!readFileSync(file, 'utf8').includes(bucket)) {
     throw preconditionError(
       `wrangler.jsonc ne nomme pas « ${bucket} » : il décrit une autre boutique que ce manifeste.`,
-      'Rendez-le pour cette boutique ET cet environnement — `node scripts/prepare-client.mjs <slug> [--env <staging|production>]` — avant d\'importer. Sans ce contrôle, l\'import écrirait dans la base d\'une autre boutique, ou dans celle d\'un autre environnement : la liaison D1 s\'appelle « DB » partout.',
+      `Rendez la configuration de cette boutique ET de cet environnement avant d'importer — ${render}. Sans ce contrôle, l'import écrirait dans la base d'une autre boutique, ou dans celle d'un autre environnement : la liaison D1 s'appelle « DB » partout.`,
     );
   }
 }
 
 /** The reads that make up the current catalogue, in a fixed order. */
 const READS = [
-  ['products', 'SELECT id, sku, slug, name, description, price_cents, currency, stock, active, variant_label, weight_grams, requires_shipping, image_key FROM products'],
-  ['variants', 'SELECT id, product_id, sku, label, price_cents, stock, weight_grams, position, active, image_id FROM product_variants'],
+  ['products', 'SELECT id, sku, slug, name, description, price_cents, currency, stock, active, variant_label, weight_grams, requires_shipping, tags, seo_title, seo_description, fields, net_quantity, net_unit, image_key FROM products'],
+  ['variants', 'SELECT id, product_id, sku, label, price_cents, stock, weight_grams, net_quantity, net_unit, position, active, image_id FROM product_variants'],
   ['categories', 'SELECT id, slug, name FROM categories'],
   ['productCategories', 'SELECT product_id, category_id FROM product_categories'],
   ['productImages', 'SELECT id, product_id, image_key, position FROM product_images'],
-  ['media', 'SELECT id, image_key FROM media'],
+  ['media', 'SELECT id, image_key, source_key FROM media'],
 ];
 
 /**
@@ -112,6 +124,16 @@ const READS = [
  */
 export function targetFlag(remote) {
   return remote ? '--remote' : '--local';
+}
+
+/**
+ * The same choice, with a local state directory of the caller's own: the
+ * gallery's loader (ticket #323) fills an isolated database, never the one
+ * `npm run dev` serves. Without `persistTo`, exactly `targetFlag`.
+ */
+export function targetFlags({ remote = false, persistTo = null } = {}) {
+  if (remote || !persistTo) return [targetFlag(remote)];
+  return ['--local', '--persist-to', persistTo];
 }
 
 /**
@@ -133,9 +155,9 @@ export function extractJson(output) {
  * `wrangler d1 execute --json` answers with one entry per statement, in order.
  * Reading them positionally is what keeps the six queries to one process.
  */
-export function readCatalogue({ cwd, remote = false }) {
+export function readCatalogue({ cwd, remote = false, persistTo = null }) {
   const sql = READS.map(([, query]) => `${query};`).join('\n');
-  const result = wrangler(['d1', 'execute', D1_BINDING, targetFlag(remote), '--json', '--command', sql], { cwd });
+  const result = wrangler(['d1', 'execute', D1_BINDING, ...targetFlags({ remote, persistTo }), '--json', '--command', sql], { cwd });
   const documents = extractJson(result.stdout);
   if (!Array.isArray(documents) || documents.length !== READS.length) {
     throw externalError(
@@ -158,13 +180,13 @@ export function readCatalogue({ cwd, remote = false }) {
  * the merchant's, and leaving copies of it around a shared machine is the kind
  * of habit that eventually leaves something that is.
  */
-export function applyStatements(statements, { cwd, remote = false }) {
+export function applyStatements(statements, { cwd, remote = false, persistTo = null }) {
   if (statements.length === 0) return { statements: 0 };
   const directory = mkdtempSync(join(tmpdir(), 'shopctl-catalog-'));
   const file = join(directory, 'import.sql');
   try {
     writeFileSync(file, `${statements.join('\n')}\n`, 'utf8');
-    wrangler(['d1', 'execute', D1_BINDING, targetFlag(remote), '--file', file, '--yes'], { cwd });
+    wrangler(['d1', 'execute', D1_BINDING, ...targetFlags({ remote, persistTo }), '--file', file, '--yes'], { cwd });
     return { statements: statements.length };
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -182,9 +204,26 @@ export function applyStatements(statements, { cwd, remote = false }) {
  * Nothing asks the bucket first. The plan already skips an image whose media ROW
  * exists, and the row is only ever written after the object, so the objects left
  * to send are the ones an interrupted run may have already sent — and re-sending
- * one is a no-op, since the key is the hash of the bytes going into it. A HEAD
- * per image would buy nothing and cost a wrangler process per image.
+ * one is a no-op, since the key is the hash of the file and what is sent is
+ * that file cleaned, the same way every time. A HEAD per image would buy
+ * nothing and cost a wrangler process per image.
+ *
+ * What is sent is the photo without its metadata (ticket #291), never the file
+ * as it sits in the catalogue: wrangler takes a file, so the cleaned bytes go
+ * through one of our own, in a directory only this process knows, removed at
+ * once.
  */
-export function putObject({ key, path, mime_type: mimeType }, { cwd, bucket, remote = false, jurisdiction = [] }) {
-  wrangler(['r2', 'object', 'put', `${bucket}/${key}`, '--file', path, '--content-type', mimeType, targetFlag(remote), ...jurisdiction], { cwd });
+export function putObject({ key, bytes, mime_type: mimeType }, { cwd, bucket, remote = false, persistTo = null, jurisdiction = [] }) {
+  if (!(bytes instanceof Uint8Array)) throw new Error(`putObject: ${key} has no cleaned bytes to send.`);
+  const directory = mkdtempSync(join(tmpdir(), 'shopctl-photo-'));
+  const file = join(directory, 'photo');
+  try {
+    writeFileSync(file, bytes, { mode: 0o600 });
+    wrangler(
+      ['r2', 'object', 'put', `${bucket}/${key}`, '--file', file, '--content-type', mimeType, ...targetFlags({ remote, persistTo }), ...jurisdiction],
+      { cwd },
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }

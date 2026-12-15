@@ -1,23 +1,27 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 // .mjs like its neighbours: tsconfig pins `types` to the Cloudflare types, so
 // node builtins have no declarations in a .ts file here.
 import { EXIT_CODES } from '../../shopctl/src/errors.mjs';
+import { invoiceSeriesEnds } from '../../shopctl/src/commands/restore.mjs';
 import { generatedColumns } from '../../shopctl/src/backup/schema.mjs';
-import { insertStatements, restoreScript } from '../../shopctl/src/backup/dump.mjs';
-import { HOSTILE, IMAGE_BYTES, IMAGE_KEY, names, seededShop, takeBackup } from '../helpers/backup-shop.mjs';
+import { digest, insertStatements, restoreScript } from '../../shopctl/src/backup/dump.mjs';
+import { authenticatedHeader, objectContext } from '../../shopctl/src/backup/archive.mjs';
+import { loadKey, open, seal } from '../../shopctl/src/backup/crypto.mjs';
+import { HOSTILE, IMAGE_BYTES, IMAGE_KEY, SEED, names, seededShop, takeBackup } from '../helpers/backup-shop.mjs';
+import { ACCOUNT } from '../helpers/provisioned-shop.mjs';
 
 /** Everything the shop wrote, as the target database holds it now. */
-function contents(target) {
+function contents(target, database = 'DB') {
   return {
-    products: target.query('SELECT slug, name, description, price_cents, image_key FROM products ORDER BY id'),
-    orders: target.query('SELECT provider_session_id, email, amount_total_cents, status, refunded_cents FROM orders ORDER BY id'),
-    items: target.query('SELECT order_id, product_id, name, quantity FROM order_items ORDER BY id'),
-    media: target.query('SELECT image_key, original_name FROM media ORDER BY id'),
-    settings: target.query('SELECT key, value FROM settings ORDER BY key'),
-    categories: target.query('SELECT slug, name FROM categories ORDER BY id'),
+    products: target.query('SELECT slug, name, description, price_cents, image_key FROM products ORDER BY id', database),
+    orders: target.query('SELECT provider_session_id, email, amount_total_cents, status, refunded_cents FROM orders ORDER BY id', database),
+    items: target.query('SELECT order_id, product_id, name, quantity FROM order_items ORDER BY id', database),
+    media: target.query('SELECT image_key, original_name FROM media ORDER BY id', database),
+    settings: target.query('SELECT key, value FROM settings ORDER BY key', database),
+    categories: target.query('SELECT slug, name FROM categories ORDER BY id', database),
   };
 }
 
@@ -35,7 +39,49 @@ function emptyTheShop(target) {
   ]);
 }
 
+/**
+ * Turn an archive into what v0.3.31 and earlier wrote: format 1, each object
+ * sealed for the ARCHIVE rather than for its bucket and key. Every archive in a
+ * backups bucket today is one of those, and must still come back.
+ */
+function asFormatOne(target, id) {
+  const directory = join(target.root, 'backups', id);
+  const manifest = JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'));
+  const { key } = loadKey({ root: target.root, file: '.shopctl/backup.key' });
+  const older = { ...manifest, format: 1, r2: { buckets: manifest.r2.buckets.map((bucket) => ({ ...bucket })) } };
+  for (const bucket of older.r2.buckets) {
+    bucket.inventory = bucket.inventory.map(({ pool, ...object }) => {
+      if (!object.file) return object;
+      const file = join(directory, object.file);
+      const bytes = open({ ...object.cipher, ciphertext: readFileSync(file) }, key, objectContext(manifest, bucket.name, object.key));
+      const sealed = seal(bytes, key, objectContext(older, bucket.name, object.key));
+      writeFileSync(file, sealed.ciphertext);
+      return { ...object, digest: digest(sealed.ciphertext), cipher: { iv: sealed.iv, tag: sealed.tag } };
+    });
+  }
+  const body = open({ ...manifest.cipher, ciphertext: readFileSync(join(directory, 'data.bin')) }, key, authenticatedHeader(manifest));
+  const sealed = seal(body, key, authenticatedHeader(older));
+  writeFileSync(join(directory, 'data.bin'), sealed.ciphertext);
+  older.cipher = { ...manifest.cipher, iv: sealed.iv, tag: sealed.tag };
+  older.data = { ...manifest.data, bytes: sealed.ciphertext.length, digest: digest(sealed.ciphertext) };
+  writeFileSync(join(directory, 'manifest.json'), JSON.stringify(older, null, 2));
+}
+
 vi.setConfig({ testTimeout: 60_000 });
+
+describe('the invoices a restore stops at', () => {
+  it('names the last document of each series, whatever order the rows come in', () => {
+    const rows = [
+      { series: 'F-2027', seq: 2, number: 'F-2027-000002' },
+      { series: 'AV-2027', seq: 1, number: 'AV-2027-000001' },
+      { series: 'F-2027', seq: 11, number: 'F-2027-000011' },
+      { series: 'F-2026', seq: 40, number: 'F-2026-000040' },
+      { series: 'F-2027', seq: 9, number: 'F-2027-000009' },
+    ];
+    expect(invoiceSeriesEnds(rows).map((end) => end.number)).toEqual(['AV-2027-000001', 'F-2026-000040', 'F-2027-000011']);
+    expect(invoiceSeriesEnds([])).toEqual([]);
+  });
+});
 
 describe('the restore script', () => {
   /**
@@ -168,6 +214,22 @@ describe('shopctl restore', () => {
       expect(readFileSync(file)).toEqual(IMAGE_BYTES);
     });
 
+    it('still restores an archive sealed before v0.3.32, objects included', () => {
+      const target = seededShop();
+      const id = takeBackup(target);
+      asFormatOne(target, id);
+      expect(target.json(['backup', 'verify', id]).report.failures).toBe(0);
+      const bucket = names('atelier-test', 'staging').images;
+      target.wrangler(['r2', 'object', 'delete', `${bucket}/${IMAGE_KEY}`, '--remote', '-J', 'eu']);
+      emptyTheShop(target);
+
+      const restored = target.json(['restore', '--env', 'staging', '--from', id]);
+      expect(restored.status, restored.stderr).toBe(EXIT_CODES.ok);
+      const file = join(target.root, 'recovered.bin');
+      target.wrangler(['r2', 'object', 'get', `${bucket}/${IMAGE_KEY}`, '--file', file, '--remote', '-J', 'eu']);
+      expect(readFileSync(file)).toEqual(IMAGE_BYTES);
+    });
+
     /**
      * The search index is NOT in the archive: migration 0003's triggers rebuild
      * it from `products` as the rows go back in. This is the assertion that
@@ -233,6 +295,52 @@ describe('shopctl restore', () => {
       expect(result.stderr).toMatch(/--overwrite/);
     });
 
+    // ADR 0036: what was issued stays issued, and a restore never reopens a
+    // number its buyer already holds.
+    it('refuses a database that holds an issued invoice, even with --overwrite', () => {
+      const target = seededShop();
+      const id = takeBackup(target);
+      target.sql([
+        `INSERT INTO invoices (kind, series, seq, number, order_id, issued_at, issue_date, currency, total_cents, net_cents, vat_cents, document, digest)
+           VALUES ('invoice', 'F-2027', 1, 'F-2027-000001', 1, '2027-01-02T10:00:00.000Z', '2027-01-02', 'eur', 4900, 4083, 817, '{}', 'x');`,
+      ]);
+
+      const result = target.run(['restore', '--env', 'staging', '--from', id, '--overwrite']);
+      expect(result.status).toBe(EXIT_CODES.precondition);
+      expect(result.stderr).toMatch(/1 facture\(s\) ou avoir\(s\) émis/);
+      expect(target.query('SELECT number FROM invoices')).toEqual([{ number: 'F-2027-000001' }]);
+    });
+
+    // The way out of a database that lost its last documents, or of the
+    // shared account: into a database that never held an invoice.
+    it('gives the invoices back undated, and asks the shop to read its archive before it numbers', () => {
+      const source = seededShop({
+        seed: [
+          ...SEED,
+          `INSERT INTO invoices (kind, series, seq, number, order_id, issued_at, issue_date, currency, total_cents, net_cents, vat_cents, document, digest, archived_at)
+             VALUES ('invoice', 'F-2027', 7, 'F-2027-000007', 1, '2027-01-02T10:00:00.000Z', '2027-01-02', 'eur', 4900, 4083, 817, '{}', 'x', '2027-01-02 10:05:00');`,
+        ],
+      });
+      const id = takeBackup(source);
+      const target = seededShop({ seed: [], object: false });
+      copyFileSync(join(source.root, '.shopctl', 'backup.key'), join(target.root, '.shopctl', 'backup.key'));
+
+      const { report, status, stderr } = target.json(['restore', '--env', 'staging', '--from', id, '--out', join(source.root, 'backups')]);
+      expect(status, stderr).toBe(EXIT_CODES.ok);
+      expect(report.differences).toEqual([]);
+      expect(target.query('SELECT number, archived_at FROM invoices')).toEqual([{ number: 'F-2027-000007', archived_at: null }]);
+      expect(target.query("SELECT value FROM settings WHERE key = 'invoice_floors_pending'")).toEqual([{ value: '1' }]);
+      expect(target.query("SELECT value FROM settings WHERE key = 'store_name'")).toEqual([{ value: 'Atelier témoin' }]);
+    });
+
+    it('asks nothing of a shop that issues no invoice', () => {
+      const target = seededShop();
+      const id = takeBackup(target);
+      emptyTheShop(target);
+      expect(target.json(['restore', '--env', 'staging', '--from', id]).status).toBe(EXIT_CODES.ok);
+      expect(target.query("SELECT COUNT(*) AS n FROM settings WHERE key = 'invoice_floors_pending'")[0].n).toBe(0);
+    });
+
     it('proceeds when the operator says so', () => {
       const target = seededShop();
       const id = takeBackup(target);
@@ -294,6 +402,76 @@ describe('shopctl restore', () => {
       target.run(['provision', '--env', 'production']);
       expect(contents(target).products).toEqual(staging.products);
     });
+
+    // Provisioning switches the demo checkout off in a production nobody has
+    // installed (certification step 9). That row is the tooling's, like the
+    // migrations' seeds: the target is still empty, and the archive's
+    // settings replace it.
+    it('reads a production provisioning just wrote into as empty, and replaces its row', () => {
+      const target = productionShop();
+      expect(target.query("SELECT value FROM settings WHERE key = 'payment_methods_disabled'")).toEqual([{ value: 'demo' }]);
+      target.run(['provision', '--env', 'staging']);
+      const id = takeBackup(target);
+      target.run(['provision', '--env', 'production']);
+
+      const { status } = target.json(['restore', '--env', 'production', '--from', id, '--allow-production', '--confirm', 'atelier-test']);
+      expect(status).toBe(EXIT_CODES.ok);
+      expect(target.query("SELECT value FROM settings WHERE key = 'payment_methods_disabled'")).toEqual([]);
+    });
+
+    // Certification step 8, served after the restore: the vault came along, the
+    // KEK did not, and Turnstile with an unreadable secret refuses every admin
+    // login. The restore cannot open the keys either; it can say so, and name
+    // the one command that gives the admin back.
+    it('says which vault keys will not open, and how to get past Turnstile', () => {
+      const target = seededShop();
+      target.sql([
+        "INSERT INTO settings (key, value) VALUES ('enc:stripe_secret_key', 'gcm$c2FsdA$aXY$Y2lwaGVy');",
+        "INSERT INTO settings (key, value) VALUES ('enc:turnstile_secret_key', 'gcm$c2FsdA$aXY$Y2lwaGVy');",
+        "INSERT INTO settings (key, value) VALUES ('turnstile_enabled', '1');",
+      ]);
+      const id = takeBackup(target);
+      expect(target.run(['provision', '--env', 'production']).status).toBe(EXIT_CODES.ok);
+
+      const result = target.json(['restore', '--env', 'production', '--from', id, '--allow-production', '--confirm', 'atelier-test']);
+      expect(result.status).toBe(EXIT_CODES.ok);
+      expect(result.report.vault).toEqual({ keys: ['stripe_secret_key', 'turnstile_secret_key'], turnstile: true, readable: false });
+      expect(result.stderr).toMatch(/ne s'ouvrent pas ici : stripe_secret_key, turnstile_secret_key/);
+      expect(result.stderr).toContain(
+        `CLOUDFLARE_ACCOUNT_ID=${ACCOUNT.id} npx wrangler d1 execute ${names('atelier-test', 'production').database} --remote --command "DELETE FROM settings WHERE key = 'turnstile_enabled'"`,
+      );
+    });
+
+    it('stays quiet about the vault when the archive goes back where it came from', () => {
+      const target = seededShop();
+      target.sql(["INSERT INTO settings (key, value) VALUES ('enc:stripe_secret_key', 'gcm$c2FsdA$aXY$Y2lwaGVy');"]);
+      const id = takeBackup(target);
+      emptyTheShop(target);
+
+      const result = target.json(['restore', '--env', 'staging', '--from', id]);
+      expect(result.status).toBe(EXIT_CODES.ok);
+      expect(result.report.vault).toEqual({ keys: ['stripe_secret_key'], turnstile: false, readable: null });
+      expect(result.stderr).not.toMatch(/Coffre/);
+    });
+
+    // Certification step 8: a staging archive restored into a production. The
+    // bytes belong in the production's bucket; the archive only says where they
+    // were taken from, and on the client's account that bucket does not exist.
+    it('puts the objects into the target environment\'s buckets, not the source\'s', () => {
+      const target = productionShop();
+      const id = takeBackup(target);
+      const staging = names('atelier-test', 'staging').images;
+      const production = names('atelier-test', 'production').images;
+      target.wrangler(['r2', 'object', 'delete', `${staging}/${IMAGE_KEY}`, '--remote', '-J', 'eu']);
+
+      const { status, report } = target.json(['restore', '--env', 'production', '--from', id, '--allow-production', '--confirm', 'atelier-test']);
+      expect(status).toBe(EXIT_CODES.ok);
+      expect(report.objects).toBe(1);
+      const file = join(target.root, 'in-production.bin');
+      expect(target.wrangler(['r2', 'object', 'get', `${production}/${IMAGE_KEY}`, '--file', file, '--remote', '-J', 'eu']).status).toBe(0);
+      expect(readFileSync(file)).toEqual(IMAGE_BYTES);
+      expect(target.wrangler(['r2', 'object', 'get', `${staging}/${IMAGE_KEY}`, '--file', join(target.root, 'in-staging.bin'), '--remote', '-J', 'eu']).status).not.toBe(0);
+    });
   });
 
   /**
@@ -325,7 +503,9 @@ describe('shopctl restore', () => {
 
       expect(local(target, 'SELECT slug, name, description, price_cents, image_key FROM products ORDER BY id')).toEqual(before.products);
       // The remote database is the one the archive came from, and untouched.
-      expect(contents(target)).toEqual(before);
+      // Asked by its id: the configuration now points `DB` at the local one.
+      const remote = target.read().d1.find((entry) => entry.name === names(target.slug, 'staging').database).uuid;
+      expect(contents(target, remote)).toEqual(before);
     });
 
     it('refuses a production archive: a runner is not where buyers\' data goes', () => {

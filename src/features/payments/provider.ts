@@ -1,4 +1,5 @@
 import type { PaidOrderInput, ShippingAddress } from '../orders/db';
+import type { DeliveryMethod } from '../shipping/calculator';
 
 /** Keep anonymous hosted inventory holds short and aligned with provider expiry. */
 export const STRIPE_CHECKOUT_TTL_SECONDS = 30 * 60;
@@ -18,6 +19,9 @@ export interface CheckoutLineItem {
   quantity: number;
   /** Absolute, publicly-reachable image URL shown on the hosted checkout. */
   imageUrl?: string;
+  /** Shown under the name where the page has room for it: the line's
+   *  personalisation ("Nom à broder : Léa"), so the buyer reads it back. */
+  description?: string;
 }
 
 export interface ShippingOption {
@@ -26,6 +30,9 @@ export interface ShippingOption {
   /** Local pickup — no carrier delivery. Adapters record the mode as data
    *  (Stripe: rate metadata) rather than parsing the merchant's label text. */
   pickup?: boolean;
+  /** The rate's instructions for the buyer (ticket #237), copied onto the
+   *  order: Stripe carries them in the rate's metadata. */
+  instructions?: string;
 }
 
 export interface CreateCheckoutParams {
@@ -42,8 +49,14 @@ export interface CreateCheckoutParams {
   accessToken?: string;
   /** Server-side cart snapshot for adapters that persist pending payment state. */
   orderItemsJson?: string;
-  /** Show the "add promotion code" field on hosted checkout (codes live in Stripe). */
-  allowPromotionCodes?: boolean;
+  /**
+   * A discount code the shop accepted (ADR 0033): what it takes off the
+   * items, computed by the socle, never by the provider. Every adapter charges
+   * the items net of it — Stripe as a one-off coupon named after the code, so
+   * its page reads « NOEL10 −5,00 € »; the others in the total they ask for.
+   * The delivery is never discounted.
+   */
+  discount?: { code: string; amountCents: number };
   /** Compute sales tax / VAT via Stripe Tax (requires Stripe Tax activated). */
   automaticTax?: boolean;
   /** When set, collect a shipping address (allowed countries) + offer these rates. */
@@ -55,7 +68,16 @@ export interface CreateCheckoutParams {
     options: ShippingOption[];
     /** Priced-at weight, snapshotted so the order can explain its shipping line. */
     shipmentWeightGrams?: number | null;
+    /** Also ask the recipient's phone, for the carrier (features/shipping/recipient.ts). */
+    collectPhone?: boolean;
   };
+  /**
+   * The buyer's e-mail when /checkout asked it without a delivery: a basket
+   * that ships nothing, billed while the shop issues invoices (ADR 0036). The
+   * rails without a page of their own keep it as `selectedShipping.email`
+   * otherwise; Stripe's page asks its own.
+   */
+  customerEmail?: string | null;
   /**
    * Set when the in-app step has ALREADY collected an address and a chosen rate
    * (Lightning, OpenNode, Demo). Adapters charge and snapshot exactly this instead
@@ -67,10 +89,14 @@ export interface CreateCheckoutParams {
     amountCents: number;
     weightGrams: number | null;
     /** How the order reaches the customer. Data, not inferred from the label
-     *  text — a rate NAMED "Local pickup" could be priced as delivery. */
-    deliveryMethod: 'pickup' | 'shipping';
+     *  text — a rate NAMED "Local pickup" could be priced as delivery. A relay
+     *  order's point rides on the reservation, not here. */
+    deliveryMethod: DeliveryMethod;
     address: ShippingAddress;
     email: string | null;
+    /** The chosen rate's instructions for the buyer (ticket #237), copied
+     *  onto the order like its label. Absent or null: none. */
+    instructions?: string | null;
   };
 }
 
@@ -90,6 +116,22 @@ export interface CheckoutResult {
     amountSat: number;
     paymentHash: string;
     /** ISO timestamp after which the invoice is dead. */
+    expiresAt: string;
+  };
+  /**
+   * Bank transfer only (ADR 0023): what the buyer pays into, so a programmatic
+   * caller can show it without the transfer page. The order is written when
+   * the merchant records the transfer, never before.
+   */
+  bankTransfer?: {
+    holder: string;
+    /** Electronic form, no spaces. */
+    iban: string;
+    bic: string | null;
+    /** To write in the transfer's label: the order reference, in capitals. */
+    reference: string;
+    amountCents: number;
+    /** ISO timestamp the stock stops being held at. */
     expiresAt: string;
   };
 }

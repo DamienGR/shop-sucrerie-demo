@@ -76,10 +76,13 @@ const SUBJECT = 'Client@Example.FR';
 /** A shop with two buyers, an order each, and everything that hangs off one. */
 const PEOPLE = [
   ...SEED,
-  `UPDATE orders SET email = '${SUBJECT}', ship_address = '{"name":"Jean Dupont","line1":"3 rue des Lilas","line2":null,"city":"Lyon","state":null,"postal":"69003","country":"FR"}', tracking_carrier = 'colissimo', tracking_number = '6A11122233344', label_url = 'https://labels.example/6A111.pdf', settlement_token = 'stl_secret', provider_payment_id = 'pi_1', vat_amount_cents = 817, vat_rate_bps = 2000 WHERE id = 1;`,
+  `UPDATE orders SET email = '${SUBJECT}', ship_address = '{"name":"Jean Dupont","line1":"3 rue des Lilas","line2":null,"city":"Lyon","state":null,"postal":"69003","country":"FR"}', tracking_carrier = 'colissimo', tracking_number = '6A11122233344', label_url = 'https://labels.example/6A111.pdf', tracking_url = 'https://suivi.example/6A111', settlement_token = 'stl_secret', provider_payment_id = 'pi_1', vat_amount_cents = 817, vat_rate_bps = 2000, buyer_comment = 'Pour l''anniversaire de Jean' WHERE id = 1;`,
   `INSERT INTO order_guest_access (order_public_id, access_token) VALUES ('ord_0000000001', 'gat_secret_token');`,
   `INSERT INTO order_item_ids (public_id, order_public_id) VALUES ('oit_0000000001', 'ord_0000000001');`,
   `INSERT INTO order_notifications (order_id, kind, state, last_error) VALUES (1, 'confirmation', 'failed', 'Resend a refusé jean.dupont@example.fr');`,
+  `INSERT INTO order_notifications (order_id, kind, state, attempts, last_error) VALUES (1, 'customer-receipt', 'pending', 2, 'Resend send failed (403)');`,
+  `INSERT INTO order_notifications (order_id, kind, state, attempts, lease_expires_at) VALUES (1, 'order-shipped', 'processing', 1, datetime('now', '+5 minutes'));`,
+  `INSERT INTO order_notifications (order_id, kind, state, attempts, sent_at) VALUES (1, 'owner-notification', 'sent', 1, datetime('now'));`,
   `INSERT INTO shipping_labels (order_id, status, shipment_id, provider, tracking_number, label_url, error, claim_token)
      VALUES (1, 'purchased', 'shp_1', 'sendcloud', '6A11122233344', 'https://labels.example/6A111.pdf', 'adresse refusée : 3 rue des Lilas', 'clm_1');`,
   `INSERT INTO refunds (public_id, order_id, kind, status, amount_cents, provider, reason, note, created_by, idempotency_key)
@@ -88,9 +91,14 @@ const PEOPLE = [
      VALUES ('evt_1', 'stripe', 'pi_1', 1000, 'rapprochement impossible pour jean.dupont@example.fr');`,
   `INSERT INTO pending_payments (public_id, payment_hash, backend, bolt11, amount_sat, amount_total_cents, currency, email, items, ship_address, status)
      VALUES ('pnd_0000000001', 'hash1', 'lnbits', 'lnbc1', 1000, 4900, 'eur', '${SUBJECT}', '[]', '{"name":"Jean Dupont","city":"Lyon","country":"FR"}', 'pending');`,
-  `INSERT INTO orders (provider_session_id, email, amount_total_cents, currency, status, public_id, ship_address)
-     VALUES ('cs_test_2', '${OTHER}', 2500, 'eur', 'paid', 'ord_0000000002', '{"name":"Autre Cliente","city":"Nantes","country":"FR"}');`,
+  `INSERT INTO orders (provider_session_id, email, amount_total_cents, currency, status, public_id, ship_address, buyer_comment)
+     VALUES ('cs_test_2', '${OTHER}', 2500, 'eur', 'paid', 'ord_0000000002', '{"name":"Autre Cliente","city":"Nantes","country":"FR"}', 'Bisous à Camille');`,
   `INSERT INTO order_guest_access (order_public_id, access_token) VALUES ('ord_0000000002', 'gat_other_token');`,
+  // A personalised line each (ticket #125): what was typed may name somebody.
+  `UPDATE order_items SET customization = '[{"label":"Nom à broder","value":"Jean"}]' WHERE order_id = 1;`,
+  `INSERT INTO order_items (order_id, product_id, name, price_cents, quantity, customization)
+     VALUES ((SELECT id FROM orders WHERE public_id = 'ord_0000000002'), 1, 'Lampe', 2500, 1, '[{"label":"Nom à broder","value":"Camille"}]');`,
+  `INSERT INTO order_notifications (order_id, kind, state) VALUES ((SELECT id FROM orders WHERE public_id = 'ord_0000000002'), 'customer-receipt', 'pending');`,
 ];
 
 const orderRow = (target, id) => target.query(`SELECT * FROM orders WHERE public_id = '${id}'`)[0];
@@ -166,7 +174,7 @@ describe('trouver une personne', () => {
     expect(rootPredicates('a@b.fr').map((entry) => entry.table)).toEqual(['orders', 'pending_payments']);
   });
 
-  /** The reach is the foreign keys plus the four tables that key on a public
+  /** The reach is the foreign keys plus the five tables that key on a public
    *  identifier. A buyer with no order reaches nothing, which is not an error. */
   it('descend des commandes vers ce qui y pend', () => {
     const linked = linkedPredicates(
@@ -174,6 +182,7 @@ describe('trouver une personne', () => {
       { order_items: ['order_id'], refunds: ['order_id'], products: [] },
     );
     expect(linked.map((entry) => entry.table)).toEqual([
+      'checkout_reservations',
       'order_guest_access',
       'order_item_ids',
       'order_items',
@@ -221,6 +230,11 @@ describe('l’adresse réduite', () => {
       .toBe('{"country":"FR"}');
   });
 
+  it('efface le téléphone que la commande demande pour le transporteur', () => {
+    expect(redactAddress('{"name":"Jean","city":"Lyon","country":"FR","phone":"06 39 98 00 01"}'))
+      .toBe('{"country":"FR"}');
+  });
+
   it('laisse tomber un instantané illisible plutôt que de le deviner', () => {
     expect(redactAddress('{pas du json')).toBeNull();
     expect(redactAddress('[]')).toBeNull();
@@ -247,7 +261,12 @@ describe('les instructions', () => {
   it('réécrit ligne par ligne ce qui dépend de la ligne, et en une fois ce qui n’en dépend pas', () => {
     const statements = anonymizeScript(predicates, records, () => 'p@exemple.invalid');
     expect(statements.some((statement) => statement.startsWith('UPDATE "orders" SET') && statement.includes('"id" = 1'))).toBe(true);
-    expect(statements).toContain('UPDATE "order_notifications" SET "last_error" = NULL WHERE "order_id" IN (1);');
+    expect(statements).toContain(
+      'UPDATE "order_notifications" SET "last_error" = NULL, ' +
+        '"state" = CASE WHEN state IN (\'pending\', \'processing\') THEN \'skipped\' ELSE "state" END, ' +
+        '"lease_expires_at" = CASE WHEN state IN (\'pending\', \'processing\') THEN NULL ELSE "lease_expires_at" END ' +
+        'WHERE "order_id" IN (1);',
+    );
   });
 
   /** A token whose order has been anonymised is still a working key to that
@@ -305,6 +324,16 @@ describe('ce qu’un export dit et ce qu’il retient', () => {
       { table: 'refunds', column: 'note', rows: 1, at: ['ref_1'], why: expect.stringMatching(/\S/) },
     ]);
     expect(JSON.stringify(flagged)).not.toContain('Rappelé');
+  });
+
+  /** ADR 0036: an issued invoice is an accounting record. It is exported,
+   *  reported, and never rewritten — the database would refuse it anyway. */
+  it('garde la facture émise, la signale, et ne la réécrit pas', () => {
+    const invoice = { id: 7, number: 'F-2027-000001', document: '{"buyer":{"name":"Jean Martin"}}' };
+    const flagged = reviewables({ invoices: [invoice] });
+    expect(flagged).toEqual([{ table: 'invoices', column: 'document', rows: 1, at: [7], why: expect.stringMatching(/dix ans/) }]);
+    expect(JSON.stringify(flagged)).not.toContain('Jean');
+    expect(verifyAnonymization({ invoices: [invoice] })).toEqual([]);
   });
 });
 
@@ -367,9 +396,12 @@ describe('la commande, contre une vraie base', () => {
     ]);
     expect(document.tables.orders.rows[0].email).toBe('Client@Example.FR');
     expect(document.tables.orders.rows[0].ship_address).toContain('rue des Lilas');
+    expect(document.tables.order_items.rows[0].customization).toContain('Jean');
+    expect(document.tables.orders.rows[0].buyer_comment).toBe("Pour l'anniversaire de Jean");
     // The other buyer's order is not in it, and neither is any credential.
     const text = JSON.stringify(document);
     expect(text).not.toContain('voisine@example.fr');
+    expect(text).not.toContain('Camille');
     expect(text).not.toContain('stl_secret');
     expect(text).not.toContain('gat_secret_token');
     expect(text).not.toContain('admin@boutique.fr');
@@ -402,8 +434,9 @@ describe('la commande, contre une vraie base', () => {
     ]);
     expect(status).toBe(EXIT_CODES.ok);
     expect(report.dryRun).toBe(true);
-    expect(report.plan.find((entry) => entry.table === 'orders').columns).toEqual(['email', 'ship_address', 'tracking_number', 'label_url']);
+    expect(report.plan.find((entry) => entry.table === 'orders').columns).toEqual(['email', 'ship_address', 'bill_address', 'tracking_number', 'label_url', 'tracking_url', 'relay_point', 'buyer_comment']);
     expect(report.plan.find((entry) => entry.table === 'order_guest_access').action).toBe('supprimée');
+    expect(report.plan.find((entry) => entry.table === 'order_notifications').columns).toEqual(['last_error', 'state', 'lease_expires_at']);
     expect(orderRow(target, 'ord_0000000001').email).toBe('Client@Example.FR');
   });
 
@@ -420,6 +453,9 @@ describe('la commande, contre une vraie base', () => {
     expect(after.ship_address).toBe('{"country":"FR"}');
     expect(after.tracking_number).toBeNull();
     expect(after.label_url).toBeNull();
+    expect(after.tracking_url).toBeNull();
+    // What the buyer wrote on the order (ADR 0028) is theirs, and goes.
+    expect(after.buyer_comment).toBeNull();
 
     // What the Code de commerce keeps for ten years, kept.
     expect(after.amount_total_cents).toBe(before.amount_total_cents);
@@ -429,6 +465,16 @@ describe('la commande, contre une vraie base', () => {
     expect(after.status).toBe(before.status);
     // And the pointer that lets the merchant ask Stripe for the same erasure.
     expect(after.provider_payment_id).toBe('pi_1');
+
+    // The line stays, without what the buyer had embroidered on it; the other
+    // buyer's text is theirs and stays.
+    expect(target.query('SELECT name, price_cents, customization FROM order_items WHERE order_id = 1')).toEqual([
+      { name: 'Lampe', price_cents: 4900, customization: null },
+    ]);
+    const other = target.query(
+      "SELECT customization FROM order_items WHERE order_id = (SELECT id FROM orders WHERE public_id = 'ord_0000000002')",
+    );
+    expect(other[0].customization).toContain('Camille');
   });
 
   it('révoque l’accès invité et efface ce que les journaux avaient recopié', () => {
@@ -443,6 +489,21 @@ describe('la commande, contre une vraie base', () => {
     expect(label.status).toBe('purchased');
   });
 
+  // Certification step 8: a receipt Resend had refused was still pending when
+  // its buyer was erased, and the cron went on retrying it, to the pseudonym,
+  // until its fifth attempt.
+  it('clôt ce qui partirait encore vers la personne, et rien de ce qui est parti', () => {
+    const rows = target.query('SELECT kind, state, lease_expires_at FROM order_notifications WHERE order_id = 1 ORDER BY kind');
+    expect(rows).toEqual([
+      { kind: 'confirmation', state: 'failed', lease_expires_at: null },
+      { kind: 'customer-receipt', state: 'skipped', lease_expires_at: null },
+      { kind: 'order-shipped', state: 'skipped', lease_expires_at: null },
+      { kind: 'owner-notification', state: 'sent', lease_expires_at: null },
+    ]);
+    const other = target.query("SELECT state FROM order_notifications WHERE order_id = (SELECT id FROM orders WHERE public_id = 'ord_0000000002')");
+    expect(other).toEqual([{ state: 'pending' }]);
+  });
+
   it('emporte le panier abandonné de la même personne', () => {
     const pending = target.query("SELECT * FROM pending_payments WHERE public_id = 'pnd_0000000001'")[0];
     expect(pending.email).toMatch(/@exemple\.invalid$/);
@@ -455,6 +516,7 @@ describe('la commande, contre une vraie base', () => {
     const other = orderRow(target, 'ord_0000000002');
     expect(other.email).toBe(OTHER);
     expect(other.ship_address).toContain('Nantes');
+    expect(other.buyer_comment).toBe('Bisous à Camille');
     expect(target.query("SELECT * FROM order_guest_access WHERE order_public_id = 'ord_0000000002'")).toHaveLength(1);
   });
 

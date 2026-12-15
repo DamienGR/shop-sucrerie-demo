@@ -6,17 +6,15 @@
   // path. Keep shared runtime settings in sync with wrangler.jsonc; bindings
   // intentionally differ because this template defaults to free-plan resources.
   //
-  // FREE-PLAN DEFAULT: only D1 + R2 — both included on the Cloudflare free plan.
-  // Every other integration degrades gracefully when its binding is absent; add a
-  // binding back (+ redeploy) to enable the feature:
+  // FREE-PLAN DEFAULT: D1 + R2, and the Images binding — all included on the
+  // Cloudflare free plan (Images: see the binding below). Every other integration
+  // degrades gracefully when its binding is absent; add a binding back
+  // (+ redeploy) to enable the feature:
   //   • Semantic search — add  "ai": { "binding": "AI" }  and
   //     "vectorize": [{ "binding": "VECTORIZE", "index_name": "<name>-products" }]
   //     (create the index first: wrangler vectorize create <name>-products
   //     --dimensions=768 --metric=cosine),
   //     then flip it on in Admin → Settings → Search. Until then: keyword (FTS5).
-  //   • Image optimize-on-upload — add "images": { "binding": "IMAGES" }, set
-  //     images.optimizeOnUpload in src/store.config.ts, and redeploy. Without the
-  //     binding, uploads are stored as-is in R2.
   //   • Cloudflare-native email — add  "send_email": [{ "name": "EMAIL" }]  (Workers
   //     PAID plan + onboarded sender domain). Resend (HTTP) works on the free plan
   //     and is configured entirely in Admin → Settings → Email.
@@ -28,7 +26,13 @@
   // Recurring jobs (handler: src/worker.ts) — retries queued notifications and
   // releases expired inventory holds without waiting for the next shopper.
   "triggers": { "crons": ["*/5 * * * *"] },
-  "observability": { "enabled": true, "traces": { "enabled": true, "head_sampling_rate": 1 } },
+  // Logs keep every request: the runbooks read them. Traces keep one in ten:
+  // from 2026-12-01 both draw on one ingestion allowance, which the Free plan
+  // caps at 0.5 GB a day and then stops ingesting until 00:00 UTC, logs
+  // included; past Paid's 50 GB a month it bills by the GB. A tenth still shows
+  // where a slow route spends its time, and the logs keep each request's CPU and
+  // outcome (certification, étape 11).
+  "observability": { "enabled": true, "traces": { "enabled": true, "head_sampling_rate": 0.1 } },
   // The custom production domain, from cloudflare.productionDomain in the client
   // manifest. `shopctl provision --env production` renders it as a route and
   // turns workers.dev OFF at the same time: two doors into the same shop means
@@ -58,6 +62,12 @@
       "name": "SEARCH_RATE_LIMITER",
       "namespace_id": "10003",
       "simple": { "limit": 60, "period": 60 }
+    },
+    // The contact form (ADR 0025): every accepted post is an e-mail sent.
+    {
+      "name": "CONTACT_RATE_LIMITER",
+      "namespace_id": "10004",
+      "simple": { "limit": 5, "period": 60 }
     }
   ],
   "d1_databases": [
@@ -78,10 +88,21 @@
     // Private deliverables: never enable r2.dev or attach a custom domain.
     { "binding": "FILES", "bucket_name": "minshop-sucrerie-demo-files", "jurisdiction": "eu" }
   ],
+  // Cloudflare Images, for « Optimiser les images à l'import »: an upload is
+  // scaled down to images.maxWidth and stored as WebP
+  // (src/features/products/imageOptimize.ts). OFF until Admin → Réglages →
+  // Général or images.optimizeOnUpload in src/store.config.ts turns it on.
+  // Declared on every shop because a shop cannot add it: this file is rendered
+  // from the template, and a hand edit is lost at the next deploy. It costs
+  // nothing until used, then one unique transformation per uploaded photo; the
+  // Images Free plan gives 5,000 a month, refuses the next one and bills nothing,
+  // and a refused or failed transformation stores the original.
+  "images": { "binding": "IMAGES" },
   "vars": {
-    // Placeholders until the first-run wizard writes the real values to D1.
-    // French, like the rest of the core: these are what a fresh clone shows.
-    "STORE_NAME": "Ma boutique",
+    // Defaults until the first-run wizard writes the real values to D1. The
+    // store name is the manifest's client.displayName, which the wizard then
+    // proposes; the time zone is the core's.
+    "STORE_NAME": "Sucrerie Démo",
     "TIME_ZONE": "Europe/Paris",
     // Serve product images from an R2 custom domain (bypasses the Worker /images
     // route and unlocks on-demand delivery in Admin), from cloudflare.imagesDomain
@@ -90,13 +111,27 @@
     // domain to the images bucket first — `shopctl provision` reports which
     // domains it finds.
     "IMAGE_BASE_URL": "",
+    // The origin every absolute URL the shop publishes starts with: canonical
+    // links, og:url, the sitemap, robots.txt, llms.txt and the catalog API.
+    // From the environment's domain, cloudflare.productionDomain or
+    // stagingDomain (ticket #273). Empty without one (workers.dev, every render
+    // that reaches no account): the request's own origin then, over https
+    // (src/features/http/origin.ts). A shop reached over http must still name
+    // its https address, or search engines index two sites.
+    "CANONICAL_ORIGIN": "",
     // The Cloudflare Access application in front of a private preview, from
     // cloudflare.stagingAccessTeam / stagingAccessAud in the client manifest:
     // the admin gate verifies every Access assertion against them
     // (src/middleware.ts). Rendered on staging only, and only with a
     // stagingDomain; empty means no Access, which is every other render.
     "CF_ACCESS_TEAM_DOMAIN": "",
-    "CF_ACCESS_AUD": ""
+    "CF_ACCESS_AUD": "",
+    // The environment this render is for: "production", "staging", or empty for
+    // a render that reaches no account (a witness build, local development).
+    // Production takes live Stripe payments only and staging test ones only
+    // (src/features/payments/stripeMode.ts): a test key in production would let
+    // a test card place an order.
+    "MINSHOP_ENV": ""
     //
     // This store's MCP endpoint, if you deployed the optional mcp/ Worker.
     // llms.txt advertises it to agents only when set — leave it unset and

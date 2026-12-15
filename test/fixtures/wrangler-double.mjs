@@ -24,8 +24,14 @@
  *                                            (plain `whoami` still exits 0)
  *   d1              [{ name, uuid, jurisdiction }]
  *   r2              [{ name, jurisdiction, devUrl, domains }]
- *   workers         [{ name, secrets: [] }]
+ *   kv              [{ id, title }]          one per deployed Worker, as the
+ *                                            adapter's SESSION binding makes it
+ *   workers         [{ name, secrets: [], versions, active }]
+ *                                            versions oldest first, `active`
+ *                                            the one deployed
  *   reportsD1Jurisdiction  boolean           `d1 info` publishes the field or not
+ *   workersDevSubdomain    boolean           false: `deploy` uploads, then fails
+ *                                            on the cron as a fresh account does
  *   failAt          "d1 create" | …          one command that dies, for the
  *                                            interrupted-run test
  *   calls           [{ argv, stdin }]        appended to on every invocation
@@ -100,6 +106,15 @@ function fail(text, code = 1) {
   process.exit(code);
 }
 
+/** A new version of a Worker, deployed to all of its traffic at once: what
+ *  `deploy` and `secret put` both do. Kept in creation order, as the account
+ *  dates them. */
+function release(worker) {
+  const number = (worker.versions?.length ?? 0) + 1;
+  worker.versions = [...(worker.versions ?? []), { id: `v${number}`, number, metadata: { created_on: new Date(Date.UTC(2026, 9, 1, 0, number)).toISOString() } }];
+  worker.active = `v${number}`;
+}
+
 // One command can be made to die, so a test can kill a run halfway and re-run
 // it. That is the only way to exercise resumption honestly: the second run has
 // to find whatever the first one managed to create.
@@ -165,15 +180,18 @@ if (command === 'd1 list') {
 if (command.startsWith('d1 create')) {
   const name = positionals[2];
   if ((state.d1 ?? []).some((entry) => entry.name === name)) fail('A database with that name already exists');
-  const id = uuid(name);
+  // The account and the creation in the id, as Cloudflare's are unique: two
+  // accounts' databases of one name, or one deleted and re-created, never
+  // share an id — which is what a configuration rendered for the other one
+  // gets wrong (lot 8).
+  state.d1Created = (state.d1Created ?? 0) + 1;
+  const id = uuid(`${state.accounts?.[0]?.id ?? ''}/${name}/${state.d1Created}`);
   state.d1 = [...(state.d1 ?? []), { name, uuid: id, jurisdiction: jurisdictionOf() }];
   done(`✅ Successfully created DB '${name}'\n\ndatabase_id = "${id}"`);
 }
 
 if (command.startsWith('d1 info')) {
-  const name = positionals[2];
-  const entry = (state.d1 ?? []).find((candidate) => candidate.name === name);
-  if (!entry) fail(`Couldn't find DB with name '${name}'`);
+  const entry = remoteDatabase(positionals[2]);
   const payload = { uuid: entry.uuid, name: entry.name, num_tables: 0, database_size: 0 };
   // Older D1 APIs do not publish the jurisdiction back. shopctl has to report
   // that as "unverified" rather than as a pass, and this switch is how the
@@ -191,6 +209,47 @@ function configuration() {
     .join('\n');
 }
 
+/**
+ * The D1 entry of the tree's configuration that `nameOrBinding` names — by its
+ * binding or by its `database_name`, the two keys wrangler matches — or null.
+ */
+function configuredDatabase(nameOrBinding) {
+  if (!existsSync('wrangler.jsonc')) return null;
+  for (const [entry] of configuration().matchAll(/\{[^{}]*"database_name"[^{}]*\}/gs)) {
+    const field = (key) => entry.match(new RegExp(`"${key}"\\s*:\\s*"([^"]+)"`))?.[1] ?? null;
+    if (nameOrBinding === field('binding') || nameOrBinding === field('database_name')) {
+      return { name: field('database_name'), id: field('database_id') };
+    }
+  }
+  return null;
+}
+
+/**
+ * The account's database a remote `d1` command reaches, resolved as wrangler 4
+ * resolves it (`getDatabaseByNameOrBinding`, shared by `execute`, `info`,
+ * `delete` and `migrations apply`): an entry of the configuration that carries
+ * an id is taken AT ITS WORD, whatever the account holds under that name;
+ * anything else is asked of the API, which takes a name or an id.
+ *
+ * The first half is the trap. A configuration rendered for another account
+ * names the right database with the other account's id, and the command fails
+ * on an id this account has never seen (lot 8, 2026-10-29) — or, read loosely,
+ * as this double once did, succeeds where the real one fails.
+ */
+function remoteDatabase(nameOrBinding) {
+  const configured = configuredDatabase(nameOrBinding);
+  const databases = state.d1 ?? [];
+  if (configured?.id) {
+    const entry = databases.find((candidate) => candidate.uuid === configured.id);
+    if (!entry) fail(`The database ${configured.id} could not be found [code: 7404]`);
+    return entry;
+  }
+  const wanted = configured?.name ?? nameOrBinding;
+  const entry = databases.find((candidate) => candidate.name === wanted || candidate.uuid === wanted);
+  if (!entry) fail(`Couldn't find a D1 DB with name or binding '${nameOrBinding}' in your config or the API.`);
+  return entry;
+}
+
 /** Which database a binding names, the way the real wrangler resolves it. */
 function databaseNameFor(binding) {
   const config = configuration();
@@ -205,8 +264,14 @@ function databaseNameFor(binding) {
  * keeps it: nothing to provision, nothing on the account, and nothing shared
  * with the remote database of the same name — which is the property a local
  * restore relies on and the suite checks.
+ *
+ * And it is the DEFAULT where wrangler 4 makes it one: `d1 execute`,
+ * `d1 migrations apply` and `r2 object` touch the local simulator unless told
+ * `--remote`. A double that read silence as "remote" let `destroy` print an
+ * `r2 object delete` that empties nothing on the account.
  */
-const LOCAL = argv.includes('--local');
+const LOCAL_BY_DEFAULT = ['d1 execute', 'd1 migrations', 'r2 object'].some((prefix) => command.startsWith(prefix));
+const LOCAL = argv.includes('--local') || (LOCAL_BY_DEFAULT && !argv.includes('--remote'));
 const localState = (...parts) => join(process.cwd(), '.wrangler', 'state', ...parts);
 
 /** Where one database's bytes live: beside the state, one file per D1 name. */
@@ -219,12 +284,8 @@ function databaseFile(name) {
   return join(dirname(resolve(STATE)), file);
 }
 
-function openDatabase(binding) {
-  // Like wrangler, a database's own name is accepted beside a binding, and on
-  // the account it is looked up there when the configuration does not carry it.
-  const onAccount = !LOCAL && (state.d1 ?? []).some((entry) => entry.name === binding);
-  const name = onAccount ? binding : databaseNameFor(binding);
-  if (!LOCAL && !(state.d1 ?? []).some((entry) => entry.name === name)) fail(`Couldn't find DB with name '${name}'`);
+function openDatabase(nameOrBinding) {
+  const name = LOCAL ? databaseNameFor(nameOrBinding) : remoteDatabase(nameOrBinding).name;
   return { name, db: new DatabaseSync(databaseFile(name)) };
 }
 
@@ -431,8 +492,10 @@ if (command === 'r2 bucket dev-url' && positionals[3] === 'get') {
 }
 
 // Lifecycle rules: the real listing prints one `name:` line per rule, then
-// its fields. The double keeps the rules on the bucket record so a second
-// provisioning can find the one the first added.
+// its fields, "(all prefixes)" for a rule without one. The double keeps the
+// rules on the bucket record so a second provisioning can find the one the
+// first added. `add` appends like wrangler's; unlike the API, which the real
+// one then reaches, it refuses a twin outright.
 if (command === 'r2 bucket lifecycle' && positionals[3] === 'list') {
   const bucket = bucketEntry(positionals[4]);
   if (!bucket) fail('The specified bucket does not exist.');
@@ -440,7 +503,9 @@ if (command === 'r2 bucket lifecycle' && positionals[3] === 'list') {
   if (rules.length === 0) done(`Listing lifecycle rules for bucket '${bucket.name}'...\nThere are no lifecycle rules for bucket '${bucket.name}'.`);
   done(
     `Listing lifecycle rules for bucket '${bucket.name}'...\n` +
-      rules.map((rule) => `name:      ${rule.name}\nenabled:   Yes\nprefix:    (all prefixes)\naction:    Expire objects after ${rule.days} days`).join('\n\n'),
+      rules
+        .map((rule) => `name:      ${rule.name}\nenabled:   Yes\nprefix:    ${rule.prefix || '(all prefixes)'}\naction:    Expire objects after ${rule.days} days`)
+        .join('\n\n'),
   );
 }
 
@@ -449,8 +514,42 @@ if (command === 'r2 bucket lifecycle' && positionals[3] === 'add') {
   if (!bucket) fail('The specified bucket does not exist.');
   const name = positionals[5];
   if ((bucket.lifecycle ?? []).some((rule) => rule.name === name)) fail(`A lifecycle rule named '${name}' already exists.`);
-  bucket.lifecycle = [...(bucket.lifecycle ?? []), { name, days: Number(flag('--expire-days')) }];
+  const prefix = positionals[6];
+  bucket.lifecycle = [...(bucket.lifecycle ?? []), { name, days: Number(flag('--expire-days')), ...(prefix ? { prefix } : {}) }];
   done(`✨ Added lifecycle rule '${name}' to bucket '${bucket.name}'.`);
+}
+
+if (command === 'r2 bucket lifecycle' && positionals[3] === 'remove') {
+  const bucket = bucketEntry(positionals[4]);
+  if (!bucket) fail('The specified bucket does not exist.');
+  const name = flag('--name', '--id');
+  if (!(bucket.lifecycle ?? []).some((rule) => rule.name === name)) fail(`Lifecycle rule with ID '${name}' not found in configuration for '${bucket.name}'.`);
+  bucket.lifecycle = bucket.lifecycle.filter((rule) => rule.name !== name);
+  done(`Removing lifecycle rule '${name}' from bucket '${bucket.name}'...\n✨ Removed lifecycle rule '${name}' from bucket '${bucket.name}'.`);
+}
+
+// Lock rules (ADR 0036): listed like the lifecycle rules, the condition read
+// « after N days »; `add` refuses a twin, like the API's validation.
+if (command === 'r2 bucket lock' && positionals[3] === 'list') {
+  const bucket = bucketEntry(positionals[4]);
+  if (!bucket) fail('The specified bucket does not exist.');
+  const rules = bucket.locks ?? [];
+  if (rules.length === 0) done(`Listing lock rules for bucket '${bucket.name}'...\nThere are no lock rules for bucket '${bucket.name}'.`);
+  done(
+    `Listing lock rules for bucket '${bucket.name}'...\n` +
+      rules
+        .map((rule) => `name:       ${rule.name}\nenabled:    Yes\nprefix:     ${rule.prefix || '(all prefixes)'}\ncondition:  after ${rule.days} days`)
+        .join('\n\n'),
+  );
+}
+
+if (command === 'r2 bucket lock' && positionals[3] === 'add') {
+  const bucket = bucketEntry(positionals[4]);
+  if (!bucket) fail('The specified bucket does not exist.');
+  const name = positionals[5];
+  if ((bucket.locks ?? []).some((rule) => rule.name === name)) fail(`A lock rule named '${name}' already exists.`);
+  bucket.locks = [...(bucket.locks ?? []), { name, prefix: positionals[6] ?? '', days: Number(flag('--retention-days')) }];
+  done(`✨ Added lock rule '${name}' to bucket '${bucket.name}'.`);
 }
 
 if (command === 'r2 bucket domain' && positionals[3] === 'list') {
@@ -480,6 +579,10 @@ if (command.startsWith('secret put')) {
   if (!worker) fail(`Could not find Worker "${name}".`);
   if (!stdin.trim()) fail('No value was piped in for the secret.');
   worker.secrets = [...new Set([...(worker.secrets ?? []), secret])];
+  // A secret is part of a version: on a Worker that exists, the real `secret
+  // put` creates a new version and deploys it. The first deployment's deferred
+  // secrets are therefore two versions newer than its upload.
+  release(worker);
   done(`✨ Success! Uploaded secret ${secret}`);
 }
 
@@ -491,10 +594,23 @@ if (positionals[0] === 'delete' && flag('--name')) {
   done(`? Are you sure you want to delete ${name}?\n🤖 Using fallback value in non-interactive context: yes\n✨ Successfully deleted ${name}`);
 }
 
+if (command === 'kv namespace list') {
+  // A JSON array on stdout, with no --json flag: the real command has only
+  // this one shape.
+  done(JSON.stringify((state.kv ?? []).map(({ id, title }) => ({ id, title, supports_url_encoding: true })), null, '  '));
+}
+
+if (command === 'kv namespace delete') {
+  const id = flag('--namespace-id');
+  const index = (state.kv ?? []).findIndex((namespace) => namespace.id === id);
+  if (index === -1) fail(`A request to the Cloudflare API (/accounts/…/storage/kv/namespaces/${id}) failed.\n  namespace not found [code: 10013]`);
+  const [removed] = state.kv.splice(index, 1);
+  done(`Deleting KV namespace id: "${removed.id}".\nDeleted KV namespace id: "${removed.id}".`);
+}
+
 if (command.startsWith('d1 delete')) {
-  const name = positionals[2];
-  const index = (state.d1 ?? []).findIndex((entry) => entry.name === name);
-  if (index === -1) fail(`Couldn't find DB with name '${name}'`);
+  const { name } = remoteDatabase(positionals[2]);
+  const index = state.d1.findIndex((entry) => entry.name === name);
   state.d1.splice(index, 1);
   // The bytes go with the record. Leaving the file would make a database
   // deleted and re-created under the same name come back with its old rows —
@@ -506,12 +622,18 @@ if (command.startsWith('d1 delete')) {
 if (command.startsWith('r2 bucket delete')) {
   const name = positionals[3];
   const wanted = jurisdictionOf();
+  // The real one announces the deletion on stdout before asking, so a refusal
+  // arrives after a line that reads like progress.
+  process.stdout.write(`Deleting bucket ${name}${wanted ? ` (${wanted})` : ''}.\n`);
   const index = (state.r2 ?? []).findIndex((bucket) => bucket.name === name && (bucket.jurisdiction ?? null) === (wanted ?? null));
   if (index === -1) fail('The specified bucket does not exist.');
   // R2 refuses a bucket that still holds objects. The double refuses it too,
   // because that refusal is the one branch of the teardown that has a remedy
   // the operator has to be told about.
-  if ((state.r2[index].objects ?? 0) > 0) fail('The bucket you tried to delete is not empty. [code: 10014]');
+  // The sentence and code R2 gave at certification step 8.
+  if ((state.r2[index].objects ?? 0) > 0) {
+    fail(`The bucket you tried to delete (${state.r2[index].name}) is not empty (account ${state.accounts?.[0]?.id ?? 'account'}). [code: 10008]`);
+  }
   state.r2.splice(index, 1);
   done(`Deleted bucket '${name}'.`);
 }
@@ -520,10 +642,25 @@ if (command.startsWith('versions list')) {
   const name = flag('--name');
   const worker = (state.workers ?? []).find((candidate) => candidate.name === name);
   if (!worker) fail(`Could not find Worker "${name}".`);
-  // Newest first, like the real one. `shopctl deploy` names the SECOND entry as
-  // the rollback target, so a Worker with a single version must report exactly
-  // one — that is the "nothing to roll back to" case of a first deployment.
-  done(JSON.stringify(worker.versions ?? [{ id: 'v1', number: 1 }]));
+  // OLDEST first, the ten most recent: wrangler 4 sorts by `created_on`
+  // ascending and keeps the tail. This double used to answer newest first, and
+  // `shopctl deploy` read its second entry as the previous version — in real,
+  // the second-oldest of the ten, the same stale id in six reports of the
+  // certification's pilot.
+  done(JSON.stringify((worker.versions ?? []).slice(-10)));
+}
+
+if (command.startsWith('deployments status')) {
+  const name = flag('--name');
+  const worker = (state.workers ?? []).find((candidate) => candidate.name === name);
+  if (!worker) fail(`Could not find Worker "${name}".`);
+  if (!worker.active) fail(`The Worker ${name} has no deployments.`);
+  done(JSON.stringify({
+    id: `deployment-${worker.active}`,
+    source: 'api',
+    strategy: 'percentage',
+    versions: [{ version_id: worker.active, percentage: 100 }],
+  }));
 }
 
 if (positionals[0] === 'deploy') {
@@ -543,8 +680,29 @@ if (positionals[0] === 'deploy') {
     worker = { name, secrets: [], versions: [] };
     state.workers = [...(state.workers ?? []), worker];
   }
-  worker.versions = [{ id: `v${(worker.versions?.length ?? 0) + 1}`, number: (worker.versions?.length ?? 0) + 1 }, ...(worker.versions ?? [])];
+  release(worker);
   state.deploys = [...(state.deploys ?? []), name];
+  // The Astro adapter binds SESSION in the BUILT configuration, with no id,
+  // and wrangler provisions it at the first deploy under `<worker>-<binding>`.
+  // Nothing the shop renders names it, which is how a teardown came to forget
+  // it; the double creates it where the real deploy does.
+  const session = `${name}-session`;
+  if (!(state.kv ?? []).some((namespace) => namespace.title === session)) {
+    state.kv = [...(state.kv ?? []), { id: uuid(session).replaceAll('-', ''), title: session }];
+  }
+  // An account nobody has opened Workers & Pages on has no workers.dev
+  // subdomain, and Cloudflare refuses the cron AFTER the upload: the version is
+  // live, the command fails, and the reason is four lines below the first one,
+  // in colour (certification step 8, account B).
+  if (state.workersDevSubdomain === false) {
+    fail(
+      `\u001B[31m✘ \u001B[41;31m[\u001B[41;97mERROR\u001B[41;31m]\u001B[0m \u001B[1mTrigger configuration for "${name}" was only partially updated:\u001B[0m\n\n` +
+        `    Cron schedules:\n` +
+        `      - A request to the Cloudflare API (/accounts/${state.accounts?.[0]?.id ?? 'account'}/workers/scripts/${name}/schedules) failed.\n` +
+        `        - You need a workers.dev subdomain in order to proceed. Please go to the dashboard and open the Workers menu. Opening the Workers landing page for the first time will create a workers.dev subdomain automatically. [code: 10063]\n\n` +
+        `  Successful trigger changes were not rolled back.`,
+    );
+  }
   // The targets, listed as wrangler lists them: the workers.dev URL only while
   // that door is open, and a custom domain BARE, with no scheme. A double that
   // printed a workers.dev URL with that door shut is how `deploy` came to read

@@ -13,6 +13,8 @@ runs:
         # The supported line is declared once, in .nvmrc; `engines` and
         # scripts/check-toolchain.mjs hold CI and every workstation to it.
         node-version-file: .nvmrc
+        # The newest release of that line, not the older one the image cached.
+        check-latest: true
         cache: npm
         cache-dependency-path: |
           package-lock.json
@@ -34,8 +36,11 @@ runs:
           -e 's/__WORKERS_DEV__/true/g' \
           -e 's/__ROUTES__/[]/g' \
           -e 's/__IMAGE_BASE_URL__//g' \
+          -e 's/__CANONICAL_ORIGIN__//g' \
           -e 's/__ACCESS_TEAM_DOMAIN__//g' \
           -e 's/__ACCESS_AUD__//g' \
+          -e 's/__STORE_NAME__/Ma boutique/g' \
+          -e 's/__ENVIRONMENT__//g' \
           -e 's/__DB_NAME__/minshop-check-db/g' \
           -e 's/__DB_ID__/00000000-0000-0000-0000-000000000000/g' \
           -e 's/__BUCKET__/minshop-check-images/g' \

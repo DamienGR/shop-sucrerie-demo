@@ -1,8 +1,12 @@
-import type { Product } from '../products/db';
+import { parseCardSecondImage, parseCardVariants, type ListedProduct } from '../products/cardVariants';
+import { readTags } from '../products/tags';
 import { productImageSources, type ImageDelivery } from '../products/image';
 import { requirePublicId } from '../catalog/serialize';
 import { stockState } from '../products/stock';
 import { formatMoney } from '../../money';
+import { displayPrice } from '../products/displayPrice';
+import { sharedUnitTexts } from '../products/netQuantity';
+import { parsePriceHistory, soldProduct, type SaleContext } from '../products/sale';
 import type { ProductCardModel, StorefrontImage } from './models';
 
 /**
@@ -63,27 +67,99 @@ export interface ProductCardOptions extends StorefrontImageOptions {
    * pass the store's configured currency.
    */
   currency: string;
+  /**
+   * Today in the shop's calendar (ticket #316): the reductions in force. Required
+   * for the same reason as `currency`: a card that forgot it would show the
+   * regular price of a product the checkout sells reduced.
+   */
+  sale: SaleContext;
+}
+
+
+/** A product's storefront URL: its card's `href` and its page's (ticket #84),
+ *  built in one place so the two cannot disagree. */
+export function productHref(slug: string): string {
+  return `/products/${slug}`;
+}
+
+/** The query parameter that opens a product page on one of its variants
+ *  (ticket #278): its `var_` public ID. */
+export const VARIANT_PARAM = 'variant';
+
+/** The page of a product, opened on one of its variants. */
+export function variantHref(slug: string, variantId: string): string {
+  return `${productHref(slug)}?${VARIANT_PARAM}=${encodeURIComponent(variantId)}`;
 }
 
 /**
  * A product row as a card. Throws on a row without a public ID, matching the
  * catalog serializers: that is a deploy-order bug, and failing loudly beats
  * rendering a numeric row ID into a public page.
+ *
+ * The row must come from a listing that read its variants (`ListedProduct`,
+ * features/products/cardVariants.ts): the type is what stops a new listing
+ * from quietly rendering every product as if it had none.
  */
+function secondaryImage(product: ListedProduct, options: StorefrontImageOptions): StorefrontImage | null {
+  const second = parseCardSecondImage(product.card_second_image);
+  return second ? buildStorefrontImage(second.image_key, second.alt ?? product.name, options) : null;
+}
+
 export function buildProductCard(
-  product: Product,
+  product: ListedProduct,
   options: ProductCardOptions,
 ): ProductCardModel {
+  // The prices as sold today (ticket #316): a reduction in force comes off
+  // every one, and the lowest may announce its reference.
+  const sold = soldProduct(
+    product,
+    parseCardVariants(product.card_variants),
+    parsePriceHistory(product.card_price_history),
+    options.sale,
+  );
+  const variants = sold.variants;
+  const hasVariants = variants.length > 0;
+  // The product page's rules, so a card and the page it links to agree: with
+  // variants, the lowest price, "from" when they differ (displayPrice.ts), and
+  // availability from the variants themselves (productDetail.ts).
+  const price = displayPrice(sold.product, variants);
+  // Variant photos are never the LCP image: the card's own image is.
+  const variantImage = { ...options, priority: false };
+
   return {
     id: requirePublicId(product.public_id, product.id, 'product'),
     name: product.name,
-    href: `/products/${product.slug}`,
+    href: productHref(product.slug),
     image: buildStorefrontImage(product.image_key, product.name, options),
+    // The gallery's second photo (ticket #319), resolved like the first but
+    // never the LCP image: a theme shows it on hover, if at all.
+    secondaryImage: secondaryImage(product, variantImage),
     // The store's currency, not the row's: a product row can carry a legacy
     // currency, and the catalog has always displayed one consistent currency.
-    formattedPrice: formatMoney(product.price_cents, options.currency),
+    formattedPrice: formatMoney(price.cents, options.currency),
+    priceVaries: price.varies,
+    compareAtPrice: sold.announcement ? formatMoney(sold.announcement.compareAtCents, options.currency) : null,
+    discountPercent: sold.announcement?.discountPercent ?? null,
+    // The page's rule too (ticket #310): what every variant agrees on, or null.
+    // From the prices as sold: a reduced jar costs less per kilo.
+    ...sharedUnitTexts(sold.product, variants, options.currency),
     // Availability only — never the count. `stockState` is the authoritative
     // classification; re-deriving `stock > 0` here would fork that rule.
-    inStock: stockState(product.stock) !== 'out',
+    inStock: hasVariants
+      ? variants.some((variant) => variant.stock > 0)
+      : stockState(product.stock) !== 'out',
+    variantLabel: hasVariants ? product.variant_label : null,
+    variants: variants.map((variant) => ({
+      label: variant.label,
+      inStock: variant.stock > 0,
+      image: variant.image_key
+        ? buildStorefrontImage(
+            variant.image_key,
+            variant.image_alt ?? `${product.name}, ${variant.label}`,
+            variantImage,
+          )
+        : null,
+    })),
+    tags: readTags(product.tags),
   };
 }

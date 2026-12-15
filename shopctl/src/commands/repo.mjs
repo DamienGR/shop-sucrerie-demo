@@ -12,7 +12,8 @@
  *
  *   1. the repository exists (created PRIVATE if not);
  *   2. the branch is on the remote;
- *   3. `staging` and `production` exist as GitHub Environments;
+ *   3. `staging` and `production` exist as GitHub Environments, and `backup`
+ *      — the nightly backup of production — limited to the default branch;
  *   4. each carries CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, and the
  *      backup key the CI encrypts its archives with (SHOPCTL_BACKUP_KEY).
  *
@@ -24,6 +25,16 @@
  * environment at all — a staging run that could read the production token
  * would make the separation decorative.
  *
+ * `--no-environments` stops after step 2 (ticket #82): a mock-up or a demo shop
+ * that no Cloudflare account carries yet still gets its repository the way
+ * every other shop does — named `shop-<slug>`, private, pushed — and the same
+ * command, re-run once the account is declared, adds the environments.
+ *
+ * On the shared Cloudflare account (ADR 0019), `--fleet <owner/repo>` replaces
+ * steps 3 and 4: no token can be limited to one shop's database, so the shop's
+ * repository gets none, and a variable naming the fleet repository that holds
+ * them (`shopctl fleet repo`) instead.
+ *
  * What it deliberately does NOT do is push protection rules onto an account
  * that cannot have them. On a private repository, required reviewers exist
  * only under GitHub Enterprise; the command attempts them, reports plainly when
@@ -32,10 +43,11 @@
  * up. GitHub Free has no environment secrets on a private repository.
  */
 import { ENVIRONMENTS, environmentAccount } from '../../../scripts/manifest.mjs';
-import { ShopctlError, preconditionError } from '../errors.mjs';
+import { ShopctlError, inputError, preconditionError } from '../errors.mjs';
 import { KEY_ENV, keyId, loadKey } from '../backup/crypto.mjs';
 import { capture } from '../process.mjs';
 import { resolveShop } from '../shop.mjs';
+import { FLEET_VARIABLE, fleetRepositoryName, nearestRegistry, readRegistry } from '../fleet.mjs';
 import {
   assertForgeReady,
   branchOnRemote,
@@ -51,11 +63,14 @@ import {
   repository,
   repositoryNameFor,
   repositoryUrl,
+  repositorySecrets,
+  restrictEnvironment,
   setEnvironmentSecret,
+  setRepositoryVariable,
   userId,
 } from '../forge.mjs';
 
-export const REPO_OPTIONS = { '--shop': 'slug', '--origin': 'url', '--owner': 'compte', '--branch': 'nom', '--reviewer': 'login' };
+export const REPO_OPTIONS = { '--shop': 'slug', '--origin': 'url', '--owner': 'compte', '--branch': 'nom', '--reviewer': 'login', '--fleet': 'dépôt' };
 
 export const repoUsage = `Usage: shopctl repo [options]
 
@@ -68,8 +83,16 @@ export const repoUsage = `Usage: shopctl repo [options]
                       séparée par des virgules.
   --public            Créer le dépôt public. Par défaut : privé.
   --no-push           Ne pas pousser la branche.
+  --no-environments   Créer le dépôt et pousser la branche seulement : ni
+                      environnement ni secret. Pour une boutique qu'aucun compte
+                      Cloudflare ne porte encore ; relancez sans l'option une
+                      fois cloudflare.accountId au manifeste.
   --dry-run           Interroger GitHub et n'écrire nulle part.
   --shop <slug>       Manifeste à utiliser quand l'arbre en contient plusieurs.
+  --fleet <dépôt>     Boutique du compte mutualisé (ADR 0019) : le dépôt de flotte
+                      (propriétaire/dépôt) la déploie et la sauvegarde. Aucun
+                      environnement ni secret Cloudflare n'est posé ici ; la
+                      variable ${FLEET_VARIABLE} nomme la flotte.
   --json              Rapport lisible par une machine.
 
 Crée ou confirme le dépôt, pousse la branche, crée les environnements
@@ -80,6 +103,9 @@ Les secrets viennent de l'environnement, jamais de la ligne de commande :
   CLOUDFLARE_API_TOKEN               utilisé pour les deux environnements
   CLOUDFLARE_API_TOKEN_STAGING       remplace le précédent pour staging
   CLOUDFLARE_API_TOKEN_PRODUCTION    remplace le précédent pour production
+  CLOUDFLARE_API_TOKEN_BACKUP        jeton de la sauvegarde nocturne de la
+                                     production (environnement backup) ; jamais
+                                     remplacé par CLOUDFLARE_API_TOKEN
 
 L'identifiant de compte, lui, vient du manifeste : cloudflare.accountId, et
 cloudflare.productionAccountId quand la production vit sur un autre compte.
@@ -102,6 +128,38 @@ export function tokenFor(env, source = process.env) {
   return null;
 }
 
+/**
+ * The GitHub Environment the nightly backup of production runs in.
+ *
+ * Not `production`: its required reviewers would hold every night's run for an
+ * approval, and its token can deploy. An environment of its own, without
+ * reviewers, limited to the default branch so that no other branch's workflow
+ * can read its secrets, with a token of its own — D1 read and R2 write on the
+ * production account, nothing that deploys (ADR 0005, certification step 9).
+ */
+export const BACKUP_ENVIRONMENT = 'backup';
+
+/**
+ * The backup environment's token: its own variable or nothing.
+ *
+ * Never the shared CLOUDFLARE_API_TOKEN, and never production's: either would
+ * put a token that deploys in an environment that asks nobody's approval —
+ * production's reviewers, bypassed by a nightly job.
+ */
+export function backupTokenFor(source = process.env) {
+  const value = source.CLOUDFLARE_API_TOKEN_BACKUP;
+  if (!value) return null;
+  const deploying = [tokenFor('production', source), tokenFor('staging', source)].filter(Boolean);
+  const same = deploying.find((token) => token.value === value);
+  if (same) {
+    throw inputError(
+      `CLOUDFLARE_API_TOKEN_BACKUP est le jeton de ${same.from}.`,
+      "L'environnement backup ne demande l'approbation de personne : un jeton qui déploie y contournerait les relecteurs de production. Créez sur le compte de production un jeton à part — D1 en lecture, Workers R2 Storage en écriture, Account Settings et Memberships en lecture, User Details en lecture — et rien d'autre.",
+    );
+  }
+  return { value, from: 'CLOUDFLARE_API_TOKEN_BACKUP' };
+}
+
 /** The branch a shop tree is on. */
 function currentBranch(cwd) {
   return capture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd }).stdout.trim();
@@ -112,6 +170,12 @@ export function runRepo(args, reporter) {
     throw new ShopctlError(`repo ne prend pas d'argument positionnel ; reçu « ${args.positionals.join('", "')} ».`, {
       kind: 'usage',
       hint: repoUsage.trim(),
+    });
+  }
+  if (args.values['--no-environments'] === true && args.values['--fleet'] !== undefined) {
+    throw new ShopctlError('--no-environments et --fleet ne vont pas ensemble.', {
+      kind: 'usage',
+      hint: 'Une boutique de la flotte ne reçoit déjà aucun environnement : `shopctl repo --fleet <dépôt>` seul.',
     });
   }
   const dryRun = args.values['--dry-run'] === true;
@@ -131,8 +195,39 @@ export function runRepo(args, reporter) {
       .filter(Boolean),
     visibility: args.values['--public'] === true ? 'public' : 'private',
     push: args.values['--no-push'] !== true,
+    fleet: args.values['--fleet'] === undefined ? null : fleetRepositoryName(args.values['--fleet']),
+    createEnvironments: args.values['--no-environments'] !== true,
   });
   return 0;
+}
+
+/**
+ * The Cloudflare account each environment's secrets name, or the refusal.
+ *
+ * One account per environment, because ADR 0015 puts them on two: the Deploy
+ * workflow reads CLOUDFLARE_ACCOUNT_ID from the environment it runs in, and a
+ * production pointed at the agency's account would be refused by every
+ * command it runs — or, worse, accepted by an agency token.
+ *
+ * Asked BEFORE anything is created (ticket #82): the refusal used to come after
+ * the repository, the push and three environments, and a demo shop with no
+ * account got a repository by hand instead.
+ */
+function environmentAccounts(manifest, env) {
+  const accounts = Object.fromEntries(
+    ENVIRONMENTS.map((name) => [name, environmentAccount(manifest, name).id ?? env.CLOUDFLARE_ACCOUNT_ID ?? null]),
+  );
+  const unknown = ENVIRONMENTS.filter((name) => !accounts[name]);
+  if (unknown.length > 0) {
+    throw preconditionError(
+      `aucun identifiant de compte Cloudflare à poser dans ${unknown.length === ENVIRONMENTS.length ? 'les environnements' : unknown.join(', ')}.`,
+      [
+        'Ajoutez cloudflare.accountId au manifeste de la boutique (et cloudflare.productionAccountId si la production vit sur le compte du client, ADR 0015), ou exportez CLOUDFLARE_ACCOUNT_ID. Sans lui, le workflow Deploy ne saurait pas quel compte viser.',
+        'Une boutique qu\'aucun compte ne porte encore (maquette, démonstration) : `shopctl repo --no-environments` crée le dépôt et pousse la branche, sans environnement. Rien n\'a été créé.',
+      ].join('\n'),
+    );
+  }
+  return accounts;
 }
 
 /**
@@ -160,6 +255,8 @@ export function setupRepository({
   reviewers = [],
   visibility = 'private',
   push = true,
+  fleet = null,
+  createEnvironments = true,
   env = process.env,
   emit = true,
 }) {
@@ -167,6 +264,12 @@ export function setupRepository({
 
   reporter.section('GitHub');
   assertForgeReady({ cwd: root });
+  // Refused before anything is written, like every other bad input. A shop of
+  // the fleet places no token at all, so there is none to judge, and neither
+  // does a repository created without its environments.
+  const placesSecrets = !fleet && createEnvironments;
+  const backupToken = placesSecrets ? backupTokenFor(env) : null;
+  const accounts = placesSecrets ? environmentAccounts(manifest, env) : null;
 
   // Three sources, in decreasing order of how explicit they are: the flag, the
   // remote the tree already has, and the convention. The convention is only
@@ -204,7 +307,7 @@ export function setupRepository({
     createRepository(target.nameWithOwner, {
       cwd: root,
       visibility,
-      description: `Boutique Minshop — ${manifest.client.displayName}`,
+      description: `Boutique SolistaShop — ${manifest.client.displayName}`,
     });
     created = true;
     reporter.ok(`${target.nameWithOwner} créé (${visibility})`);
@@ -234,6 +337,36 @@ export function setupRepository({
     pushBranch(root, head);
     pushed = true;
     reporter.ok(`${head} poussée sur origin`);
+  }
+
+  if (fleet) {
+    const report = fleetMember({ shop, reporter, dryRun, target, url, created, derived, visibility, head, pushed, existing, fleet, env });
+    if (emit) reporter.result(report);
+    if (!json) reporter.section(`Dépôt prêt : https://github.com/${target.nameWithOwner}, déployé par ${fleet}.`);
+    return report;
+  }
+
+  if (!createEnvironments) {
+    reporter.section('Environnements');
+    reporter.todo(
+      `${[...ENVIRONMENTS, BACKUP_ENVIRONMENT].join(', ')} non créés (--no-environments) : aucun secret Cloudflare posé.`,
+      'Une fois la boutique rattachée à un compte (cloudflare.accountId au manifeste), relancez `shopctl repo` sans l\'option : il reprend le dépôt et la branche tels quels, et crée les environnements et leurs secrets.',
+    );
+    const report = {
+      command: 'repo',
+      ok: true,
+      dryRun,
+      shop: manifest.client.slug,
+      repository: { ...target, url, created, derived, visibility },
+      branch: { name: head, pushed },
+      environments: [],
+      secrets: [],
+      missingTokens: [],
+      skipped: ['environments'],
+    };
+    if (emit) reporter.result(report);
+    if (!json) reporter.section(`Dépôt prêt, sans environnements : https://github.com/${target.nameWithOwner}`);
+    return report;
   }
 
   // ── 3. the environments ───────────────────────────────────────────────────
@@ -283,22 +416,25 @@ export function setupRepository({
     }
   }
 
-  // ── 4. the secrets ────────────────────────────────────────────────────────
-  reporter.section('Secrets d\'environnement');
-  // One account per environment, because ADR 0015 puts them on two: the
-  // Deploy workflow reads CLOUDFLARE_ACCOUNT_ID from the environment it runs
-  // in, and a production pointed at the agency's account would be refused by
-  // every command it runs — or, worse, accepted by an agency token.
-  const accounts = Object.fromEntries(
-    ENVIRONMENTS.map((name) => [name, environmentAccount(manifest, name).id ?? env.CLOUDFLARE_ACCOUNT_ID ?? null]),
-  );
-  const unknown = ENVIRONMENTS.filter((name) => !accounts[name]);
-  if (unknown.length > 0) {
-    throw preconditionError(
-      `aucun identifiant de compte Cloudflare à poser dans ${unknown.length === ENVIRONMENTS.length ? 'les environnements' : unknown.join(', ')}.`,
-      'Ajoutez cloudflare.accountId au manifeste de la boutique (et cloudflare.productionAccountId si la production vit sur le compte du client, ADR 0015), ou exportez CLOUDFLARE_ACCOUNT_ID. Sans lui, le workflow Deploy ne saurait pas quel compte viser.',
+  // The nightly backup of production. Created even without its token, so
+  // that the environment a workflow names always exists WITH its branch
+  // policy: GitHub creates a missing environment on first use, open to every
+  // branch, and secrets added to it later would be readable from any of them.
+  const backupBranch = existing?.defaultBranchRef?.name ?? head;
+  const backupAction = existingEnvironments.includes(BACKUP_ENVIRONMENT) ? 'keep' : 'create';
+  if (dryRun) {
+    reporter.todo(`${BACKUP_ENVIRONMENT} — ${backupAction === 'keep' ? 'déjà présent' : 'serait créé'}, limité à la branche ${backupBranch}`);
+  } else {
+    putEnvironment(target.nameWithOwner, BACKUP_ENVIRONMENT, { cwd: root, branchPolicy: true });
+    restrictEnvironment(target.nameWithOwner, BACKUP_ENVIRONMENT, [backupBranch], { cwd: root });
+    reporter.ok(
+      `${BACKUP_ENVIRONMENT} — ${backupAction === 'keep' ? 'déjà présent' : 'créé'}, limité à la branche ${backupBranch}, sans relecteur (sauvegarde nocturne de la production)`,
     );
   }
+  environmentReport.push({ env: BACKUP_ENVIRONMENT, action: backupAction, protected: false, refusal: null, branches: [backupBranch] });
+
+  // ── 4. the secrets ────────────────────────────────────────────────────────
+  reporter.section('Secrets d\'environnement');
 
   // The operator's own key, so that what the CI seals the operator can open:
   // `backup pull` then `restore` on a laptop is the way back from a bad night.
@@ -314,10 +450,21 @@ export function setupRepository({
     );
   }
 
+  // The backup environment reads production, on production's account.
+  accounts[BACKUP_ENVIRONMENT] = accounts.production;
+
   const secretReport = [];
   const missingTokens = [];
-  for (const name of ENVIRONMENTS) {
-    const token = tokenFor(name, env);
+  for (const name of [...ENVIRONMENTS, BACKUP_ENVIRONMENT]) {
+    const token = name === BACKUP_ENVIRONMENT ? backupToken : tokenFor(name, env);
+    if (!token && name === BACKUP_ENVIRONMENT) {
+      // Not a warning: before the launch there is no production to back up.
+      reporter.todo(
+        `${BACKUP_ENVIRONMENT} : aucun jeton (CLOUDFLARE_API_TOKEN_BACKUP) — la production ne sera pas sauvegardée chaque nuit.`,
+        'À poser avant la mise en ligne : un jeton du compte de production, D1 en lecture, Workers R2 Storage en écriture, Account Settings, Memberships et User Details en lecture. Relancez alors `shopctl repo`.',
+      );
+      continue;
+    }
     if (!token) {
       missingTokens.push(name);
       reporter.warn(
@@ -381,4 +528,87 @@ export function setupRepository({
     );
   }
   return report;
+}
+
+/** What a shop's repository must not hold on the shared account. */
+const CLOUDFLARE_SECRETS = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'MONITOR_CLOUDFLARE_API_TOKEN', 'MONITOR_CLOUDFLARE_ACCOUNT_ID'];
+
+/**
+ * The shop's half of ADR 0019: its repository names the fleet that deploys
+ * it, and holds no Cloudflare credential.
+ *
+ * No environment is created: the shop's own Deploy refuses to run once the
+ * variable is set, and an environment nobody deploys from would only be a
+ * place for a token to be put back by habit. A token already there is named
+ * with the command that removes it, not removed: deleting a secret from a
+ * repository is the operator's act, and the fleet must be deploying first.
+ */
+function fleetMember({ shop, reporter, dryRun, target, url, created, derived, visibility, head, pushed, existing, fleet, env }) {
+  const { manifest, root } = shop;
+  const slug = manifest.client.slug;
+  reporter.section('Flotte');
+  if (dryRun) reporter.todo(`variable ${FLEET_VARIABLE} = ${fleet} serait posée`);
+  else {
+    setRepositoryVariable(target.nameWithOwner, FLEET_VARIABLE, fleet, { cwd: root });
+    reporter.ok(`variable ${FLEET_VARIABLE} = ${fleet} posée : les workflows Deploy et Nightly de la boutique laissent le compte à la flotte`);
+  }
+  if (['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_TOKEN_STAGING', 'CLOUDFLARE_API_TOKEN_PRODUCTION', 'CLOUDFLARE_API_TOKEN_BACKUP'].some((name) => env[name])) {
+    reporter.warn('des jetons Cloudflare sont exportés : ignorés, une boutique de la flotte n\'en reçoit aucun.', `Ils se posent dans le dépôt de flotte : \`shopctl fleet repo\` depuis ${fleet}.`);
+  }
+
+  // Leftovers from before the fleet: a shop set up by `shopctl repo` alone.
+  const leftovers = [];
+  if (existing && !dryRun) {
+    const scopes = [[null, repositorySecrets(target.nameWithOwner, { cwd: root })]];
+    for (const name of environments(target.nameWithOwner, { cwd: root })) scopes.push([name, environmentSecrets(target.nameWithOwner, name, { cwd: root })]);
+    for (const [scope, names] of scopes) {
+      for (const name of names.filter((secret) => CLOUDFLARE_SECRETS.includes(secret))) {
+        leftovers.push({ env: scope, name });
+        // Whose credential it is, this command cannot say: the shared
+        // account's, or — a shop migrated onto it, lot 8 — the account the
+        // shop left, still needed by the way back until that one is closed.
+        reporter.warn(
+          `${scope ? `environnement ${scope}` : 'dépôt'} : ${name} est encore posé.`,
+          `Posé avant la flotte, il vise le compte mutualisé, dont un jeton ouvre toutes les boutiques, ou l'ancien compte de la boutique (ADR 0019). Une fois la boutique déployée par la flotte, et son ancien compte fermé s'il en a un : gh secret delete ${name}${scope ? ` --env ${scope}` : ''} --repo ${target.nameWithOwner}`,
+        );
+      }
+    }
+    if (leftovers.length === 0) reporter.ok('aucun secret Cloudflare dans le dépôt de la boutique');
+  }
+
+  // The fleet's registry, when the operator's workspace has one: the fleet's
+  // workflows find the shop there, by its slug, with this repository.
+  const registry = nearestRegistry(root);
+  let registered = null;
+  if (registry) {
+    try {
+      const entry = readRegistry(registry).shops.find((candidate) => candidate.slug === slug);
+      registered = entry?.repository ?? null;
+      if (registered && registered.toLowerCase() === target.nameWithOwner.toLowerCase()) reporter.ok(`${registry} : ${slug} → ${registered}`);
+      else {
+        reporter.todo(
+          `${registry} : ${slug} ${entry ? (registered ? `pointe vers ${registered}` : 'n\'a pas de "repository"') : 'n\'y est pas inscrite'}.`,
+          `Inscrivez-la, committez et poussez le dépôt de flotte : { "slug": "${slug}", "path": "…", "repository": "${target.nameWithOwner}" }.`,
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof ShopctlError)) throw error;
+      reporter.warn(`${registry} est illisible : l'inscription de la boutique n'a pas été vérifiée.`, error.message);
+    }
+  } else {
+    reporter.todo(`aucun fleet.json au-dessus de ${root} : inscrivez la boutique dans celui du dépôt de flotte ${fleet}, avec "repository": "${target.nameWithOwner}".`);
+  }
+
+  return {
+    command: 'repo',
+    ok: true,
+    dryRun,
+    shop: slug,
+    repository: { ...target, url, created, derived, visibility },
+    branch: { name: head, pushed },
+    fleet: { repository: fleet, variable: FLEET_VARIABLE, registered, leftovers },
+    environments: [],
+    secrets: [],
+    missingTokens: [],
+  };
 }

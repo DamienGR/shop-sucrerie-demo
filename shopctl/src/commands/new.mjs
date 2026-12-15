@@ -34,6 +34,7 @@ import {
   resourceNames,
 } from '../../../scripts/manifest.mjs';
 import { setupRepository } from './repo.mjs';
+import { fleetRepositoryName, nearestRegistry, readRegistry } from '../fleet.mjs';
 import { assertForgeReady, defaultOwner, gitProtocol, repositoryNameFor, repositoryUrl } from '../forge.mjs';
 import { RESERVED_THEME_IDS, SHOP_SIGNATURES_DIR, SIGNATURES_DIR, THEMES_DIR, isValidThemeId, normalizeThemeId } from '../../../scripts/themes.mjs';
 import { CORE_ROOT, corePackage } from '../paths.mjs';
@@ -41,7 +42,7 @@ import { EXIT_CODES, ShopctlError, inputError, preconditionError, usageError, ve
 import { capture, run } from '../process.mjs';
 import { describeGateFailure, runShopGates } from '../gates.mjs';
 import { buildManifest, renderManifest } from '../manifest-template.mjs';
-import { COLUMNS } from '../catalog/contract.mjs';
+import { COLUMNS, FIELD_COLUMN_DESCRIPTION } from '../catalog/contract.mjs';
 import { DELIVERY_MAX_WIDTH } from '../catalog/media.mjs';
 import { parseManifestYaml } from '../../../scripts/manifest-yaml.mjs';
 import { CORE_TAG, versionFromTag } from '../version.mjs';
@@ -114,6 +115,7 @@ export const NEW_OPTIONS = {
   '--account': 'value',
   '--reviewer': 'value',
   '--owner': 'value',
+  '--fleet': 'value',
 };
 
 export const newUsage = `Usage: shopctl new <slug> [options]
@@ -136,6 +138,11 @@ export const newUsage = `Usage: shopctl new <slug> [options]
                       (enveloppe la CLI gh)
   --owner <compte>    Compte ou organisation GitHub du dépôt déduit
   --reviewer <login>  Relecteur obligatoire en production, avec --create-repo
+  --fleet <dépôt>     Avec --create-repo, sur le compte mutualisé : le dépôt de
+                      flotte la déploie, aucun secret Cloudflare n'est posé
+  --no-environments   Avec --create-repo, le dépôt seul, sans environnement ni
+                      secret : une boutique qu'aucun compte Cloudflare ne porte
+                      encore (maquette, démonstration)
   --no-install        Ne pas installer les dépendances
   --no-verify         Ne pas exécuter la vérification minimale
   --json              Rapport de création lisible par une machine
@@ -342,6 +349,11 @@ export function runNew(args, reporter) {
   // the clone already does it. Deriving it later would leave a shop whose
   // `origin` was added by a different step than every other shop's.
   const createRepo = args.values['--create-repo'] === true;
+  const fleet = args.values['--fleet'] === undefined ? null : fleetRepositoryName(args.values['--fleet']);
+  if (fleet && !createRepo) throw usageError('--fleet ne vaut qu\'avec --create-repo.', 'Sans dépôt créé, `shopctl repo --fleet <dépôt>` le pose ensuite depuis la boutique.');
+  const createEnvironments = args.values['--no-environments'] !== true;
+  if (!createEnvironments && !createRepo) throw usageError('--no-environments ne vaut qu\'avec --create-repo.', 'Sans dépôt créé, `shopctl repo --no-environments` le crée ensuite depuis la boutique.');
+  if (!createEnvironments && fleet) throw usageError('--no-environments et --fleet ne vont pas ensemble.', 'Une boutique de la flotte ne reçoit déjà aucun environnement.');
   const originUrl = args.values['--origin']
     ? String(args.values['--origin'])
     : createRepo
@@ -379,6 +391,8 @@ export function runNew(args, reporter) {
   if (witnesses.length > 0) throw takenByWitness(slug, witnesses, 'Nothing was created.');
 
   const cwd = process.cwd();
+  const registered = fleetCollisions(manifest, cwd, reporter);
+  if (registered.shops.length > 0) throw takenInFleet(slug, registered);
   // Under --json, stdout belongs to the report and nothing else, so a child's
   // stdout (npm's install log, above all) is pointed at our stderr rather than
   // interleaved into a document a caller is about to parse.
@@ -422,7 +436,10 @@ export function runNew(args, reporter) {
       `Pass --theme <id>. The shop was left in ${target} for inspection.`,
     );
   }
-  cpSync(referenceDir, themeDir, { recursive: true });
+  // Without the reference's gallery sheet (ticket #324): the copy is the
+  // shop's theme, not a theme of the library, and the gallery would present it
+  // under the reference's name.
+  cpSync(referenceDir, themeDir, { recursive: true, filter: (source) => source !== resolve(referenceDir, 'gallery.json') });
   // The copy renders exactly as its reference, so the reference's design
   // signature is the copy's, and the shop's browser gate is green at its first
   // commit. It goes under client/: test/ is the core's, and a shop recording
@@ -462,12 +479,27 @@ export function runNew(args, reporter) {
   writeFileSync(resolve(target, 'theme.config.json'), `${JSON.stringify({ theme }, null, 2)}\n`);
   mkdirSync(resolve(target, 'imports'), { recursive: true });
   writeFileSync(resolve(target, 'imports/README.md'), importsReadme(slug));
-  reporter.ok(`manifeste client/client.yaml, thème src/themes/${theme}/ (copié de ${referenceTheme}), imports/`);
+  // The repository's home page on GitHub (ticket #83), which shows this file
+  // ahead of the core's README.md. Written only by a core that gives it to the
+  // shop: an older tag's ownership map makes it a core file, which its
+  // core-neutrality gate would refuse for naming the shop.
+  const homePage = ownedByShop(target, SHOP_HOME_PAGE);
+  if (homePage) {
+    writeFileSync(
+      resolve(target, SHOP_HOME_PAGE),
+      shopHomePage({ displayName, domain: domainFrom === 'placeholder' ? null : domain, theme, tag }),
+    );
+  }
+  reporter.ok(`manifeste client/client.yaml, thème src/themes/${theme}/ (copié de ${referenceTheme}), imports/${homePage ? `, ${SHOP_HOME_PAGE}` : ''}`);
 
   // The build inputs come from the manifest, never from a hand-edited file:
   // rendering them here is what makes the shop buildable at its first commit.
   run('node', ['scripts/prepare-client.mjs', slug], { cwd: target, stdio: 'ignore' });
-  reporter.ok('wrangler.jsonc rendu depuis le manifeste');
+  // The files the ownership gate renders, now that the tree is a shop: the
+  // shop's .github/dependabot.yml opens no version update (ticket #81). By the
+  // tag's own script; a failure here is the gates' to report, just below.
+  capture('node', ['scripts/check-paths.mjs', '--write'], { cwd: target, allowFailure: true });
+  reporter.ok('wrangler.jsonc rendu depuis le manifeste, fichiers générés rendus pour une boutique');
 
   // Staged before verification, because the gates read the INDEX (`git
   // ls-files`): an untracked manifest is invisible to exactly the checks that
@@ -559,6 +591,8 @@ export function runNew(args, reporter) {
           .split(',')
           .map((entry) => entry.trim())
           .filter(Boolean),
+        fleet,
+        createEnvironments,
         json: reporter.json,
         // `new` emits its own document; a second one on the same stdout would
         // break every caller that pipes it into a parser.
@@ -603,7 +637,7 @@ export function runNew(args, reporter) {
     ...(forgeError !== null
       ? ['npm run shopctl -- repo   # reprend la création du dépôt là où elle a échoué']
       : forge !== null
-      ? []
+      ? (createEnvironments ? [] : ['npm run shopctl -- repo   # une fois le compte déclaré : environnements et secrets'])
       : originUrl
         ? [`npm run shopctl -- repo   # crée le dépôt, les environnements et leurs secrets`, `git push -u origin ${branch}`]
         : ['git remote add origin <url> && npm run shopctl -- repo']),
@@ -720,6 +754,59 @@ export function witnessClaims(gate, slug) {
   return [...new Set(collisions.flatMap(({ files }) => files.filter(isWitnessFile)))];
 }
 
+const NEW_SHOP = '(nouvelle boutique)';
+
+/**
+ * The fleet shops a would-be shop collides with, in the registry found walking
+ * up from `cwd` (ADR 0019).
+ *
+ * On the shared account two shops are told apart by their names alone, so a
+ * slug the registry already lists, or a name a registered shop's manifest
+ * already derives, would put the new shop on the other one's resources. The
+ * slug is asked of the registry itself, because a registered shop need not be
+ * cloned on this machine; the derived names, of every manifest that is. A
+ * registry that cannot be read is said rather than fatal: `fleet verify`
+ * refuses it on its own, and a shop created outside any fleet is the ordinary
+ * case.
+ *
+ * @returns {{ file: string|null, shops: string[] }}
+ */
+export function fleetCollisions(manifest, cwd, reporter) {
+  const file = nearestRegistry(cwd);
+  if (!file) return { file: null, shops: [] };
+  let fleet;
+  try {
+    fleet = readRegistry(file);
+  } catch (error) {
+    if (!(error instanceof ShopctlError)) throw error;
+    reporter.warn(`${file} est illisible : le slug n'a pas été comparé à la flotte.`, error.message);
+    return { file, shops: [] };
+  }
+  const registered = fleet.shops.filter((shop) => shop.slug === manifest.client.slug).map((shop) => shop.slug);
+  // Valid manifests only, as `detectFleetCollisions` asks; `core: null`
+  // because a fleet's shops sit on other core versions than this one, and
+  // their names are theirs whatever the version.
+  const claims = fleet.shops
+    .filter((shop) => shop.isShop)
+    .map((shop) => ({ file: shop.slug, loaded: loadManifest(CLIENT_MANIFEST, { root: shop.root, core: null, checkTheme: false }) }))
+    .filter(({ loaded }) => loaded.errors.length === 0)
+    .map(({ file: slug, loaded }) => ({ file: slug, manifest: loaded.manifest }));
+  const derived = detectFleetCollisions([{ file: NEW_SHOP, manifest }, ...claims])
+    .filter((claim) => claim.files.includes(NEW_SHOP))
+    .flatMap((claim) => claim.files.filter((slug) => slug !== NEW_SHOP));
+  return { file, shops: [...new Set([...registered, ...derived])] };
+}
+
+function takenInFleet(slug, { file, shops }) {
+  return inputError(
+    `« ${slug} » revendique les noms d'une boutique de la flotte : ${shops.join(', ')} (${file}).`,
+    [
+      'Sur le compte mutualisé, deux boutiques ne sont séparées que par leurs noms (ADR 0019) : celle-ci partagerait les ressources de l\'autre.',
+      'Choisissez un autre slug, ou un autre --domain. Rien n\'a été créé.',
+    ].join('\n'),
+  );
+}
+
 function takenByWitness(slug, files, outcome) {
   return inputError(
     `"${slug}" collides with a witness shop this core carries (${files.join(', ')}).`,
@@ -730,6 +817,56 @@ function takenByWitness(slug, files, outcome) {
   );
 }
 
+/** Where GitHub looks first for a repository's home page (ticket #83). */
+export const SHOP_HOME_PAGE = '.github/README.md';
+
+/**
+ * Whether the cloned tag gives `path` to the shop, asked of ITS ownership map
+ * with its own script (ADR 0009: the shop's scripts, never the host's copy). A
+ * tag older than the rule would gate the file as the core's.
+ */
+function ownedByShop(target, path) {
+  const result = capture(
+    'node',
+    ['--input-type=module', '-e', `import { classifyPath } from './scripts/path-ownership.mjs'; console.log(classifyPath(${JSON.stringify(path)})?.owner ?? '');`],
+    { cwd: target, allowFailure: true },
+  );
+  return result.status === 0 && result.stdout.trim() === 'client';
+}
+
+/**
+ * The shop's home page on GitHub (ticket #83).
+ *
+ * GitHub shows `.github/README.md` before the root README.md, which is the
+ * core's documentation and stays so. This one is the shop's from the first
+ * commit, and the core never ships one, so the merchant's presentation —
+ * screenshots, content, launch — can grow here without a conflict at any
+ * upgrade. Links are relative to `.github/`, where GitHub resolves them.
+ *
+ * @param {{ displayName: string, domain: string|null, theme: string, tag: string }} values
+ *        `domain` null while it is the documentation placeholder
+ */
+export function shopHomePage({ displayName, domain, theme, tag }) {
+  return `# ${displayName}
+
+La boutique en ligne ${displayName}, sur SolistaShop (socle ${tag} à sa création).
+
+- **Production** : ${domain ? `https://${domain}` : 'domaine à déclarer dans le manifeste'}
+- **Manifeste** : [\`client/client.yaml\`](../client/client.yaml)
+- **Thème** : [\`src/themes/${theme}/\`](../src/themes/${theme}/)
+- **Catalogue** : [\`imports/\`](../imports/)
+
+Cette page est celle de la boutique : \`shopctl new\` l'a écrite, et le socle ne
+la touche jamais. GitHub l'affiche en page d'accueil du dépôt à la place du
+README du socle. Présentez-y la boutique : captures, contenu, mise en ligne.
+
+La documentation du socle, commune à toutes les boutiques, reste dans
+[\`README.md\`](../README.md), [\`CUSTOMIZING.md\`](../CUSTOMIZING.md) et
+[\`AGENTS.md\`](../AGENTS.md). La version du socle que porte la boutique :
+\`npm run shopctl -- core status\`.
+`;
+}
+
 /** The README `shopctl new` drops in a shop's imports/ directory.
  *  Exported so a gate can check it still names every column of the contract:
  *  a column the merchant's documentation does not mention is a column filled by
@@ -738,8 +875,11 @@ export function importsReadme(slug) {
   // A `|` inside a cell ends the cell, and the separator this contract uses for
   // multi-value columns is exactly that character.
   const cell = (value) => value.replaceAll('|', '\\|');
-  const columns = COLUMNS.map((column) =>
-    `| \`${column.name}\` | ${column.scope === 'product' ? 'produit' : 'unité'} | ${cell(column.description)} |`).join('\n');
+  const columns = [
+    ...COLUMNS.map((column) =>
+      `| \`${column.name}\` | ${column.scope === 'product' ? 'produit' : 'unité'} | ${cell(column.description)} |`),
+    `| \`field.<clé>\` | produit | ${cell(FIELD_COLUMN_DESCRIPTION)} |`,
+  ].join('\n');
   return `# Imports de ${slug}
 
 Les sources du catalogue de cette boutique : le CSV produit et les médias qu'il
@@ -764,6 +904,18 @@ ${columns}
 
 Le séparateur est déduit de la ligne d'en-tête : un tableur français exporte en
 \`;\`, ce qui évite d'avoir à guillemeter chaque prix.
+
+## La fiche technique
+
+Les caractéristiques d'un produit que le thème présente en tableau (dimensions,
+allergènes, cépages…) sont déclarées par le thème, dans
+\`src/themes/<thème>/productFields.ts\`, et remplies dans l'administration, à
+la section « Fiche technique » de chaque produit. Le fichier peut les porter
+aussi : une colonne \`field.<clé>\` par champ, la clé étant celle du thème
+(\`field.dimensions\`). Une colonne que le thème ne déclare pas est refusée, et
+\`shopctl catalog validate\` nomme celles qu'il déclare. Chaque valeur est
+jugée comme dans l'administration : sa longueur, et pas d'image dans un champ
+Markdown.
 
 ## Ce que l'import garantit
 

@@ -27,7 +27,9 @@ Deux filets, du plus fin au plus solide :
 
 Le bookmark pris avant les migrations de chaque mise en production figure dans
 le rapport de `shopctl deploy` (artefact du workflow Deploy). Il est le bon
-point de retour après une migration fautive.
+point de retour après une migration fautive. Pour une boutique du compte
+mutualisé, l'artefact du Deploy du dépôt de flotte n'en garde que le résumé,
+`deploy.summary.json`, que le journal du job imprime aussi : le bookmark y est.
 
 ## 3a. Retour par Time Travel
 
@@ -63,6 +65,80 @@ Si la base a été **supprimée**, `shopctl provision --env production` la
 recrée d'abord (vide, mêmes nom et juridiction), puis la restauration s'y
 applique sans `--overwrite`.
 
+Une archive qui ne porte pas toutes les images que ses lignes nomment (un objet
+perdu ou supprimé à la main avant la sauvegarde, que `backup` signale) est
+refusée tant que `--allow-missing-media` n'est pas ajouté : les lignes
+reviennent, ces images restent cassées.
+
+### Vers un environnement neuf, ou un autre compte
+
+Le coffre ne voyage pas. Les clés des fournisseurs (Stripe, Resend, Turnstile)
+sont chiffrées en base avec la `SECRETS_KEK` du Worker qui les a écrites, et
+ce secret ne quitte jamais son Worker : restaurées ailleurs — un autre
+environnement, un autre compte, un Worker recréé par `destroy` puis
+`provision` —, elles sont présentes et illisibles. `restore` les nomme, et si
+Turnstile est activé, donne la commande qui le désactive : sans elle,
+l'administration refuse toute connexion, et c'est là que les clés se
+ressaisissent. Ensuite, Admin → Réglages : ressaisir chaque clé, réactiver
+Turnstile. D'ici là, le paiement répond en erreur.
+
+Restaurer dans un environnement neuf, c'est aussi le déployer :
+`shopctl deploy --env <env>` (`--yes` en production) pose ses secrets
+internes et lie le Worker à la nouvelle base. Sur un compte où personne n'a
+encore ouvert Workers & Pages, l'ouvrir une fois avant : sans sous-domaine
+workers.dev, Cloudflare refuse le cron après avoir téléversé le Worker (code
+10063), et `deploy` s'arrête avant de poser les secrets internes ; le relancer
+une fois la page ouverte. Les preuves de l'étape 8 de la certification
+(`client/certification/etape-8/` du pilote) donnent le temps réel de chaque
+étape : 29 minutes, du premier `provision` au test de fumée vert.
+
+## 3c. Une boutique qui facture
+
+Une boutique dont le manifeste dit `commerce.invoiceStrategy: invoice`
+([ADR 0036](../../architecture/decisions/0036-facture-numerotee.md)) a remis à
+ses acheteurs des factures et des avoirs numérotés. Un numéro remis ne se
+redonne pas, et un retour en arrière ramène la base à un moment où les
+derniers n'existaient pas encore.
+
+- `shopctl restore` refuse une base qui porte déjà une facture, `--overwrite`
+  ou non : il ne restaure une boutique qui facture que dans une base vierge
+  (supprimée puis recréée par `provision`, ou un environnement neuf). Time
+  Travel n'a pas ce garde-fou ;
+- après `restore`, la boutique relit elle-même son archive : `restore` lui
+  demande (réglage `invoice_floors_pending`) de lister `invoices/` dans son
+  bucket `-files` avant de numéroter, et d'y prendre le dernier numéro de
+  chaque série (`F-AAAA`, `AV-AAAA`) comme plancher ; la série reprend au
+  numéro suivant. Admin → Factures le dit tant que la lecture n'est pas
+  faite : un message qui reste plus de cinq minutes veut dire qu'elle échoue
+  (journal `Invoice floors not read from the archive`), et qu'une commande
+  payée d'ici là n'a pas de facture. Les factures reviennent sans date
+  d'archivage et le cron les réécrit dans le bucket : restaurée dans un autre
+  compte, la boutique y emporte ainsi son archive ;
+- après un retour par **Time Travel**, qui ne passe pas par `restore`, poser
+  la demande à la main, **avant de rouvrir l'encaissement** :
+
+  ```sh
+  npx wrangler d1 execute minshop-<slug>-production-db --remote --command \
+    "INSERT INTO settings (key, value) VALUES ('invoice_floors_pending', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ```
+
+- ce que l'archive ne tient pas se pose à la main. L'archive suit la base de
+  cinq minutes (le cron) : un document émis juste avant l'incident peut n'y
+  être pas, et l'e-mail de confirmation l'a porté ; le relever dans les envois
+  du fournisseur d'e-mails. Restaurée dans un autre compte, la boutique ne
+  voit pas les documents émis par l'ancienne après la sauvegarde : `restore`
+  le rappelle ; les relever dans l'ancien bucket (R2 → bucket `-files` →
+  dossier `invoices/`). Puis poser chaque écart :
+
+  ```sh
+  npx wrangler d1 execute minshop-<slug>-production-db --remote --command \
+    "INSERT INTO invoice_floors (series, seq) VALUES ('F-2027', 123) ON CONFLICT(series) DO UPDATE SET seq = MAX(seq, excluded.seq)"
+  ```
+
+- une commande que la réconciliation réenregistre reçoit une nouvelle facture.
+  Si l'acheteur en tenait déjà une, l'expert-comptable dit laquelle garder ;
+  l'autre s'annule par un remboursement saisi puis annulé, jamais en base.
+
 ## 4. Revenir à la normale
 
 - `shopctl deploy --env production --yes` si la base a été recréée (le Worker
@@ -74,5 +150,9 @@ applique sans `--overwrite`.
 
 - noter le temps réel de retour : c'est la mesure du RTO, et la campagne de
   certification la compare à 60 minutes ;
+- rejouer les effacements RGPD faits depuis la date de l'archive
+  (`shopctl privacy anonymize`, une fois par demande reçue depuis, que le
+  commerçant tient) : une sauvegarde leur est antérieure, et la restauration a
+  rendu les données qu'ils avaient effacées ;
 - si la cause est une migration, elle devient un test (`npm run check:release`
   refuse déjà une migration publiée réécrite ou destructive).

@@ -5,6 +5,11 @@ import {
   type ParsedRuntimeShippingConfig,
 } from '../shipping/settings';
 import { defaultWeightUnit, isWeightUnit, type WeightUnit } from '../shipping/weight';
+import { parseHoldDays } from '../payments/bankTransfer.ts';
+import { parseUmamiSettings, type UmamiSettings } from '../audience/umami.ts';
+import { parseDayRange, parseReturnPolicy, parseSameAs, type DayRange, type ReturnPolicy } from '../seo/merchant.ts';
+import { parseSeller, type SellerIdentity } from '../invoices/seller.ts';
+import { DEFAULT_PREFIXES, isValidPrefix } from '../invoices/number.ts';
 
 /**
  * Runtime settings — the small set of values the setup wizard persists to D1 so
@@ -21,6 +26,7 @@ export type SettingKey =
   | 'payment_methods_disabled' // CSV of payment methods the admin switched off
   | 'cart_enabled' // '0' = cart/checkout off (browse-only catalog); absent = on
   | 'buy_now_enabled' // '0' = hide "Buy now" (cart-only purchase); absent = on
+  | 'order_comment_enabled' // '1' = the buyer may leave a comment before paying (ADR 0028); absent = off
   | 'search_provider' // 'fts' | 'vector' — overrides config/SEARCH_PROVIDER; absent = default
   // Runtime overrides of build-time config toggles ('1'/'0'; absent = inherit config).
   | 'discounts_enabled' // overrides config.discounts.enabled
@@ -31,8 +37,11 @@ export type SettingKey =
   | 'shipping_enabled' // LEGACY: overrides config.shipping.enabled. Only consulted while no shipping_config document exists.
   | 'shipping_config' // the merchant-managed shipping document (JSON; see features/shipping/settings.ts)
   | 'weight_unit' // 'g' | 'kg' | 'oz' | 'lb' — Admin input/display unit; storage is always grams
-  | 'ship_from' // JSON ShipFrom — the store's return address for label purchase (read at label time, not in locals)
+  | 'ship_from' // JSON ShipFrom — the sender on a label (read at label time, not in locals)
   | 'parcel_default' // JSON {length,width,height} — remembered box dimensions for label purchase
+  | 'boxtal_environment' // 'live' = Boxtal production; absent = its sandbox (keys open one or the other, never both)
+  | 'boxtal_offers' // JSON array of the home offer codes the merchant retained (features/shipping/boxtal/offers.ts)
+  | 'boxtal_content' // the nature of contents every parcel declares (content:v1:<code>)
   | 'admin_password_hash' // PBKDF2 hash of the admin password (set at setup). NOT in StoreSettings — read only by the auth layer, never loaded into locals.
   // Integrations configured in the admin dashboard (non-secret halves; the keys
   // live encrypted in the vault — see features/secrets/store.ts).
@@ -40,6 +49,9 @@ export type SettingKey =
   | 'email_provider' // 'resend' | 'cloudflare'; absent = resend
   | 'logo_image_key' // media image_key shown instead of the text store name; absent = text
   | 'home_page' // what / renders: 'page:<id>' | 'product:<id>'; absent = the catalog list
+  | 'home_seo_title' // the catalog home's title for search engines (ticket #216); absent = the store name
+  | 'home_seo_description' // its description; absent = the shell's default sentence
+  | 'featured_product' // id of the product the catalog model puts forward (ticket #164); absent = the newest in stock
   | 'announcement' // storefront announcement bar text; absent/empty = bar hidden
   | 'announcement_href' // optional link for the announcement bar
   | 'email_from' // sender address; absent = build-time default
@@ -48,11 +60,32 @@ export type SettingKey =
   | 'email_notify_to' // owner "new order" alert recipient; absent = store.config.ts notifyTo
   | 'turnstile_enabled' // '1' = bot challenge on (admin login + customer sign-in); absent = off
   | 'turnstile_site_key' // Turnstile public sitekey
-  | 'payment_provider' // 'stripe' | 'lightning' | 'opennode' | 'demo'; absent = stripe
+  | 'payment_provider' // 'stripe' | 'lightning' | 'opennode' | 'bank_transfer' | 'demo'; absent = stripe
   | 'lightning_backend' // 'phoenixd' | 'lnbits'; absent = phoenixd
   | 'lnbits_url' // LNbits node URL (the invoice/read key is in the vault)
   | 'phoenixd_url' // phoenixd node URL (the password is in the vault)
   | 'opennode_api_url' // OpenNode API base override (testnet); absent = live default
+  // The merchant's own account, shown to every buyer who pays by transfer
+  // (ADR 0023). Not secrets: an IBAN is printed on every invoice.
+  | 'bank_transfer_iban' // electronic form, no spaces
+  | 'bank_transfer_bic' // optional
+  | 'bank_transfer_holder' // the account holder's name, as the bank knows it
+  | 'bank_transfer_days' // days the stock stays held; absent = 8
+  // The contact form (ADR 0025): sent by e-mail, never stored.
+  | 'contact_page' // id of the published page the form sits under; absent = no form
+  | 'contact_to' // its recipient; absent = the order alerts' recipient
+  | 'contact_reasons' // the reasons offered, one per line; absent = the catalog's defaults
+  // Audience measurement by Umami (ADR 0034): both or neither; absent = off.
+  | 'umami_script_url' // the tracker's https address
+  | 'umami_website_id' // the website ID Umami gave the shop
+  // What the structured data says of the shop (ticket #279, features/seo/merchant.ts); absent = nothing said.
+  | 'same_as' // its pages on other sites, one https address per line
+  | 'handling_days' // preparation before dispatch, working days, `min,max`
+  | 'return_policy' // `days,customer|free`
+  // The numbered invoice (ADR 0036): who sells, and how the numbers start.
+  | 'invoice_seller' // JSON SellerIdentity (features/invoices/seller.ts); absent = not in service
+  | 'invoice_prefix' // the invoices' prefix; absent = 'F'. Fixed once an invoice exists.
+  | 'credit_note_prefix' // the credit notes' prefix; absent = 'AV'
   | `enc:${string}`; // AES-GCM-encrypted secret (see features/secrets/store.ts), e.g. 'enc:stripe_secret_key'. Never loaded as plaintext into locals.
 
 /** The storefront features that can be flipped at runtime (default on). */
@@ -71,6 +104,9 @@ export interface StoreSettings {
   cartEnabled: boolean;
   /** "Buy now" instant-checkout button shown (default true). Requires cartEnabled. */
   buyNowEnabled: boolean;
+  /** The comment field of the cart, Buy now and /checkout (ADR 0028). Default
+   *  OFF: a core upgrade does not add a field to a shop's checkout unasked. */
+  orderCommentEnabled: boolean;
   /** Search backend chosen at runtime, or null to use the build-time default
    *  (config.search.provider / SEARCH_PROVIDER). */
   searchProvider: 'fts' | 'vector' | null;
@@ -91,6 +127,16 @@ export interface StoreSettings {
   /** What `/` renders: 'page:<id>', 'product:<id>', or null for the catalog
    *  list. Stored as an id so renaming the target cannot break it. */
   homePage: string | null;
+  /** What a search engine shows of `/` while it renders the catalog list
+   *  (ticket #216), or null for the derived title and description. A page or
+   *  product chosen as home page carries its own. */
+  homeSeoTitle: string | null;
+  homeSeoDescription: string | null;
+  /** The product the merchant puts forward on the catalog (ticket #164), or
+   *  null for the automatic choice. An id, like the home page: a renamed
+   *  product keeps it. Resolved at read time — an inactive or deleted one
+   *  falls back, it never errors. */
+  featuredProductId: number | null;
   /** Announcement bar message, or null to hide the bar entirely. The message IS
    *  the on/off switch — an empty value deletes the row, so there is no separate
    *  enabled flag to fall out of sync with it. */
@@ -121,7 +167,7 @@ export interface StoreSettings {
   /** Turnstile public sitekey, or null. (The secret lives in the vault.) */
   turnstileSiteKey: string | null;
   /** Default payment rail (Réglages → Paiements). Default 'stripe'. */
-  paymentProvider: 'stripe' | 'lightning' | 'opennode' | 'demo';
+  paymentProvider: 'stripe' | 'lightning' | 'opennode' | 'bank_transfer' | 'demo';
   /** Self-hosted Lightning node (when provider/rail is lightning). Default 'phoenixd'. */
   lightningBackend: 'phoenixd' | 'lnbits';
   /** Lightning node URLs, or null. (The key/password live in the vault.) */
@@ -129,6 +175,36 @@ export interface StoreSettings {
   phoenixdUrl: string | null;
   /** OpenNode API base override (testnet), or null for the live default. */
   opennodeApiUrl: string | null;
+  /** The merchant's account a transfer is paid into (features/payments/bankTransfer.ts).
+   *  The rail is open while the holder and a valid IBAN are both set. */
+  bankTransferIban: string | null;
+  bankTransferBic: string | null;
+  bankTransferHolder: string | null;
+  /** Days the stock stays held while a transfer travels (1 to 30, default 8). */
+  bankTransferDays: number;
+  /** The page the contact form sits under (features/contact/policy.ts), or null:
+   *  no form. An id, not a slug, like the home page: a renamed page keeps it. */
+  contactPageId: number | null;
+  /** The form's recipient, or null for the order alerts' one. */
+  contactTo: string | null;
+  /** The reasons the merchant wrote, in order, or null for the defaults. */
+  contactReasons: string[] | null;
+  /** Umami's tracker and the shop's website ID (ADR 0034), or null: no
+   *  measurement. Null too when either stored value is missing or invalid, so
+   *  a half-written configuration never loads a script. */
+  umami: UmamiSettings | null;
+  /** The shop's pages on other sites, for `sameAs` (ticket #279). */
+  sameAs: string[];
+  /** Working days between the order and dispatch, or null when never said. */
+  handlingDays: DayRange | null;
+  /** What the shop accepts back, or null when never said. */
+  returnPolicy: ReturnPolicy | null;
+  /** The seller as invoices name it (ADR 0036), or null when never saved.
+   *  Complete or not: `sellerIsComplete` judges it. */
+  invoiceSeller: SellerIdentity | null;
+  /** The invoices' and credit notes' prefixes ('F', 'AV' by default). */
+  invoicePrefix: string;
+  creditNotePrefix: string;
 }
 
 /** One setting value, or null if unset. */
@@ -188,6 +264,7 @@ export function parseStoreSettings(
       .filter(Boolean),
     cartEnabled: map.get('cart_enabled') !== '0',
     buyNowEnabled: map.get('buy_now_enabled') !== '0',
+    orderCommentEnabled: map.get('order_comment_enabled') === '1',
     searchProvider: map.get('search_provider') === 'vector' ? 'vector'
       : map.get('search_provider') === 'fts' ? 'fts'
       : null,
@@ -198,6 +275,9 @@ export function parseStoreSettings(
     emailProvider: map.get('email_provider') === 'cloudflare' ? 'cloudflare' : 'resend',
     logoImageKey: map.get('logo_image_key') ?? null,
     homePage: map.get('home_page') ?? null,
+    homeSeoTitle: map.get('home_seo_title') ?? null,
+    homeSeoDescription: map.get('home_seo_description') ?? null,
+    featuredProductId: positiveId(map.get('featured_product')),
     announcement: map.get('announcement') ?? null,
     announcementHref: map.get('announcement_href') ?? null,
     emailFrom: map.get('email_from') ?? null,
@@ -220,13 +300,48 @@ export function parseStoreSettings(
     paymentProvider:
       map.get('payment_provider') === 'lightning' ? 'lightning'
       : map.get('payment_provider') === 'opennode' ? 'opennode'
+      : map.get('payment_provider') === 'bank_transfer' ? 'bank_transfer'
       : map.get('payment_provider') === 'demo' ? 'demo'
       : 'stripe',
     lightningBackend: map.get('lightning_backend') === 'lnbits' ? 'lnbits' : 'phoenixd',
     lnbitsUrl: map.get('lnbits_url') ?? null,
     phoenixdUrl: map.get('phoenixd_url') ?? null,
     opennodeApiUrl: map.get('opennode_api_url') ?? null,
+    bankTransferIban: map.get('bank_transfer_iban') ?? null,
+    bankTransferBic: map.get('bank_transfer_bic') ?? null,
+    bankTransferHolder: map.get('bank_transfer_holder') ?? null,
+    bankTransferDays: parseHoldDays(map.get('bank_transfer_days')),
+    contactPageId: positiveId(map.get('contact_page')),
+    contactTo: map.get('contact_to') ?? null,
+    contactReasons: lines(map.get('contact_reasons')),
+    umami: parseUmamiSettings(map.get('umami_script_url'), map.get('umami_website_id')),
+    sameAs: parseSameAs(map.get('same_as')),
+    handlingDays: parseDayRange(map.get('handling_days')),
+    returnPolicy: parseReturnPolicy(map.get('return_policy')),
+    invoiceSeller: parseSeller(map.get('invoice_seller')),
+    invoicePrefix: prefix(map.get('invoice_prefix'), DEFAULT_PREFIXES.invoice),
+    creditNotePrefix: prefix(map.get('credit_note_prefix'), DEFAULT_PREFIXES.credit_note),
   };
+}
+
+/** A stored prefix, or the default when absent or not one. */
+function prefix(value: string | undefined, fallback: string): string {
+  return value && isValidPrefix(value) ? value : fallback;
+}
+
+/** A stored row id, or null when absent or not one. */
+function positiveId(value: string | undefined): number | null {
+  const id = Number(value);
+  return value && Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/** A stored list, one entry per line, or null when nothing is left of it. */
+function lines(value: string | undefined): string[] | null {
+  const entries = (value ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return entries.length > 0 ? entries : null;
 }
 
 /**

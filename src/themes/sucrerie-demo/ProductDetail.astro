@@ -3,6 +3,8 @@ import type { ProductDetailModel, ProductPurchaseModel } from '../../features/st
 import ProductCard from './ProductCard.astro';
 import ProductGallery from '../../features/storefront/controls/ProductGallery.astro';
 import ProductPurchaseForm from '../../features/storefront/controls/ProductPurchaseForm.astro';
+import UnitPriceLine from '../../features/storefront/controls/UnitPriceLine.astro';
+import SalePrice from '../../features/storefront/controls/SalePrice.astro';
 import { t } from '../../features/i18n';
 import { candyForName } from './candy';
 
@@ -68,6 +70,8 @@ const paint = `:root{--color-paper:${candy.pale};--candy:${candy.vivid};--candy-
         </p>
         <p class="text-[0.875rem] font-semibold text-muted">TVA incluse</p>
       </div>
+      <SalePrice price={model} variants={purchase.variants} class="mt-2 text-[0.9375rem] font-semibold" />
+      <UnitPriceLine model={model} purchase={purchase} class="mt-1 text-[0.875rem] text-muted" />
 
       {
         model.lowStock && (

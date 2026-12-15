@@ -7,15 +7,31 @@ import { readTermsGate } from '../features/legal/terms';
 import { getProductByPublicId } from '../features/products/db';
 import { listVariants, getExtrasByPublicIds } from '../features/products/variants';
 import { parsePublicId } from '../features/ids/publicId.ts';
-import { lineUnitPriceCents } from '../features/cart/key';
+import { listCustomFields } from '../features/products/customFields';
+import {
+  checkCustomization,
+  customFieldName,
+  customizationText,
+  readCustomValues,
+  type CustomizationEntry,
+} from '../features/products/customization';
+import { chargedUnitPriceCents } from '../features/cart/key';
+import { saleContext } from '../features/products/saleContext';
 import { shippingFor } from '../features/shipping/effective';
 import { shipmentWeightFor } from '../features/shipping/lines';
 import { stripeDestination } from '../features/shipping/destination';
 import { readCart, resolveCart } from '../features/cart/cart';
 import { enabledMethods } from '../features/payments';
 import ProductImage from '../features/products/ProductImage.astro';
+import OrderCommentField from '../features/orders/OrderCommentField.astro';
 import { paymentMethodCopy } from '../features/payments/labels';
 import { t } from '../features/i18n';
+import { DISCOUNT_CODE_FIELD, discountLabel } from '../features/discounts/code';
+import { readAppliedCode } from '../features/discounts/cookie';
+import { checkDiscountCode } from '../features/discounts/db';
+import { discountFieldShown, discountsOn } from '../features/discounts/enabled';
+import DiscountCodeField from '../features/discounts/DiscountCodeField.astro';
+import AgeConfirmation from '../features/legal/AgeConfirmation.astro';
 
 // Express checkout — a single payment-method-picker step (first listed = the
 // store's default). Two sources: "Buy now" (a single product_id [+ variant/extras])
@@ -30,6 +46,7 @@ interface DisplayLine {
   imageKey: string | null;
   unitPriceCents: number;
   qty: number;
+  customization: CustomizationEntry[];
 }
 
 // Buy-now identifiers are prefixed public IDs (prod_/var_/xtra_); numeric row
@@ -62,15 +79,31 @@ if (isBuyNow && productPublicId) {
       : null;
   if (variants.length > 0 && !variant) {
     return Astro.redirect(
-      `/products/${product.slug}?error=${encodeURIComponent(`Please choose a ${product.variant_label || 'option'}.`)}`,
+      `/products/${product.slug}?error=${encodeURIComponent(
+        t('product.error.chooseOption', { option: product.variant_label || t('product.option') }),
+      )}`,
       303,
     );
   }
   const extras = extraPublicIds.length
     ? await getExtrasByPublicIds(env.DB, product.id, extraPublicIds)
     : [];
+  // The personalisation arrives by POST from the product page (the form posts
+  // here when the product has fields, so the buyer's text is never a URL).
+  const fields = await listCustomFields(env.DB, product.id);
+  const custom = checkCustomization(
+    fields,
+    readCustomValues(fields, (name) => (isPost ? form!.get(name) : Astro.url.searchParams.get(name))),
+    extras,
+  );
+  if (!custom.ok) {
+    return Astro.redirect(`/products/${product.slug}?error=${encodeURIComponent(custom.error)}`, 303);
+  }
   if ((variant ? variant.stock : product.stock) <= 0) {
-    return Astro.redirect(`/products/${product.slug}?error=Sold+out`, 303);
+    return Astro.redirect(
+      `/products/${product.slug}?error=${encodeURIComponent(t('checkout.error.soldOut', { produit: product.name }))}`,
+      303,
+    );
   }
   lines = [
     {
@@ -79,8 +112,9 @@ if (isBuyNow && productPublicId) {
         (variant ? ` — ${variant.label}` : '') +
         (extras.length ? ` (${extras.map((e) => e.label).join(', ')})` : ''),
       imageKey: product.image_key,
-      unitPriceCents: lineUnitPriceCents(product.price_cents, variant, extras),
+      unitPriceCents: chargedUnitPriceCents(product, variant, extras, saleContext(Astro.locals.settings).today),
       qty: 1,
+      customization: custom.entries,
     },
   ];
   weightLines = [{ product, variant, qty: 1 }];
@@ -89,8 +123,9 @@ if (isBuyNow && productPublicId) {
   for (const e of extras) {
     if (e.public_id) carry.push({ name: 'extra', value: e.public_id });
   }
+  for (const [id, value] of Object.entries(custom.values)) carry.push({ name: customFieldName(id), value });
 } else {
-  const { lines: cartLines } = await resolveCart(env.DB, readCart(Astro.cookies));
+  const { lines: cartLines } = await resolveCart(env.DB, readCart(Astro.cookies), saleContext(Astro.locals.settings).today);
   if (cartLines.length === 0) return Astro.redirect('/cart', 303);
   // Stock can drop between adding to the cart and checking out. Bounce to the cart
   // rather than rendering a total the shopper can't actually buy: this page has no
@@ -116,12 +151,34 @@ if (isBuyNow && productPublicId) {
     imageKey: l.product.image_key,
     unitPriceCents: l.unitPriceCents,
     qty: l.qty,
+    customization: l.customization,
   }));
   weightLines = cartLines.map((l) => ({ product: l.product, variant: l.variant, qty: l.qty }));
   carry = [{ name: 'source', value: 'cart' }];
 }
 
 const totalCents = lines.reduce((s, l) => s + l.unitPriceCents * l.qty, 0);
+
+// The discount code (ADR 0033): the one the buyer applied in the cart, or the
+// one typed here, which « Appliquer » posts back to this page to show what it
+// takes off. Judged again by /api/checkout when the button is pressed.
+const codeTaken = discountsOn(Astro.locals.settings);
+const typedCode =
+  codeTaken && form?.has(DISCOUNT_CODE_FIELD)
+    ? String(form.get(DISCOUNT_CODE_FIELD) ?? '')
+    : codeTaken
+      ? readAppliedCode(Astro.cookies)
+      : '';
+const codeOn = await discountFieldShown(env.DB, Astro.locals.settings, typedCode);
+const codeJudged = typedCode
+  ? await checkDiscountCode(env.DB, typedCode, {
+      subtotalCents: totalCents,
+      currency: getConfig().currency,
+      timeZone: Astro.locals.settings?.timeZone ?? getConfig().timeZone,
+    })
+  : null;
+const discount = codeJudged?.ok ? codeJudged.discount : null;
+const codeError = codeJudged && !codeJudged.ok ? codeJudged.message : null;
 
 // Only the actually-usable rails, default first. None → no checkout (cart-style).
 const methods = Astro.locals.settings ? enabledMethods(Astro.locals.settings) : [];
@@ -143,7 +200,7 @@ const terms = await readTermsGate(env.DB, getConfig().legal);
 const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMethodCopy(m) }));
 ---
 
-<Layout title={t('checkout.title')} description={t('checkout.express.metaDescription')}>
+<Layout title={t('checkout.title')} description={t('checkout.express.metaDescription')} alcoholBanner>
   <div class="mx-auto max-w-md">
     <p class="text-xs uppercase tracking-[0.25em] text-muted">{t('checkout.express.eyebrow')}</p>
     <h1 class="mt-2 mb-6 font-serif text-3xl tracking-tight sm:text-4xl">{heading}</h1>
@@ -161,6 +218,9 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
             />
             <div class="min-w-0 flex-1">
               <p class="truncate text-sm font-medium">{l.name}</p>
+              {l.customization.map((entry) => (
+                <p class="break-words text-xs text-muted">{customizationText(entry)}</p>
+              ))}
               <p class="text-xs text-muted">{t('checkout.express.quantity', { count: l.qty })}</p>
             </div>
             <span class="tabular-nums">{formatPrice(l.unitPriceCents * l.qty)}</span>
@@ -169,9 +229,17 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
       }
     </ul>
 
+    {
+      discount && (
+        <div class="mt-4 flex items-center justify-between text-sm" data-discount-line>
+          <span class="text-muted">{discountLabel(discount.code)}</span>
+          <span class="tabular-nums">{t('discount.amount', { montant: formatPrice(discount.amountCents) })}</span>
+        </div>
+      )
+    }
     <div class="mt-4 flex items-center justify-between">
       <span class="text-xs uppercase tracking-widest text-muted">{t('checkout.express.total')}</span>
-      <span class="text-lg tabular-nums">{formatPrice(totalCents)}</span>
+      <span class="text-lg tabular-nums">{formatPrice(totalCents - (discount?.amountCents ?? 0))}</span>
     </div>
 
     {/* One form, one terms checkbox, one submit per enabled method (first = the
@@ -203,6 +271,19 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
       {destination.hiddenOnly && (
         <input type="hidden" name="country" value={destination.countries[0]} />
       )}
+      {/* The discount code, posted with the payment button; « Appliquer »
+          posts the same form back here, the buyer's choices with it. */}
+      {codeOn && (
+        <div class="mb-2">
+          <DiscountCodeField value={typedCode} applyAction="/express" error={codeError} />
+        </div>
+      )}
+      {/* The buyer's comment (ADR 0028), posted with the payment button. */}
+      {Astro.locals.settings?.orderCommentEnabled && (
+        <div class="mb-2">
+          <OrderCommentField />
+        </div>
+      )}
       {
         terms.required && (
           <label class="mb-2 flex items-start gap-2 text-left text-xs normal-case tracking-normal text-muted">
@@ -215,7 +296,7 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
             />
             <span>
               {t('terms.accept')}{' '}
-              <a href={terms.href} class="underline hover:text-brand">
+              <a href={terms.href} class="underline hover:text-accent">
                 {t('terms.linkLabel')}
               </a>{' '}
               ({t('terms.version', { version: terms.version })}).
@@ -223,6 +304,7 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
           </label>
         )
       }
+      <AgeConfirmation class="mb-2" />
       {
         methodRows.map(({ m, primary, copy }) => (
           <button
@@ -252,7 +334,7 @@ const methodRows = methods.map((m, i) => ({ m, primary: i === 0, copy: paymentMe
     </form>
     <a
       href={backHref}
-      class="mt-6 inline-block text-xs uppercase tracking-widest text-faint hover:text-brand"
+      class="mt-6 inline-block text-xs uppercase tracking-widest text-faint hover:text-accent"
     >
       &larr; {t('checkout.express.back')}
     </a>

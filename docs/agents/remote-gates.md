@@ -19,10 +19,15 @@ from an argument: `BASE_URL`, and behind a private preview
   which a service token would open, fails it. It also posts unsigned and
   forged events to every webhook (Access lets them through on a bypass, the
   Worker must refuse them), and checks that no page asks for a card number.
-  `-- --limiteurs` adds the rate limiters last, tripped to a 429 each. Search
-  and checkout are held by Cloudflare's limiter, permissive by design (per
-  location, cached per machine), so they are flooded fifty at a time up to
-  twenty times their limit; the admin login is held by the shop's exact
+  A shop with no payment method yet — a production before Stripe, its demo
+  checkout switched off by `provision` — has no express page: the cart says
+  the order is unavailable and `/express` redirects back, which the check
+  accepts and names, to be re-run once Stripe is configured.
+  `-- --limiteurs` adds the rate limiters last, tripped to a 429 each. Search,
+  checkout and the contact form are held by Cloudflare's limiter, permissive
+  by design (per location, cached per machine), so they are flooded fifty at a
+  time up to twenty times their limit — the contact form on a page that does
+  not exist, so nothing is sent; the admin login is held by the shop's exact
   counter (`features/auth/loginThrottle.ts`), so it must refuse the sixth
   guess at the latest, with a Retry-After longer than the edge's minute. It
   costs the operator's own IP a minute of checkout and a quarter of an hour
@@ -70,14 +75,30 @@ ASYNCHRONOUSLY on purpose: the stand-ins answer from the parent, and a
 `spawnSync` would deadlock the Worker on them.
 
 `.github/workflows/nightly.yml` strings them together every night (plan
-§7.3): everywhere, `npm run verify` on a clean D1 and `npm audit`; in a shop
+§7.3): everywhere, `npm audit` and `npm run verify` on a clean D1 — the
+suite every night in the core, on Mondays and on demand in a shop, whose
+Verify passes it on each commit of `main` (ticket #181,
+`scripts/ci-context.mjs`); in a shop
 repository, against staging, backup, `restore --local`, the remote gates,
-`shopctl monitor`, Stripe and e-mail — and `shopctl monitor --env production`,
-the one production read, with a repository-level analytics-read token
-(`MONITOR_CLOUDFLARE_API_TOKEN`) rather than through the `production`
-environment, whose reviewers would hold every night. A check whose credential
-is absent is skipped with a warning, never passed silently.
+`shopctl monitor`, Stripe and e-mail — and two production reads, neither
+through the `production` environment, whose reviewers would hold every night:
+`shopctl monitor --env production` with a repository-level analytics-read
+token (`MONITOR_CLOUDFLARE_API_TOKEN`), and `shopctl backup --env production
+--upload` then `backup verify` in the `backup` environment, limited to the
+default branch, with a token that reads D1 and writes R2 (ADR 0005's RPO once
+staging is gone) — twice a day, the second schedule running that job alone.
+Once staging is destroyed at the launch, the repository
+variable `STAGING_RETIRED` turns the staging half off, with a notice; and the
+staging half runs only for a DECLARED staging — the manifest's `stagingDomain`,
+or the repository variable `STAGING_URL` — so a shop built straight on its
+production gets a notice instead of a red job. So does a shop not deployed
+yet (ticket #80): no staging declared, and the two production jobs warn that
+their token is absent, so its night is green until the first deploy turns the
+checks on, with no workflow to disable and re-enable. `shopctl certify` reads the
+production jobs' outcome, steps included, and so do their names: renaming one
+is a change to `certify.test.mjs` too. A check
+whose credential is absent is skipped with a warning, never passed silently.
 `test/scripts/nightly.test.mjs` pins what makes it safe: staging only but for
-that read, shopctl
+those reads, shopctl
 rather than raw wrangler, `pipefail` under every `tee`, no expression
 substituted into a script, and the archive never uploaded as an artifact.

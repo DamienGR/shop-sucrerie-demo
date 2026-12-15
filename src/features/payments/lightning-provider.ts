@@ -6,6 +6,7 @@ import type {
   WebhookResult,
 } from './provider';
 import type { ShippingAddress } from '../orders/db';
+import type { DeliveryMethod } from '../shipping/calculator';
 import type { LightningBackend } from './lightning/backend';
 import { getBtcRate, fiatCentsToSats } from './lightning/rate';
 import {
@@ -14,6 +15,8 @@ import {
   pendingToPaidOrder,
 } from './lightning/pending';
 import { getConfig } from '../../config';
+import { t } from '../i18n';
+import { readStoreName } from '../settings/storeName';
 
 export interface MintLightningOrderInput {
   origin: string;
@@ -22,10 +25,14 @@ export interface MintLightningOrderInput {
   accessToken?: string | null;
   currency: string;
   subtotalCents: number;
+  /** A discount code's amount (ADR 0033), off the items; never the delivery. */
+  discountCents?: number;
   shippingCents?: number;
   shippingLabel?: string | null;
+  /** The chosen rate's instructions for the buyer (ticket #237). */
+  shippingInstructions?: string | null;
   shippingWeightGrams?: number | null;
-  deliveryMethod?: 'pickup' | 'shipping' | null;
+  deliveryMethod?: DeliveryMethod | null;
   /** Pre-serialized JSON cart snapshot: [{ id, q, n, p }]. */
   itemsJson?: string | null;
   email?: string | null;
@@ -48,15 +55,22 @@ export async function mintLightningOrder(
   const cfg = getConfig();
   const ln = cfg.payments.lightning;
   const shippingCents = input.shippingCents ?? 0;
-  const totalCents = input.subtotalCents + shippingCents;
+  const discountCents = Math.min(input.discountCents ?? 0, input.subtotalCents);
+  const totalCents = input.subtotalCents - discountCents + shippingCents;
 
-  const fiatPerBtc = await getBtcRate(input.currency, ln.rateUrl);
+  const [fiatPerBtc, storeName] = await Promise.all([
+    getBtcRate(input.currency, ln.rateUrl),
+    readStoreName(db),
+  ]);
   const amountSat = fiatCentsToSats(totalCents, fiatPerBtc, input.currency);
   const expirySeconds = ln.invoiceExpiryMinutes * 60;
 
   const invoice = await backend.createInvoice({
     amountSat,
-    description: `${cfg.storeName} — order ${input.publicId.slice(0, 8)}`,
+    description: t('payment.invoice.description', {
+      boutique: storeName,
+      reference: input.publicId.slice(0, 8),
+    }),
     externalId: input.publicId,
     expirySeconds,
     // Per-provider path so Lightning settlements route to the Lightning verifier
@@ -75,8 +89,10 @@ export async function mintLightningOrder(
     currency: input.currency,
     email: input.email ?? null,
     itemsJson: input.itemsJson ?? null,
+    discountCents,
     shippingCents,
     shippingLabel: input.shippingLabel ?? null,
+    shippingInstructions: input.shippingInstructions ?? null,
     shippingWeightGrams: input.shippingWeightGrams ?? null,
     deliveryMethod: input.deliveryMethod ?? null,
     shipAddressJson: input.shippingAddress ? JSON.stringify(input.shippingAddress) : null,
@@ -119,7 +135,9 @@ export function createLightningProvider(
         accessToken: params.accessToken ?? null,
         currency,
         subtotalCents,
+        discountCents: params.discount?.amountCents ?? 0,
         itemsJson: params.orderItemsJson ?? null,
+        email: params.customerEmail ?? null,
         reservationId: params.metadata?.reservation_id ?? null,
       });
       return {

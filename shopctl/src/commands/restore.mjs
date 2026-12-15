@@ -43,14 +43,15 @@ import { join, resolve } from 'node:path';
 import { applyMigrations, listBuckets, listDatabases, expectedAccount, resolveAccount, whoami } from '../cloudflare.mjs';
 import { ShopctlError, inputError, preconditionError, verificationError } from '../errors.mjs';
 import { requireEnvironment } from '../shop.mjs';
-import { renderEnvironmentConfig } from './provision.mjs';
+import { PROVISIONED_SETTINGS, renderEnvironmentConfig } from './provision.mjs';
 import { resourceNames } from '../../../scripts/manifest.mjs';
 import { restoreScript, tableDigest } from '../backup/dump.mjs';
 import { classifyTables, generatedColumns, orderTables, seededTables } from '../backup/schema.mjs';
-import { applyScript, countRows, putObject, readSchema, readTables } from '../backup/store.mjs';
-import { DATA_FILE, authenticatedHeader, readArchive } from '../backup/archive.mjs';
+import { applyScript, countRows, putObject, query, readSchema, readTables } from '../backup/store.mjs';
+import { DATA_FILE, authenticatedHeader, objectContext, readArchive } from '../backup/archive.mjs';
 import { keyId, keyMatches, loadKey, open } from '../backup/crypto.mjs';
 import { backupContext } from './backup.mjs';
+import { guardOwner } from '../owner.mjs';
 
 const LOCAL_DATABASE_ID = '00000000-0000-4000-8000-00000000c0de';
 
@@ -205,6 +206,9 @@ export function runRestore(args, reporter) {
       );
     }
     const databaseId = database.uuid ?? database.database_id;
+    // A restore with --overwrite replaces what is there: on a shared account
+    // (ADR 0019) the database of this name has to be proven this shop's first.
+    guardOwner({ database: names.database, databaseId, root, manifest, env, reporter });
     renderEnvironmentConfig({ root, manifest, env, databaseId });
     reporter.ok(`${names.database} (${databaseId}) — wrangler.jsonc rendu`);
   }
@@ -243,6 +247,28 @@ export function runRestore(args, reporter) {
     : new Set();
   const targetOrder = orderTables(tables).order;
   const counts = countRows(targetOrder, { cwd: root, remote });
+  // `provision` writes rows of its own into a production nobody has installed
+  // yet — the demo checkout, switched off. Like the migrations' seeds they are
+  // the tooling's, not the shop's: a production provisioned five minutes ago
+  // is an empty one, which is what the restore drill and the corrupted-base
+  // runbook restore into. The restore replaces them with the archive's.
+  if (counts.settings > 0) {
+    const [[row]] = query(
+      [`SELECT COUNT(*) AS n FROM settings WHERE key NOT IN (${PROVISIONED_SETTINGS.map((key) => `'${key}'`).join(', ')})`],
+      { cwd: root, remote, what: 'les réglages de la cible' },
+    );
+    counts.settings = Number(row?.n ?? 0);
+  }
+  // An issued invoice is never written over, --overwrite or not (ADR 0036):
+  // the archive is older than the target, and a restore over it would give the
+  // next order the number of an invoice its buyer already holds. Migration
+  // 0068's triggers would stop the script halfway; this stops it before.
+  if ((counts.invoices ?? 0) > 0) {
+    throw preconditionError(
+      `${names.database} porte ${counts.invoices} facture(s) ou avoir(s) émis : une restauration les effacerait.`,
+      'Une facture émise ne s\'efface pas et son numéro ne se rouvre pas (ADR 0036). Restaurez dans une base vierge, jamais par-dessus celle-ci.',
+    );
+  }
   const occupied = Object.entries(counts).filter(([name, count]) => count > 0 && !seeded.has(name));
   if (occupied.length > 0 && args.values['--overwrite'] !== true) {
     throw preconditionError(
@@ -258,12 +284,58 @@ export function runRestore(args, reporter) {
   // Computed by the TARGET's schema, not the archive's: what a restore may not
   // write is what this database refuses to be told, whatever the source said.
   const generated = Object.fromEntries(order.map((name) => [name, [...generatedColumns(targetSql.get(name) ?? '')]]));
-  const statements = restoreScript({ order, tables: dump, generated });
+  // A shop that issues invoices (ADR 0036) gets them back undated in its
+  // archive, and asked to read that archive before it numbers again: its
+  // Worker copies each document into its own files bucket (a copy already
+  // there stays as it is), and sets the floors the documents issued since this
+  // backup call for (features/invoices/floors.ts). Into another account — the
+  // way out of the shared one — that is how the archive travels: the PDFs
+  // redraw from the rows, byte for byte.
+  const invoicing = (dump.invoices?.rows?.length ?? 0) > 0 || manifest.commerce?.invoiceStrategy === 'invoice';
+  const statements = [
+    ...restoreScript({ order, tables: undatedInvoices(dump), generated }),
+    ...(invoicing ? [FLOORS_REQUEST] : []),
+  ];
 
+  // The archive names the buckets of the environment it was TAKEN in; the
+  // bytes go back by binding, into the target's own. Written to the source's
+  // names, a staging archive restored into a production lands in staging's
+  // bucket on the same account, and fails on another account, where that
+  // bucket does not exist — the restore of certification step 8, onto B.
+  const targetBuckets = { BUCKET: names.images, FILES: names.files };
   const storedMedia = (archive.r2?.buckets ?? []).flatMap((bucket) =>
-    bucket.inventory.filter((object) => object.file).map((object) => ({ ...object, bucket: bucket.name, binding: bucket.binding })),
+    bucket.inventory.filter((object) => object.file).map((object) => ({
+      ...object,
+      source: bucket.name,
+      bucket: targetBuckets[bucket.binding] ?? null,
+      binding: bucket.binding,
+    })),
   );
+  const unbound = [...new Set(storedMedia.filter((object) => !object.bucket).map((object) => object.binding))];
+  if (unbound.length > 0) {
+    throw preconditionError(
+      `l'archive porte des objets d'un binding que cet arbre ne connaît pas : ${unbound.join(', ')}.`,
+      'Restaurez depuis un arbre au moins aussi récent que l\'archive. Aucune donnée n\'a été écrite.',
+    );
+  }
   const uncarried = (archive.r2?.buckets ?? []).flatMap((bucket) => bucket.inventory.filter((object) => !object.file).map((object) => object.key));
+
+  // Every byte this restore will write is on disk before the first row is: an
+  // archive taken with --upload leaves in the backups bucket's pool the objects
+  // the pool already had, and a restore that found that out after the rows
+  // were in would leave a database whose images point at nothing.
+  const notOnDisk = storedMedia.filter((object) => !existsSync(join(entry.path, object.file)));
+  if (notOnDisk.length > 0) {
+    const inPool = notOnDisk.every((object) => object.pool);
+    throw (inPool ? preconditionError : verificationError)(
+      inPool
+        ? `${notOnDisk.length} objet(s) de ${archive.id} sont restés dans le pool du bucket de sauvegarde.`
+        : `${notOnDisk.length} objet(s) de ${archive.id} manquent à l'archive : ${notOnDisk.slice(0, 3).map((object) => object.key).join(', ')}${notOnDisk.length > 3 ? '…' : ''}.`,
+      inPool
+        ? `Rapatriez-les : shopctl backup pull ${archive.id} --env ${archive.env}. Rien n'a été écrit.`
+        : 'Cette copie est incomplète ; rapatriez-la de nouveau avec shopctl backup pull. Rien n\'a été écrit.',
+    );
+  }
 
   if (dryRun) {
     reporter.section('Simulation');
@@ -296,11 +368,12 @@ export function runRestore(args, reporter) {
   reporter.ok(`${statements.length} instruction(s) appliquées`);
 
   for (const object of storedMedia) {
-    const bytes = open({ iv: object.cipher.iv, tag: object.cipher.tag, ciphertext: readFileSync(join(entry.path, object.file)) }, key, `${archive.id}:${object.bucket}:${object.key}`);
+    // Sealed under the SOURCE bucket's name: it is what the backup authenticated.
+    const bytes = open({ iv: object.cipher.iv, tag: object.cipher.tag, ciphertext: readFileSync(join(entry.path, object.file)) }, key, objectContext(archive, object.source, object.key));
     // A local bucket has no jurisdiction; wrangler would refuse the flag there.
     putObject(object.key, bytes, { cwd: root, bucket: object.bucket, remote, jurisdiction: remote ? jurisdiction : [] });
   }
-  if (storedMedia.length > 0) reporter.ok(`${storedMedia.length} objet(s) reversés dans R2`);
+  if (storedMedia.length > 0) reporter.ok(`${storedMedia.length} objet(s) reversés dans ${[...new Set(storedMedia.map((object) => object.bucket))].join(', ')}`);
   if (uncarried.length > 0) reporter.warn(`${uncarried.length} objet(s) manquent toujours.`, 'Les pages qui les affichent resteront cassées ; l\'inventaire du manifeste les nomme.');
 
   // ── The comparison, which is the point ────────────────────────────────────
@@ -317,11 +390,31 @@ export function runRestore(args, reporter) {
   const differences = [];
   for (const table of archive.tables) {
     const held = after[table.name] ?? { columns: [], rows: [] };
-    const found = tableDigest({ name: table.name, columns: table.columns, rows: held.rows });
-    if (found !== table.digest || held.rows.length !== table.rows) {
-      differences.push({ table: table.name, expected: { rows: table.rows, digest: table.digest }, found: { rows: held.rows.length, digest: found } });
+    // The two writes the restore adds on purpose (above) are left out of both
+    // sides; everything else is held to the archive's own digest.
+    const adjusted = ADJUSTED_TABLES.has(table.name);
+    const rows = adjusted ? comparableRows(table.name, held.rows) : held.rows;
+    const expected = adjusted
+      ? tableDigest({ name: table.name, columns: table.columns, rows: comparableRows(table.name, dump[table.name]?.rows ?? []) })
+      : table.digest;
+    const expectedRows = adjusted ? comparableRows(table.name, dump[table.name]?.rows ?? []).length : table.rows;
+    const found = tableDigest({ name: table.name, columns: table.columns, rows });
+    if (found !== expected || rows.length !== expectedRows) {
+      differences.push({ table: table.name, expected: { rows: expectedRows, digest: expected }, found: { rows: rows.length, digest: found } });
     }
   }
+
+  // The vault does not travel. Provider keys are sealed in `settings` under the
+  // SECRETS_KEK of the Worker that wrote them, and that secret never leaves
+  // its Worker: restored anywhere else, every key is stored and unreadable.
+  // Turnstile is the one that locks the door — enabled with a secret the
+  // Worker cannot open, the admin login fails closed (the security gate wants
+  // exactly that), and the admin is where the keys are re-entered.
+  // Back where it was taken, the keys open only if that Worker still holds the
+  // KEK — not after a destroy then provision — so that case is reported as
+  // unknown rather than readable.
+  const vault = vaultState(dump.settings?.rows ?? []);
+  const elsewhere = local || account?.id !== archive.account?.id || env !== archive.env;
 
   reporter.result({
     command: 'restore',
@@ -337,6 +430,7 @@ export function runRestore(args, reporter) {
     uncarried,
     tables: archive.tables.map((table) => ({ name: table.name, rows: table.rows })),
     differences,
+    vault: { keys: vault.keys, turnstile: vault.turnstile, readable: vault.keys.length > 0 && elsewhere ? false : null },
   });
 
   if (differences.length > 0) {
@@ -350,6 +444,40 @@ export function runRestore(args, reporter) {
   }
 
   reporter.ok(`${archive.tables.length} table(s) identiques à l'archive, empreinte pour empreinte`);
+
+  // Said for an environment someone will serve. A local restore is the
+  // nightly's proof on a runner thrown away after it; the report carries the
+  // vault there too, without telling a runner to re-enter keys.
+  if (vault.keys.length > 0 && elsewhere && remote) {
+    reporter.section('Coffre');
+    reporter.warn(
+      `${vault.keys.length} clé(s) du coffre ne s'ouvrent pas ici : ${vault.keys.join(', ')}.`,
+      `Elles sont chiffrées avec la SECRETS_KEK du Worker de ${archive.env}${archive.account?.name ? ` sur ${archive.account.name}` : ''}, qui ne quitte jamais son Worker. Ressaisissez-les dans Admin → Réglages : d'ici là, la boutique les croit posées, et ce qui en dépend (paiement, e-mails, anti-robots) répond en erreur.`,
+    );
+    if (vault.turnstile) {
+      reporter.warn(
+        'Turnstile est activé avec une clé secrète illisible : la connexion à l\'administration sera refusée.',
+        `Désactivez-le avant de vous connecter : CLOUDFLARE_ACCOUNT_ID=${account.id} npx wrangler d1 execute ${names.database} --remote --command "DELETE FROM settings WHERE key = 'turnstile_enabled'". Ressaisissez ensuite ses clés dans Admin → Réglages → Protection anti-robots, et réactivez-le.`,
+      );
+    }
+  }
+  // The invoices the archive holds stop at the night it was taken; those
+  // issued since are in the buyers' hands and in the files bucket of the
+  // environment that issued them (ADR 0036). The Worker reads that bucket
+  // before it numbers again, which is why it must be the one they are in.
+  if (invoicing) {
+    const series = invoiceSeriesEnds(dump.invoices?.rows ?? []);
+    reporter.section('Factures');
+    reporter.ok(
+      `${series.length > 0 ? `la base restaurée s'arrête à ${series.map((end) => end.number).join(', ')} ; ` : ''}la boutique relira ${names.files}/invoices/ avant de numéroter, et reprendra chaque série après son dernier numéro`,
+    );
+    if (remote && elsewhere) {
+      reporter.warn(
+        `Les documents émis par ${archive.env}${archive.account?.name ? ` sur ${archive.account.name}` : ''} après cette sauvegarde ne sont pas dans ${names.files}.`,
+        'Leur caisse fermée avant la sauvegarde, il n\'y en a aucun ; sinon, relevez le dernier numéro de chaque série dans l\'ancien bucket et posez-le avant de rouvrir la caisse (docs/operations/runbooks/base-corrompue.md, 3c).',
+      );
+    }
+  }
   if (!args.values['--json']) {
     if (local) {
       reporter.section(`${manifest.client.slug} restauré en local depuis ${archive.id}.`);
@@ -360,4 +488,61 @@ export function runRestore(args, reporter) {
     }
   }
   return 0;
+}
+
+/** The setting that asks the Worker to read its invoices' archive (features/invoices/floors.ts). */
+export const FLOORS_PENDING_KEY = 'invoice_floors_pending';
+
+/** The statement that writes it. */
+const FLOORS_REQUEST = `INSERT INTO settings (key, value) VALUES ('${FLOORS_PENDING_KEY}', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`;
+
+/** The tables the restore writes otherwise than the archive says, on purpose. */
+const ADJUSTED_TABLES = new Set(['invoices', 'settings']);
+
+/**
+ * The archive's tables with every invoice undated (`archived_at` empty), so
+ * the Worker that serves the restored database copies each document into its
+ * own bucket. Migration 0068 lets `archived_at` be written once, from empty:
+ * this is the one moment a row can be given it back.
+ */
+export function undatedInvoices(tables) {
+  const invoices = tables.invoices;
+  if (!invoices?.rows?.length || !invoices.columns?.includes('archived_at')) return tables;
+  return { ...tables, invoices: { ...invoices, rows: invoices.rows.map((row) => ({ ...row, archived_at: null })) } };
+}
+
+/** A table's rows as the comparison reads them: without the restore's own two writes. */
+export function comparableRows(name, rows) {
+  if (name === 'invoices') return rows.map((row) => ({ ...row, archived_at: null }));
+  if (name === 'settings') return rows.filter((row) => row.key !== FLOORS_PENDING_KEY);
+  return rows;
+}
+
+/**
+ * The last document of each series an archive's `invoices` rows hold, in the
+ * order of the series: what a restored database will number after.
+ */
+export function invoiceSeriesEnds(rows) {
+  const ends = new Map();
+  for (const row of rows) {
+    const seq = Number(row.seq);
+    if (typeof row.series !== 'string' || !Number.isInteger(seq)) continue;
+    const known = ends.get(row.series);
+    if (!known || seq > known.seq) ends.set(row.series, { series: row.series, seq, number: String(row.number) });
+  }
+  return [...ends.values()].sort((a, b) => a.series.localeCompare(b.series));
+}
+
+/**
+ * The provider keys a restored `settings` table carries, read off its rows
+ * without opening them — the same reading as the Worker's `configuredSecrets`:
+ * an `enc:<name>` row with a value is a key the shop believes it has.
+ */
+export function vaultState(rows) {
+  const keys = rows
+    .filter((row) => typeof row.key === 'string' && row.key.startsWith('enc:') && row.value)
+    .map((row) => row.key.slice('enc:'.length))
+    .sort();
+  const turnstile = rows.some((row) => row.key === 'turnstile_enabled' && row.value === '1') && keys.includes('turnstile_secret_key');
+  return { keys, turnstile };
 }

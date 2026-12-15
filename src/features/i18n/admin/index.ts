@@ -3,14 +3,20 @@ import { categories } from './categories.ts';
 import { common } from './common.ts';
 import { customers } from './customers.ts';
 import { dashboard } from './dashboard.ts';
+import { discounts } from './discounts.ts';
+import { guide } from './guide.ts';
+import { invoices } from './invoices.ts';
 import { media } from './media.ts';
+import { mobile } from './mobile.ts';
 import { navigation } from './navigation.ts';
 import { orders } from './orders.ts';
 import { pages } from './pages.ts';
 import { products } from './products.ts';
+import { seo } from './seo.ts';
 import { settings } from './settings.ts';
 import { shell } from './shell.ts';
 import { shipping } from './shipping.ts';
+import { themeTexts } from './themeTexts.ts';
 
 /**
  * Every string the Admin renders, in French (ADR 0018, which replaces 0011).
@@ -33,12 +39,18 @@ export const ADMIN_FRAGMENTS = {
   products,
   categories,
   media,
+  mobile,
   orders,
+  invoices,
   customers,
+  discounts,
   pages,
   navigation,
   shipping,
+  themeTexts,
+  seo,
   settings,
+  guide,
 } as const;
 
 export const frAdmin = {
@@ -49,10 +61,16 @@ export const frAdmin = {
   ...products,
   ...categories,
   ...media,
+  ...mobile,
   ...orders,
+  ...invoices,
   ...customers,
+  ...discounts,
   ...pages,
   ...navigation,
   ...shipping,
+  ...themeTexts,
+  ...seo,
   ...settings,
+  ...guide,
 };

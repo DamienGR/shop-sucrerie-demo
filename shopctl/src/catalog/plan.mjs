@@ -27,11 +27,57 @@
  * deactivated, because `order_items.variant_id` points at it and history is not
  * the catalogue's to rewrite.
  */
-import { integer, integerOrNull, newPublicId, productIdBySku, text, textOrNull } from './sql.mjs';
+import { integer, integerOrNull, newPublicId, productIdBySku, realOrNull, text, textOrNull } from './sql.mjs';
 
 /** Fields compared to decide whether a product row needs an UPDATE at all. */
-const PRODUCT_FIELDS = ['name', 'slug', 'description', 'price_cents', 'stock', 'active', 'variant_label', 'weight_grams', 'requires_shipping'];
-const VARIANT_FIELDS = ['label', 'price_cents', 'stock', 'weight_grams', 'position', 'active'];
+const PRODUCT_FIELDS = ['name', 'slug', 'description', 'price_cents', 'stock', 'active', 'variant_label', 'weight_grams', 'requires_shipping', 'tags', 'seo_title', 'seo_description', 'net_quantity', 'net_unit'];
+/** The fields a catalogue may leave out (contract.mjs): absent, a product
+ *  carries them as undefined, and the plan neither compares nor writes them. */
+const OPTIONAL_PRODUCT_FIELDS = ['tags', 'seo_title', 'seo_description', 'net_quantity', 'net_unit'];
+const VARIANT_FIELDS = ['label', 'price_cents', 'stock', 'weight_grams', 'position', 'active', 'net_quantity', 'net_unit'];
+/** A variant's, on the same terms (ticket #310). */
+const OPTIONAL_VARIANT_FIELDS = ['net_quantity', 'net_unit'];
+
+/** An optional field's SQL literal: the net quantity is a number. */
+function optionalLiteral(field, value) {
+  return field === 'net_quantity' ? realOrNull(value ?? null) : textOrNull(value ?? null);
+}
+
+/**
+ * The technical sheet as stored (ticket #309): the twin of `readStoredFields()`
+ * and `serializeStoredFields()` in src/features/productFields/fields.ts,
+ * pinned in test/scripts/catalog.test.mjs. One spelling per content — keys
+ * sorted, empties dropped, NULL for none — or a sheet saved in the admin and
+ * imported unchanged would read as a change on every run.
+ */
+export function readFields(stored) {
+  if (!stored) return new Map();
+  let parsed;
+  try {
+    parsed = JSON.parse(stored);
+  } catch {
+    return new Map();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
+  return new Map(Object.entries(parsed).filter(([, value]) => typeof value === 'string' && value !== ''));
+}
+
+export function serializeFields(values) {
+  const entries = [...values].filter(([, value]) => value !== '').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return entries.length > 0 ? JSON.stringify(Object.fromEntries(entries)) : null;
+}
+
+/** The sheet a product should end with: the store's, each column of the file
+ *  over it — a value set, null removed — and the keys the file has no column
+ *  for left as they are. */
+function mergedFields(stored, fromFile) {
+  const values = readFields(stored);
+  for (const [key, value] of Object.entries(fromFile)) {
+    if (value === null) values.delete(key);
+    else values.set(key, value);
+  }
+  return serializeFields(values);
+}
 
 function refusal(subject, message, hint = null) {
   return { subject, message, hint };
@@ -83,6 +129,13 @@ export function planImport(desired, store, options) {
   const variantsBySku = index(store.variants, 'sku');
   const categoriesBySlug = index(store.categories, 'slug');
   const mediaByKey = index(store.media, 'image_key');
+  // A photo that « Optimiser » made lighter in Médias (ticket #255, migration
+  // 0063) lives under a new key and keeps, in `source_key`, the one this file
+  // derives from its bytes. Resolving through it keeps a re-import a no-op:
+  // without it the import would send the heavy original again and rebuild the
+  // gallery, clearing the photo of every variant that pointed at it.
+  const mediaBySource = index(store.media, 'source_key');
+  const storedKey = (key) => (mediaByKey.has(key) ? key : (mediaBySource.get(key)?.[0]?.image_key ?? key));
   const variantsByProduct = new Map();
   for (const variant of store.variants) {
     const bucket = variantsByProduct.get(variant.product_id) ?? [];
@@ -110,7 +163,7 @@ export function planImport(desired, store, options) {
   const reusedMedia = new Set();
   for (const product of desired) {
     for (const media of product.media) {
-      if (mediaByKey.has(media.key)) {
+      if (mediaByKey.has(media.key) || mediaBySource.has(media.key)) {
         if (!reusedMedia.has(media.key)) {
           reusedMedia.add(media.key);
           summary.mediaReused += 1;
@@ -123,12 +176,16 @@ export function planImport(desired, store, options) {
       // The object is written before the row, matching uploadMedia(): a row
       // pointing at a missing object shows a broken image everywhere it is used,
       // where an object with no row is an orphan nobody sees.
-      uploads.push({ key: media.key, path: media.absolutePath, mime_type: media.mime_type, size_bytes: media.size_bytes });
+      // `bytes` is the photo without its metadata (ticket #291): what is sent,
+      // under the key of the file as it was received.
+      uploads.push({ key: media.key, path: media.absolutePath, bytes: media.bytes, mime_type: media.mime_type, size_bytes: media.size_bytes });
       statements.push(
-        `INSERT INTO media (image_key, original_name, mime_type, size_bytes, width, height, public_id)\n` +
+        // 'clean': what is sent has no metadata left (migration 0069), so
+        // Médias never reads it again to look for a place.
+        `INSERT INTO media (image_key, original_name, mime_type, size_bytes, width, height, public_id, metadata)\n` +
           `  SELECT ${text(media.key)}, ${text(media.original_name)}, ${text(media.mime_type)}, ${integer(media.size_bytes)}, ` +
-          `${integerOrNull(media.dimensions?.width ?? null)}, ${integerOrNull(media.dimensions?.height ?? null)}, ${newPublicId('med')}\n` +
-          `   WHERE NOT EXISTS (SELECT 1 FROM media WHERE image_key = ${text(media.key)});`,
+          `${integerOrNull(media.dimensions?.width ?? null)}, ${integerOrNull(media.dimensions?.height ?? null)}, ${newPublicId('med')}, 'clean'\n` +
+          `   WHERE NOT EXISTS (SELECT 1 FROM media WHERE image_key = ${text(media.key)} OR source_key = ${text(media.key)});`,
       );
     }
   }
@@ -150,9 +207,14 @@ export function planImport(desired, store, options) {
     plannedCategories.add(slug);
     summary.categoriesCreated += 1;
     changes.push({ kind: 'category.create', subject: slug });
+    // A created category is top-level, and joins that family by the rule of
+    // the admin (nextPositionSql() in src/features/categories/db.ts, ticket
+    // #228): last if the merchant has ranged it, at its alphabetical place (0)
+    // if not. Several land in the order the file first names them.
     statements.push(
-      `INSERT INTO categories (name, slug, public_id)\n` +
-        `  SELECT ${text(titleFromSlug(slug))}, ${text(slug)}, ${newPublicId('cat')}\n` +
+      `INSERT INTO categories (name, slug, public_id, updated_at, position)\n` +
+        `  SELECT ${text(titleFromSlug(slug))}, ${text(slug)}, ${newPublicId('cat')}, datetime('now'),\n` +
+        `         (SELECT CASE WHEN MAX(position) > 0 THEN MAX(position) + 1 ELSE 0 END FROM categories WHERE parent_id IS NULL)\n` +
         `   WHERE NOT EXISTS (SELECT 1 FROM categories WHERE slug = ${text(slug)});`,
     );
   }
@@ -235,13 +297,35 @@ export function planImport(desired, store, options) {
       summary.productsCreated += 1;
       productChanges.push({ kind: 'product.create', subject: product.sku, detail: product.name });
       productStatements.push(
-        `INSERT INTO products (name, slug, sku, description, price_cents, currency, stock, active, variant_label, weight_grams, requires_shipping, public_id)\n` +
+        `INSERT INTO products (name, slug, sku, description, price_cents, currency, stock, active, variant_label, weight_grams, requires_shipping, tags, seo_title, seo_description, fields, net_quantity, net_unit, public_id, updated_at)\n` +
           `  VALUES (${text(product.name)}, ${text(product.slug)}, ${text(product.sku)}, ${textOrNull(product.description)}, ` +
           `${integer(product.price_cents)}, ${text(currency.toLowerCase())}, ${integer(product.stock)}, ${integer(product.active)}, ` +
-          `${textOrNull(product.variant_label)}, ${integerOrNull(product.weight_grams)}, ${integer(product.requires_shipping)}, ${newPublicId('prod')});`,
+          `${textOrNull(product.variant_label)}, ${integerOrNull(product.weight_grams)}, ${integer(product.requires_shipping)}, ` +
+          `${textOrNull(product.tags ?? null)}, ${textOrNull(product.seo_title ?? null)}, ${textOrNull(product.seo_description ?? null)}, ` +
+          `${textOrNull(product.fields ? mergedFields(null, product.fields) : null)}, ` +
+          `${realOrNull(product.net_quantity ?? null)}, ${textOrNull(product.net_unit ?? null)}, ` +
+          `${newPublicId('prod')}, datetime('now'));`,
+        firstProductPrice(product.sku),
       );
     } else {
-      const differing = PRODUCT_FIELDS.filter((field) => !sameValue(existing[field], product[field]));
+      // A catalogue without a `tags` column says nothing about tags, nor one
+      // without `seo_title` about that title (contract.mjs): they are neither
+      // compared nor written, so the admin's stay.
+      const said = (field) => !(OPTIONAL_PRODUCT_FIELDS.includes(field) && product[field] === undefined);
+      const differing = PRODUCT_FIELDS.filter((field) => said(field) && !sameValue(existing[field], product[field]));
+      const optionalSets = OPTIONAL_PRODUCT_FIELDS.filter(said)
+        .map((field) => `, ${field} = ${optionalLiteral(field, product[field])}`)
+        .join('');
+      // The sheet, merged column by column over what the store holds; compared
+      // in its stored spelling, so an unchanged sheet writes nothing.
+      let fieldsSet = '';
+      if (product.fields !== undefined) {
+        const merged = mergedFields(existing.fields, product.fields);
+        if (merged !== serializeFields(readFields(existing.fields))) {
+          differing.push('fields');
+          fieldsSet = `, fields = ${textOrNull(merged)}`;
+        }
+      }
       // An adopted row has no reference yet, so it needs the UPDATE even when
       // every other field already matches.
       if (differing.length > 0 || existing.sku !== product.sku) {
@@ -251,7 +335,8 @@ export function planImport(desired, store, options) {
           `UPDATE products SET name = ${text(product.name)}, slug = ${text(product.slug)}, sku = ${text(product.sku)}, ` +
             `description = ${textOrNull(product.description)}, price_cents = ${integer(product.price_cents)}, ` +
             `stock = ${integer(product.stock)}, active = ${integer(product.active)}, variant_label = ${textOrNull(product.variant_label)}, ` +
-            `weight_grams = ${integerOrNull(product.weight_grams)}, requires_shipping = ${integer(product.requires_shipping)}\n` +
+            `weight_grams = ${integerOrNull(product.weight_grams)}, requires_shipping = ${integer(product.requires_shipping)}` +
+            `${optionalSets}${fieldsSet}\n` +
             ` WHERE id = ${integer(existing.id)};`,
         );
       }
@@ -268,21 +353,33 @@ export function planImport(desired, store, options) {
         summary.variantsCreated += 1;
         productChanges.push({ kind: 'variant.create', subject: variant.sku, detail: variant.label });
         productStatements.push(
-          `INSERT INTO product_variants (product_id, label, price_cents, stock, sku, position, active, weight_grams, public_id)\n` +
+          `INSERT INTO product_variants (product_id, label, price_cents, stock, sku, position, active, weight_grams, net_quantity, net_unit, public_id)\n` +
             `  SELECT ${productId}, ${text(variant.label)}, ${integer(variant.price_cents)}, ${integer(variant.stock)}, ${text(variant.sku)}, ` +
-            `${integer(variant.position)}, 1, ${integerOrNull(variant.weight_grams)}, ${newPublicId('var')}\n` +
+            `${integer(variant.position)}, 1, ${integerOrNull(variant.weight_grams)}, ` +
+            `${realOrNull(variant.net_quantity ?? null)}, ${textOrNull(variant.net_unit ?? null)}, ${newPublicId('var')}\n` +
             `   WHERE NOT EXISTS (SELECT 1 FROM product_variants WHERE sku = ${text(variant.sku)});`,
+          // A new row under a product moves its sitemap date (migration 0067,
+          // ticket #277), and starts its price history (migration 0075, ticket
+          // #316): an INSERT is the writer's to say, an UPDATE or a DELETE the
+          // triggers'.
+          touchProduct(productId),
+          firstVariantPrice(variant.sku),
         );
         continue;
       }
-      const differing = VARIANT_FIELDS.filter((field) => !sameValue(current[field], wanted[field]));
+      // Without the net quantity columns a variant says nothing of its pair.
+      const saidVariant = (field) => !(OPTIONAL_VARIANT_FIELDS.includes(field) && variant[field] === undefined);
+      const differing = VARIANT_FIELDS.filter((field) => saidVariant(field) && !sameValue(current[field], wanted[field]));
       if (differing.length === 0) continue;
       summary.variantsUpdated += 1;
       productChanges.push({ kind: 'variant.update', subject: variant.sku, detail: differing.join(', ') });
+      const variantSets = OPTIONAL_VARIANT_FIELDS.filter(saidVariant)
+        .map((field) => `, ${field} = ${optionalLiteral(field, variant[field])}`)
+        .join('');
       productStatements.push(
         `UPDATE product_variants SET label = ${text(variant.label)}, price_cents = ${integer(variant.price_cents)}, ` +
           `stock = ${integer(variant.stock)}, position = ${integer(variant.position)}, active = 1, ` +
-          `weight_grams = ${integerOrNull(variant.weight_grams)}\n WHERE id = ${integer(current.id)};`,
+          `weight_grams = ${integerOrNull(variant.weight_grams)}${variantSets}\n WHERE id = ${integer(current.id)};`,
       );
     }
     for (const variant of leaving) {
@@ -310,15 +407,17 @@ export function planImport(desired, store, options) {
           `INSERT INTO product_categories (product_id, category_id)\n` +
             `  SELECT ${productId}, (SELECT id FROM categories WHERE slug = ${text(slug)})\n` +
             `   WHERE EXISTS (SELECT 1 FROM categories WHERE slug = ${text(slug)});`,
+          `UPDATE categories SET updated_at = datetime('now') WHERE slug = ${text(slug)};`,
         );
       }
+      productStatements.push(touchProduct(productId));
     }
 
     // ── Gallery ─────────────────────────────────────────────────────────────
     const currentImages = (existing ? (imagesByProduct.get(existing.id) ?? []) : [])
       .slice()
       .sort((a, b) => a.position - b.position || a.id - b.id);
-    const wantedKeys = product.media.map((media) => media.key);
+    const wantedKeys = product.media.map((media) => storedKey(media.key));
     const galleryMatches =
       currentImages.length === wantedKeys.length && currentImages.every((image, position) => image.image_key === wantedKeys[position]);
     if (!galleryMatches) {
@@ -330,6 +429,7 @@ export function planImport(desired, store, options) {
             `  VALUES (${productId}, ${text(key)}, ${integer(position)}, ${newPublicId('pimg')});`,
         );
       }
+      productStatements.push(touchProduct(productId));
       // A variant may point at a gallery row (0018). Rebuilding the gallery
       // gives it new row ids, so any variant still holding an old one is left
       // pointing at nothing; clear those rather than leaving a dangling id.
@@ -381,6 +481,33 @@ function sameValue(current, wanted) {
   const right = wanted === undefined ? null : wanted;
   if (left === null || right === null) return left === right;
   return String(left) === String(right);
+}
+
+/** The statement that moves a product's sitemap date (ticket #277), for the
+ *  rows this plan INSERTS under it: migration 0067's triggers see only
+ *  updates and deletes. `productId` is already SQL (an integer, or the
+ *  subquery that finds a product the same run creates). */
+function touchProduct(productId) {
+  return `UPDATE products SET updated_at = datetime('now') WHERE id = ${productId};`;
+}
+
+/** The first price of a product just inserted (migration 0075, ticket #316).
+ *  Once: a row that already has its history keeps it. */
+function firstProductPrice(sku) {
+  return (
+    `INSERT INTO price_history (product_id, variant_id, price_cents)\n` +
+    `  SELECT p.id, NULL, p.price_cents FROM products p WHERE p.sku = ${text(sku)}\n` +
+    `   AND NOT EXISTS (SELECT 1 FROM price_history h WHERE h.product_id = p.id AND h.variant_id IS NULL);`
+  );
+}
+
+/** The same for a variant; one the INSERT skipped already has its history. */
+function firstVariantPrice(sku) {
+  return (
+    `INSERT INTO price_history (product_id, variant_id, price_cents)\n` +
+    `  SELECT v.product_id, v.id, v.price_cents FROM product_variants v WHERE v.sku = ${text(sku)}\n` +
+    `   AND NOT EXISTS (SELECT 1 FROM price_history h WHERE h.variant_id = v.id);`
+  );
 }
 
 /** A display name for a category the file only names by slug. Deliberately

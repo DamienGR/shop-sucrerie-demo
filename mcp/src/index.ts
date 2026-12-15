@@ -122,6 +122,8 @@ function orderDto(o: Order) {
     amount_total_cents: o.amount_total_cents,
     shipping_cents: o.shipping_cents,
     shipping_label: o.shipping_label,
+    shipping_instructions: o.shipping_instructions,
+    delivery_method: o.delivery_method,
     discount_cents: o.discount_cents,
     tax_cents: o.tax_cents,
     currency: o.currency,
@@ -280,6 +282,10 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
             .min(1),
           method: z.string().optional().describe('One of payment_methods; omit for the default'),
           discount_code: z.string().optional(),
+          confirm_age: z
+            .boolean()
+            .optional()
+            .describe('The buyer certifies being 18 or over: required by a shop that sells alcohol'),
           ship_to: z.record(z.string(), z.string()).optional().describe('Required for physical goods'),
         },
       },
@@ -439,6 +445,17 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
           // until a weight-priced rate exists.
           weight_grams: null,
           requires_shipping: 1,
+          // Tags are the merchant's, read by the theme (ADR 0026); set in Admin.
+          tags: null,
+          // Empty: the storefront derives the title and description (ticket #216).
+          seo_title: null,
+          seo_description: null,
+          // The theme's technical sheet (ADR 0038): its fields are the theme's,
+          // filled in Admin or by the catalogue, not by an agent. The net
+          // quantity (ticket #310) too: it needs a unit the merchant chose.
+          fields: null,
+          net_quantity: null,
+          net_unit: null,
         };
         const rowId = await createProduct(db, input);
         const created = await getProduct(db, rowId);
@@ -480,6 +497,12 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
           // column, so omitting these would silently clear them.
           weight_grams: cur.weight_grams,
           requires_shipping: cur.requires_shipping,
+          tags: cur.tags,
+          seo_title: cur.seo_title,
+          seo_description: cur.seo_description,
+          fields: cur.fields,
+          net_quantity: cur.net_quantity,
+          net_unit: cur.net_unit,
         };
         await updateProduct(db, cur.id, input);
         return result({ id: requirePublicId(cur.public_id, cur.id, 'product'), slug: cur.slug });
@@ -491,7 +514,9 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
       {
         description:
           'Mark an order fulfilled (shipped) by its ord_… public ID (legacy public IDs are ' +
-          'also accepted), with optional carrier + tracking number.',
+          'also accepted), with optional carrier + tracking number. A pickup order ' +
+          '(delivery_method "pickup") is not shipped: it is marked ready for pickup, and ' +
+          'carrier and tracking number are ignored. No e-mail is sent to the buyer.',
         inputSchema: {
           id: z.string().min(1).describe('ord_… public ID (or legacy public ID)'),
           carrier: z.string().optional(),
@@ -504,6 +529,12 @@ export class StoreMcp extends McpAgent<Env, Record<string, never>, SessionProps>
         if (!publicId) return result(`Invalid order id ${id} — expected an ord_… public ID.`);
         const order = await getOrderByPublicId(db, publicId);
         if (!order) return result(`No order with id ${id}.`);
+        // A pickup is made ready to collect, never shipped (ticket #238): the
+        // same recorded state, no carrier, no tracking, and said as such.
+        if (order.delivery_method === 'pickup') {
+          await fulfillOrder(db, order.id, null, null);
+          return result({ ready_for_pickup: publicId, reference: orderReference(publicId) });
+        }
         await fulfillOrder(db, order.id, carrier ?? null, tracking_number ?? null);
         return result({ fulfilled: publicId, reference: orderReference(publicId) });
       },

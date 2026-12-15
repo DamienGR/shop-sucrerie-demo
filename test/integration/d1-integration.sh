@@ -77,7 +77,7 @@ report_port_in_use() {
 cleanup() {
   local status=$?
   if worker_running; then
-    kill "$worker_pid" 2>/dev/null || true
+    kill -- "-$worker_pid" 2>/dev/null || true
     wait "$worker_pid" 2>/dev/null || true
   elif [[ -n "$worker_pid" && "$status" != 0 && -z "$startup_failed" ]]; then
     status="$WORKER_DIED_EXIT"
@@ -164,6 +164,12 @@ export X_LOCAL_EXPLORER=false
 # thing a crash leaves behind today is the empty `✘ [ERROR]` it prints. A path
 # ending in .log is used verbatim rather than as a directory.
 export WRANGLER_LOG_PATH="$wrangler_debug_log"
+# `npx` does not pass a signal on: killing it left wrangler and its workerd
+# running under init (certification step 9). Job control gives the server a
+# process group of its own, which cleanup stops whole; stdin from /dev/null,
+# because a background job under job control that reads the terminal
+# (wrangler's hotkeys) is stopped.
+set -m
 npx wrangler dev \
   --config dist/server/wrangler.json \
   --persist-to "$state_dir" \
@@ -171,8 +177,9 @@ npx wrangler dev \
   --var AUTH_SECRET:integration-auth-secret \
   --ip 127.0.0.1 \
   --port "$requested_port" \
-  --inspector-port 0 >"$worker_log" 2>&1 &
+  --inspector-port 0 </dev/null >"$worker_log" 2>&1 &
 worker_pid="$!"
+set +m
 
 # Which port did it actually get? Everything below addresses the Worker by it.
 for _ in {1..80}; do
@@ -334,6 +341,39 @@ fi
 page_body="$(curl --max-time 30 --fail --silent --show-error "http://127.0.0.1:$test_port/pages/shipping")"
 if [[ "$page_body" != *"We ship worldwide."* ]]; then
   echo "D1 integration failed: published page did not render its Markdown" >&2
+  exit 1
+fi
+# Nothing written for search engines: the title the layout always derived.
+if [[ "$page_body" != *"<title>Shipping Info — "* ]]; then
+  echo "D1 integration failed: a page without its own title and description no longer derives them" >&2
+  exit 1
+fi
+
+# What a search engine shows, written by the merchant (ticket #216, migration
+# 0057): every tag carries it as written, the title without the store's name.
+# Rows never fetched before, so no cached copy answers in their place.
+npx wrangler d1 execute DB --local --persist-to "$state_dir" \
+  --command "INSERT INTO pages (title, slug, body_markdown, published, seo_title, seo_description) VALUES ('Returns', 'returns', 'Thirty days.', 1, 'Returns & refunds, 30 days', 'Send it back within thirty days.'); INSERT INTO categories (name, slug, description, seo_title, seo_description, public_id) VALUES ('Bags', 'bags', 'Sewn by hand in the workshop.', 'Handmade bags', 'Tote bags sewn by hand.', 'cat_' || lower(substr(hex(randomblob(10)),1,10)));" >/dev/null
+seo_page="$(curl --max-time 30 --fail --silent --show-error "http://127.0.0.1:$test_port/pages/returns")"
+for expected in '<title>Returns &amp; refunds, 30 days</title>' \
+  '<meta name="description" content="Send it back within thirty days.">' \
+  '<meta property="og:title" content="Returns &amp; refunds, 30 days">' \
+  '<meta property="og:description" content="Send it back within thirty days.">' \
+  '<meta name="twitter:title" content="Returns &amp; refunds, 30 days">' \
+  '<meta name="twitter:description" content="Send it back within thirty days.">'; do
+  if [[ "$seo_page" != *"$expected"* ]]; then
+    echo "D1 integration failed: /pages/returns does not carry $expected" >&2
+    exit 1
+  fi
+done
+seo_category="$(curl --max-time 30 --fail --silent --show-error "http://127.0.0.1:$test_port/categories/bags")"
+if [[ "$seo_category" != *"<title>Handmade bags</title>"* || "$seo_category" != *'<meta name="description" content="Tote bags sewn by hand.">'* ]]; then
+  echo "D1 integration failed: /categories/bags does not carry its own title and description" >&2
+  exit 1
+fi
+# The category's own sentence, under its heading.
+if [[ "$seo_category" != *">Sewn by hand in the workshop.</p>"* ]]; then
+  echo "D1 integration failed: /categories/bags does not show its description" >&2
   exit 1
 fi
 
@@ -602,6 +642,56 @@ if [[ "$cart_fragment" != *"Sample Tee"* ]]; then
   exit 1
 fi
 
+# The quantity a shopper types goes with the button they press next, payment
+# included. Both cart surfaces post one `qty:<line key>` field per line; a
+# checkout that re-read the cookie instead charged for the old quantity
+# (certification, étape 9). The simple product's line key is its public ID.
+cart_count_is() {
+  local got
+  got="$(curl --max-time 30 --fail --silent --show-error --cookie "$cookie_jar" \
+    "http://127.0.0.1:$test_port/partials/cart-count" |
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).count)))')"
+  if [[ "$got" != "$1" ]]; then
+    echo "D1 integration failed: $2 (cart count $got, expected $1)" >&2
+    exit 1
+  fi
+}
+qty_checkout_location="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+  --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H "origin: http://127.0.0.1:$test_port" \
+  --data "source=cart&method=demo&qty:$sample_id=3" \
+  "http://127.0.0.1:$test_port/api/checkout")"
+# Shipping is on, so demo goes to the address step first: nothing is reserved.
+if [[ "$qty_checkout_location" != "303 http://127.0.0.1:$test_port/checkout?method=demo" ]]; then
+  echo "D1 integration failed: cart checkout with a typed quantity returned $qty_checkout_location" >&2
+  exit 1
+fi
+cart_count_is 3 "a cart checkout dropped the quantity typed on the cart page"
+drawer_location="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+  --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H "origin: http://127.0.0.1:$test_port" \
+  --data "_action=update_all&then=express&qty:$sample_id=2" \
+  "http://127.0.0.1:$test_port/api/cart")"
+if [[ "$drawer_location" != "303 http://127.0.0.1:$test_port/express" ]]; then
+  echo "D1 integration failed: the drawer's checkout button did not lead to /express ($drawer_location)" >&2
+  exit 1
+fi
+cart_count_is 2 "the drawer's checkout button dropped the typed quantity"
+# `then` names a page of this shop, never a URL: anything else stays on the cart.
+open_redirect="$(curl --max-time 30 --silent --output /dev/null --write-out '%{redirect_url}' \
+  --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H "origin: http://127.0.0.1:$test_port" \
+  --data "_action=update_all&then=https://evil.example/&qty:$sample_id=1" \
+  "http://127.0.0.1:$test_port/api/cart")"
+if [[ "$open_redirect" != "http://127.0.0.1:$test_port/cart" ]]; then
+  echo "D1 integration failed: /api/cart followed an arbitrary then= ($open_redirect)" >&2
+  exit 1
+fi
+cart_count_is 1 "update_all did not apply the typed quantity"
+
 storefront_headers="$state_dir/storefront-headers.txt"
 storefront_body="$state_dir/storefront.html"
 curl --max-time 30 --fail --silent --show-error \
@@ -720,6 +810,15 @@ if [[ "$terms_draft" != "0" ]]; then
   echo "D1 integration failed: the terms page ships published (expected a draft, got published=$terms_draft)" >&2
   exit 1
 fi
+# The page prints its title above the body: a skeleton that opens on its own
+# `# <title>` showed it twice, and the merchant's text kept it (migration 0046).
+terms_opening="$(npx wrangler d1 execute DB --local --persist-to "$state_dir" --json \
+  --command "SELECT substr(body_markdown, 1, 2) AS opening FROM pages WHERE slug = 'conditions-generales-de-vente';" |
+  node -e 'let s=""; process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s)[0].results[0].opening))')"
+if [[ "$terms_opening" == "# " ]]; then
+  echo "D1 integration failed: the terms skeleton repeats its title as a heading (the page already prints it)" >&2
+  exit 1
+fi
 npx wrangler d1 execute DB --local --persist-to "$state_dir" \
   --command "UPDATE pages SET published = 1 WHERE slug = 'conditions-generales-de-vente'" >/dev/null
 stock_before_refusal="$(npx wrangler d1 execute DB --local --persist-to "$state_dir" --json \
@@ -762,13 +861,62 @@ if [[ "$accepted_status" != "200" ]]; then
   exit 1
 fi
 accepted_reservation="$(npx wrangler d1 execute DB --local --persist-to "$state_dir" --json \
-  --command "SELECT terms_version, vat_rate_bps FROM checkout_reservations ORDER BY rowid DESC LIMIT 1;" |
+  --command "SELECT terms_version, vat_rate_bps, vat_exemption FROM checkout_reservations ORDER BY rowid DESC LIMIT 1;" |
   node -e 'let s=""; process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.stringify(JSON.parse(s)[0].results[0])))')"
+# The terms THIS build sells under, read the way the manifest gate reads them:
+# 20 % in the core, whatever a shop configures in its own store.config.ts —
+# a shop in franchise en base records a rate of 0 and its exemption (ADR 0024).
+built_vat="$(node scripts/store-vat.mjs)"
 node -e '
   const r = JSON.parse(process.argv[1]);
+  const built = JSON.parse(process.argv[2]);
   if (!r.terms_version) throw new Error("the accepted checkout recorded no terms version");
-  if (r.vat_rate_bps !== 2000) throw new Error(`expected the 20% rate in basis points, got ${r.vat_rate_bps}`);
-' "$accepted_reservation"
+  const rate = built.exemption ? 0 : built.rateBps;
+  if (r.vat_rate_bps !== rate) throw new Error(`expected the configured rate ${rate} in basis points, got ${r.vat_rate_bps}`);
+  if (r.vat_exemption !== built.exemption) throw new Error(`expected the exemption ${built.exemption}, got ${r.vat_exemption}`);
+' "$accepted_reservation" "$built_vat"
+# The cart's own checkbox, through the in-app step. The acceptance given on the
+# cart rides the redirect to /checkout, which the demo rail submits by itself:
+# it used to refuse, one click after the shopper accepted, for want of the box.
+terms_jar="$state_dir/terms-cookies.txt"
+terms_cart_status="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie-jar "$terms_jar" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H "origin: http://127.0.0.1:$test_port" \
+  -H 'x-partial: 1' \
+  --data "_action=add&product_id=$sample_id" \
+  "http://127.0.0.1:$test_port/api/cart")"
+if [[ "$terms_cart_status" != "204" ]]; then
+  echo "D1 integration failed: add-to-cart for the terms hop returned HTTP $terms_cart_status" >&2
+  exit 1
+fi
+terms_hop="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+  --cookie "$terms_jar" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H "origin: http://127.0.0.1:$test_port" \
+  --data "source=cart&method=demo&accept_terms=on" \
+  "http://127.0.0.1:$test_port/api/checkout")"
+if [[ "$terms_hop" != "303 http://127.0.0.1:$test_port/checkout?method=demo&accept_terms=1" ]]; then
+  echo "D1 integration failed: the cart's terms acceptance did not ride to /checkout ($terms_hop)" >&2
+  exit 1
+fi
+terms_demo="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+  --cookie "$terms_jar" \
+  "http://127.0.0.1:$test_port/checkout?method=demo&accept_terms=1")"
+if [[ "$terms_demo" != "303 http://127.0.0.1:$test_port/pay/"* ]]; then
+  echo "D1 integration failed: /checkout refused a demo order the cart had accepted ($terms_demo)" >&2
+  exit 1
+fi
+# Without it, the same step still refuses: the query is a carried answer, not a
+# default.
+terms_unticked="$state_dir/terms-unticked.html"
+terms_unticked_status="$(curl --max-time 30 --silent --output "$terms_unticked" --write-out '%{http_code}' \
+  --cookie "$terms_jar" \
+  "http://127.0.0.1:$test_port/checkout?method=demo")"
+if [[ "$terms_unticked_status" != "200" ]] || ! grep -q 'Vous devez accepter les conditions générales de vente' "$terms_unticked"; then
+  echo "D1 integration failed: /checkout took a demo order without the terms (HTTP $terms_unticked_status)" >&2
+  exit 1
+fi
 npx wrangler d1 execute DB --local --persist-to "$state_dir" \
   --command "UPDATE pages SET published = 0 WHERE slug = 'conditions-generales-de-vente'" >/dev/null
 
@@ -852,6 +1000,17 @@ if [[ "$confirmation" != *"Sample Tee"* ]]; then
   echo "D1 integration failed: committed order was not readable via its guest token" >&2
   exit 1
 fi
+# Under its total, the page says how the order was taxed: its VAT split, or
+# for a shop in franchise en base the mention the tax code requires (ADR 0024).
+node -e '
+  const html = require("fs").readFileSync(0, "utf8");
+  const built = JSON.parse(process.argv[1]);
+  const mention = html.includes("TVA non applicable, art. 293 B du CGI");
+  const split = html.includes("dont TVA");
+  if (built.exemption ? !mention || split : mention || !split) {
+    throw new Error(`the order page does not read as ${built.exemption ?? "liable"}: mention ${mention}, VAT line ${split}`);
+  }
+' "$built_vat" <<<"$confirmation"
 
 bare_status="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:$test_port/order/$order_id")"

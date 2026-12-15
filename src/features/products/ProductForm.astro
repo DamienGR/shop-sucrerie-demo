@@ -4,7 +4,15 @@ import type { CategoryOption } from '../categories/db';
 import { getConfig, toMajorUnits, currencyDecimals } from '../../config';
 import { formatWeightValue, type WeightUnit } from '../shipping/weight';
 import { attachmentActive } from '../digitalDelivery/rollout.ts';
+import { readTags } from './tags';
+import SeoFields from '../seo/SeoFields.astro';
+import ProductFieldsSection from '../productFields/ProductFieldsSection.astro';
+import { activeProductFields } from '../productFields/active';
+import { documentTitle } from '../seo/meta';
+import { markdownExcerpt } from '../pages/markdown';
 import { t, formatNumber } from '../i18n';
+import { NET_UNITS, netQuantityFieldValue, rowNetQuantity } from './netQuantity';
+import ProductSaleSection, { type SalePreview } from './ProductSaleSection.astro';
 
 interface Props {
   action: string;
@@ -25,6 +33,9 @@ interface Props {
   /** True when every enabled zone prices by weight, so a blank weight would make
    *  this product unsellable. Shown as a requirement rather than discovered later. */
   weightRequired?: boolean;
+  /** The reduction's preview (ticket #316), from the edit page: the section
+   *  shows only there, a product without history having nothing to compare. */
+  salePreview?: SalePreview | null;
 }
 
 const {
@@ -38,6 +49,7 @@ const {
   formId,
   weightUnit = 'g',
   weightRequired = false,
+  salePreview = null,
 } = Astro.props;
 const selected = new Set(selectedCategoryIds);
 // New products default to the store currency; edits keep their own.
@@ -50,6 +62,15 @@ const price = product
 const priceStep = priceDecimals > 0 ? (10 ** -priceDecimals).toFixed(priceDecimals) : '1';
 const inputClass =
   'mt-1 w-full rounded-md border border-line px-3 py-2 focus:border-brand focus:outline-none';
+// The net quantity as stored (ticket #310); a half pair reads as none.
+const net = product ? rowNetQuantity(product) : null;
+// What the product page carries while « Référencement » is empty: the same
+// derivation as features/storefront/productDetail.ts and Layout.astro.
+const storeName = Astro.locals.settings?.storeName ?? getConfig().storeName;
+const seoFallbackTitle = documentTitle({ title: product?.name || t('admin.seo.newProduct'), storeName });
+const seoFallbackDescription =
+  (product?.description ? markdownExcerpt(product.description, 160) : '') ||
+  t('shell.meta.description', { boutique: storeName });
 ---
 
 <form
@@ -106,6 +127,8 @@ const inputClass =
       >{product?.description ?? ''}</textarea>
       <p class="mt-1 text-xs text-gray-500">{t('admin.products.form.descriptionHint.before')} <code>/images/…</code> {t('admin.products.form.descriptionHint.after')}</p>
   </div>
+  {/* The theme's technical sheet (ticket #309); nothing when it declares none. */}
+  <ProductFieldsSection declared={activeProductFields} stored={product?.fields ?? null} />
 
   <div class="grid grid-cols-2 gap-4">
     <div>
@@ -115,7 +138,40 @@ const inputClass =
     <div>
       <label class="block text-sm font-medium" for="stock">{t('admin.products.form.stock')}</label>
       <input id="stock" name="stock" type="number" step="1" min="0" value={product?.stock ?? 0} class={inputClass} />
+      {/* The stock as shown: a save writes the typed one only if it still holds (ticket #292). */}
+      {product && <input type="hidden" name="stock_seen" value={product.stock} />}
     </div>
+  </div>
+
+  {product && salePreview && <ProductSaleSection product={product} preview={salePreview} inputClass={inputClass} />}
+
+  {/* The net quantity (ticket #310): the storefront computes the price per
+      kilo or per litre from it. Not the packed weight, which ships. */}
+  <div>
+    <div class="grid grid-cols-2 gap-4">
+      <div>
+        <label class="block text-sm font-medium" for="net_quantity">{t('admin.products.form.netQuantity')}</label>
+        <input
+          id="net_quantity"
+          name="net_quantity"
+          type="text"
+          inputmode="decimal"
+          value={netQuantityFieldValue(net)}
+          aria-describedby="net_quantity_hint"
+          class={inputClass}
+        />
+      </div>
+      <div>
+        <label class="block text-sm font-medium" for="net_unit">{t('admin.products.form.netUnit')}</label>
+        <select id="net_unit" name="net_unit" class={inputClass}>
+          <option value="" selected={!net}>{t('admin.products.form.netUnitNone')}</option>
+          {NET_UNITS.map((unit) => (
+            <option value={unit} selected={net?.unit === unit}>{unit}</option>
+          ))}
+        </select>
+      </div>
+    </div>
+    <p id="net_quantity_hint" class="mt-1 text-xs text-muted">{t('admin.products.form.netQuantityHint')}</p>
   </div>
 
   {attachmentActive() && <fieldset class="rounded-md border border-line p-4">
@@ -188,6 +244,21 @@ const inputClass =
     )
   }
 
+  <div>
+    <label class="block text-sm font-medium" for="tags">
+      {t('admin.products.form.tags')} <span class="text-faint">{t('admin.products.form.tagsHint')}</span>
+    </label>
+    <input
+      id="tags"
+      name="tags"
+      type="text"
+      value={readTags(product?.tags).join(', ')}
+      placeholder={t('admin.products.form.tagsPlaceholder')}
+      class={inputClass}
+    />
+    <p class="mt-1 text-xs text-gray-500">{t('admin.products.form.tagsHelp')}</p>
+  </div>
+
   {
     categoryOptions.length > 0 && (
       <fieldset>
@@ -207,12 +278,20 @@ const inputClass =
                 class="h-4 w-4"
               />
               {c.name}
+              {c.concealed && <span class="text-xs text-gray-400">{t('admin.categories.hiddenSuffix')}</span>}
             </label>
           ))}
         </div>
       </fieldset>
     )
   }
+
+  <SeoFields
+    title={product?.seo_title ?? null}
+    description={product?.seo_description ?? null}
+    fallbackTitle={seoFallbackTitle}
+    fallbackDescription={seoFallbackDescription}
+  />
 
   <label class="flex items-center gap-2 text-sm">
     <input name="active" type="checkbox" checked={product ? product.active === 1 : true} class="h-4 w-4" />

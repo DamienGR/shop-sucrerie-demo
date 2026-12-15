@@ -220,12 +220,14 @@ export function clientSlugs(cwd = process.cwd()) {
  *  placeholder the manifest cannot fill would otherwise reach Wrangler as a
  *  literal resource name. */
 export function renderWrangler(template, substitutions) {
-  let out = template;
-  for (const [token, value] of Object.entries(substitutions)) out = out.split(token).join(value);
-  const leftover = out.match(/__[A-Z_]+__/g);
-  if (leftover) {
+  // Read from the template, not the output: a value is free text (the store
+  // name), and one that reads like `__X__` is still a value.
+  const leftover = (template.match(/__[A-Z_]+__/g) ?? []).filter((token) => !Object.hasOwn(substitutions, token));
+  if (leftover.length) {
     throw new Error(`wrangler.template.jsonc has placeholders no manifest value fills: ${[...new Set(leftover)].join(', ')}`);
   }
+  let out = template;
+  for (const [token, value] of Object.entries(substitutions)) out = out.split(token).join(value);
   return out;
 }
 
@@ -254,8 +256,17 @@ export function wranglerSubstitutions(manifest, { databaseId = '00000000-0000-00
   // has a hostname AND workers.dev is shut. Without `stagingDomain`, staging
   // keeps workers.dev, because that is then the only way to reach it at all.
   const host = environmentHost(manifest, env);
-  const routes = host ? [{ pattern: host, custom_domain: true }] : [];
-  const imagesDomain = manifest.cloudflare.imagesDomain ?? null;
+  // A custom domain needs its zone on the Worker's account. On the shared
+  // account of ADR 0019 the merchant's zone stays with the merchant, so
+  // production is a custom hostname of the agency's SaaS zone instead, and a
+  // route ON THAT ZONE sends the hostname to this shop's Worker.
+  const saasZone = saasZoneFor(manifest, env);
+  const routes = !host ? [] : saasZone ? [{ pattern: `${host}/*`, zone_name: saasZone }] : [{ pattern: host, custom_domain: true }];
+  // The images domain is attached to PRODUCTION's images bucket, so only the
+  // production render names it. A staging that did would show production's
+  // objects — or a broken image for every one uploaded to staging — and so
+  // would a local build (certification step 9, rehearsal of 2026-10-20).
+  const imagesDomain = env === 'production' ? (manifest.cloudflare.imagesDomain ?? null) : null;
   // The Access application in front of the staging hostname. Behind it, every
   // request carries an assertion, and the Worker refuses one it has no issuer
   // and audience to verify (src/features/auth/accessGate.ts) — so a gated
@@ -276,11 +287,21 @@ export function wranglerSubstitutions(manifest, { databaseId = '00000000-0000-00
     // `env.IMAGE_BASE_URL ?? ''` and serves images through the Worker, which is
     // slower and always correct.
     __IMAGE_BASE_URL__: imagesDomain ? `https://${imagesDomain}` : '',
+    // The address the shop names itself by, whatever scheme a request came
+    // with (ticket #273). Derived, never written by hand: the domain is in the
+    // manifest already, and a second source of it could disagree.
+    __CANONICAL_ORIGIN__: host ? `https://${host}` : '',
     // The team NAME is the manifest value and the URL is written here, so no
     // manifest can point the JWT verifier at a key server that is not
     // Cloudflare's.
     __ACCESS_TEAM_DOMAIN__: access.stagingAccessTeam ? `https://${access.stagingAccessTeam}.cloudflareaccess.com` : '',
     __ACCESS_AUD__: access.stagingAccessAud ?? '',
+    // The name the setup wizard proposes, and the sender name until Settings
+    // names one. Inside a JSON string in the template, so escaped as one.
+    __STORE_NAME__: JSON.stringify(manifest.client.displayName).slice(1, -1),
+    // Which Stripe mode the Worker accepts: live in production, test in
+    // staging, either in a render that reaches no account.
+    __ENVIRONMENT__: env ?? '',
   };
 }
 
@@ -295,6 +316,22 @@ export function environmentHost(manifest, env) {
   if (env === 'production') return manifest.cloudflare.productionDomain;
   if (env === 'staging') return manifest.cloudflare.stagingDomain ?? null;
   return null;
+}
+
+/**
+ * The Cloudflare for SaaS zone one environment is served through, or null when
+ * its hostname is a Workers custom domain (or it has none).
+ *
+ * Production only, and only when its domain is OUTSIDE the zone: a hostname
+ * inside the agency's own zone is a custom domain like any other, since that
+ * zone is on the account. Staging always is one — the preview's hostname is
+ * the agency's, and an Access application is bound to it (ADR 0015).
+ */
+export function saasZoneFor(manifest, env) {
+  const zone = manifest.cloudflare.saasZone ?? null;
+  const host = environmentHost(manifest, env);
+  if (env !== 'production' || !zone || !host) return null;
+  return host === zone || host.endsWith(`.${zone}`) ? null : zone;
 }
 
 /** Resolve a shop by slug among the manifests of this tree. */

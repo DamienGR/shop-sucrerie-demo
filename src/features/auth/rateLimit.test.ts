@@ -7,12 +7,17 @@ import {
 } from './rateLimit';
 
 describe('rateLimitBucket', () => {
-  it.each(['/admin/login', '/account/login'])('limits auth POST %s', (path) => {
+  it.each(['/admin/login', '/admin/token', '/account/login'])('limits auth POST %s', (path) => {
     expect(rateLimitBucket('POST', path)).toBe('auth');
   });
 
-  it.each(['/api/checkout', '/checkout', '/pay/order-token'])('limits checkout POST %s', (path) => {
+  it.each(['/api/checkout', '/checkout', '/pay/order-token', '/api/discount', '/express'])('limits checkout POST %s', (path) => {
     expect(rateLimitBucket('POST', path)).toBe('checkout');
+  });
+
+  it.each(['/pages/contact', '/pages/nous-ecrire'])('limits the contact form POST %s (ADR 0025)', (path) => {
+    expect(rateLimitBucket('POST', path)).toBe('contact');
+    expect(rateLimitBucket('GET', path)).toBeNull();
   });
 
   it.each(['/search', '/api/products'])('limits search GET %s only when q is present', (path) => {

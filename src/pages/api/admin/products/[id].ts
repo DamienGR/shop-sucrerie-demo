@@ -10,8 +10,15 @@ import {
   setProductFile,
 } from '../../../../features/products/db';
 import { parseProductForm } from '../../../../features/products/form';
+import { parseSaleForm } from '../../../../features/products/saleForm';
+import { saveProductSale } from '../../../../features/products/saleDb';
+import { saleContext } from '../../../../features/products/saleContext';
+import { parseProductFieldsForm } from '../../../../features/productFields/fields';
+import { activeProductFields } from '../../../../features/productFields/active';
+import { countStock, readShownStock } from '../../../../features/products/stockCount';
 import { zonesRequireWeight } from '../../../../features/shipping/calculator';
 import { shippingFor } from '../../../../features/shipping/effective';
+import { getStoreSettings } from '../../../../features/settings/db';
 import { uniqueSlug } from '../../../../features/products/slug';
 import {
   setProductCategories,
@@ -20,9 +27,15 @@ import {
 import {
   applyVariantForm,
   validateVariantWeights,
+  validateVariantNetQuantities,
   listVariants,
   listExtras,
 } from '../../../../features/products/variants';
+import {
+  applyCustomFieldForm,
+  listCustomFields,
+  validateCustomFieldForm,
+} from '../../../../features/products/customFields';
 import { validateImage } from '../../../../features/products/image';
 import { optimizeUpload } from '../../../../features/products/imageOptimize';
 import { uploadMedia } from '../../../../features/media/upload';
@@ -43,8 +56,10 @@ export const prerender = false;
 
 /**
  * The variants/extras editor submits public IDs (var_/xtra_ rows, pimg_ photo
- * choices) in its positionally-aligned arrays. applyVariantForm works on the
- * product's integer row ids, so translate IN PLACE here at the boundary —
+ * choices, cfld_ personalisation fields and the xtra_ each one goes with) in
+ * its positionally-aligned arrays.
+ * applyVariantForm and applyCustomFieldForm work on the product's integer row
+ * ids, so translate IN PLACE here at the boundary —
  * internal writes stay integer. Returns an error for a reference that does not
  * belong to this product (a stale or tampered form), rather than guessing.
  */
@@ -62,11 +77,14 @@ async function resolveVariantFormIds(
   const images = new Map(
     (await listProductImages(db, productId)).map((i) => [i.public_id ?? '', i.id]),
   );
+  const customFields = new Map(
+    (await listCustomFields(db, productId)).map((f) => [f.public_id ?? '', f.id]),
+  );
 
   const translate = (
     field: string,
     map: Map<string, number>,
-    kind: 'variant' | 'extra' | 'productImage',
+    kind: 'variant' | 'extra' | 'productImage' | 'customField',
   ): boolean => {
     const values = form.getAll(field).map((v) => String(v));
     if (values.length === 0) return true;
@@ -90,11 +108,20 @@ async function resolveVariantFormIds(
   if (!translate('v_id', variants, 'variant') || !translate('v_remove', variants, 'variant')) {
     return t('admin.products.error.variantGone');
   }
-  if (!translate('e_id', extras, 'extra') || !translate('e_remove', extras, 'extra')) {
+  // `c_extra` names the extra a personalisation field goes with (migration
+  // 0064), '' for none: one of this product's, like `e_id`.
+  if (
+    !translate('e_id', extras, 'extra') ||
+    !translate('e_remove', extras, 'extra') ||
+    !translate('c_extra', extras, 'extra')
+  ) {
     return t('admin.products.error.extraGone');
   }
   if (!translate('v_image', images, 'productImage')) {
     return t('admin.products.error.variantPhotoGone');
+  }
+  if (!translate('c_id', customFields, 'customField') || !translate('c_remove', customFields, 'customField')) {
+    return t('admin.products.error.customFieldGone');
   }
   return null;
 }
@@ -128,20 +155,37 @@ export const POST: APIRoute = async ({ request, params, redirect, locals }) => {
     redirect(`/admin/products/${publicId}/edit?error=${encodeURIComponent(msg)}`, 303);
 
   // The store's display unit, plus whether a blank weight would make this product
-  // unsellable (every enabled zone prices by weight). Both come from settings the
-  // request already loaded.
-  const weightUnit = locals.settings?.weightUnit ?? 'g';
+  // unsellable (every enabled zone prices by weight). The middleware loads settings
+  // for documents only, never for /api/, so this route reads them itself (ticket
+  // #297): without them a weight typed in kg was read as grams, and the zones
+  // saved in Admin → Livraison were ignored. One D1 read per save.
+  const settings = locals.settings ?? (await getStoreSettings(env.DB));
+  const weightUnit = settings.weightUnit;
   const parsed = parseProductForm(form, {
     unit: weightUnit,
-    requireWeight: zonesRequireWeight(shippingFor(locals.settings).config),
+    requireWeight: zonesRequireWeight(shippingFor(settings).config),
   });
   if ('error' in parsed) return fail(parsed.error);
+  // The theme's technical sheet (ticket #309), merged with what the row holds:
+  // a key the theme no longer declares survives the save.
+  const sheet = parseProductFieldsForm(form, activeProductFields, existing.fields);
+  if ('error' in sheet) return fail(sheet.error);
+  // The reduction (ticket #316), judged before any write and stored after
+  // the product; a form without the section leaves it as it is.
+  const sale = parseSaleForm(form, existing, saleContext(settings).today);
+  if (sale && 'error' in sale) return fail(sale.error);
 
   // Weights are checked before ANY write. applyVariantForm runs last, after the
   // image, product, and category mutations — reporting the error from there left
   // a half-saved edit behind the failure page.
   const badWeight = validateVariantWeights(form, weightUnit);
   if (badWeight) return fail(badWeight);
+  // A variant's net quantity (ticket #310), for the same reason.
+  const badNet = validateVariantNetQuantities(form);
+  if (badNet) return fail(badNet);
+  // Personalisation fields, judged before any write for the same reason.
+  const badField = validateCustomFieldForm(form);
+  if (badField) return fail(badField);
 
   // Public-ID → row-id translation for the variants editor, before any write.
   const badReference = await resolveVariantFormIds(form, env.DB, id);
@@ -189,7 +233,21 @@ export const POST: APIRoute = async ({ request, params, redirect, locals }) => {
     }
   }
 
-  await updateProduct(env.DB, id, { ...parsed.data, image_key, slug });
+  // The stock is counted, never written back (ticket #292): the form says what
+  // it showed when it opened, and a sale or a cart's hold since then is not
+  // undone by a save that corrected the description. A form that says nothing
+  // comes from a page opened before the rule, and is written as it was.
+  const shownStock = readShownStock(form.get('stock_seen'));
+  await updateProduct(env.DB, id, {
+    ...parsed.data,
+    image_key,
+    slug,
+    fields: sheet.fields,
+    stock: shownStock === null ? parsed.data.stock : null,
+  });
+  if (sale) await saveProductSale(env.DB, id, sale.sale);
+  const stockCount =
+    shownStock === null ? null : await countStock(env.DB, { kind: 'product', id }, shownStock, parsed.data.stock);
   if (attachmentActive() && deliverable instanceof File && deliverable.size > 0) {
     await setProductFile(env.DB, id, await uploadDigitalFile(getFileStorage(), deliverable));
   } else if (attachmentActive() && form.get('remove_deliverable') != null) {
@@ -212,6 +270,9 @@ export const POST: APIRoute = async ({ request, params, redirect, locals }) => {
   // validates every weight before it writes anything.
   const variantResult = await applyVariantForm(env.DB, id, form, parsed.data.currency, weightUnit);
   if (variantResult.error) return fail(variantResult.error);
+  // Personalisation fields, edited on the same form (ticket #125).
+  const fieldResult = await applyCustomFieldForm(env.DB, id, form);
+  if (fieldResult.error) return fail(fieldResult.error);
 
   // Re-embed for semantic search (no-op unless vector search is on).
   try {
@@ -222,5 +283,17 @@ export const POST: APIRoute = async ({ request, params, redirect, locals }) => {
   }
 
   await purgeCacheTags([CACHE_TAG.catalog, CACHE_TAG.product(publicId)]);
+
+  // Everything else is saved; a stock that moved while the form was open is
+  // not, and the form comes back with its value as it now is.
+  const stockConflicts = [
+    ...(stockCount?.status === 'conflict'
+      ? [t('admin.products.error.stockChanged', { stock: stockCount.current })]
+      : []),
+    ...(variantResult.stockConflicts ?? []).map((conflict) =>
+      t('admin.products.error.variantStockChanged', { variante: conflict.label, stock: conflict.current }),
+    ),
+  ];
+  if (stockConflicts.length > 0) return fail(stockConflicts.join(' '));
   return redirect('/admin/products', 303);
 };

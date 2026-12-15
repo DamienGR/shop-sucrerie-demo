@@ -69,13 +69,16 @@ const SCHEMA = `
                        status TEXT NOT NULL DEFAULT 'paid',
                        fulfillment_status TEXT NOT NULL DEFAULT 'unfulfilled',
                        tracking_carrier TEXT, tracking_number TEXT,
-                       fulfilled_at TEXT, label_url TEXT, delivery_method TEXT);
+                       fulfilled_at TEXT, label_url TEXT, tracking_url TEXT,
+                       delivery_method TEXT);
   CREATE TABLE shipping_labels (order_id INTEGER PRIMARY KEY,
                                 status TEXT NOT NULL, shipment_id TEXT NOT NULL,
                                 rate_id TEXT, transaction_id TEXT, provider TEXT,
                                 service TEXT, amount_cents INTEGER,
                                 tracking_number TEXT, label_url TEXT, error TEXT,
                                 claim_token TEXT,
+                                vendor TEXT NOT NULL DEFAULT 'shippo',
+                                parcel TEXT, offers TEXT,
                                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                                 updated_at TEXT NOT NULL DEFAULT (datetime('now')));
   CREATE TABLE shipping_label_attempts (
@@ -87,6 +90,7 @@ const SCHEMA = `
                                 transaction_id TEXT, provider TEXT, service TEXT,
                                 amount_cents INTEGER, tracking_number TEXT,
                                 label_url TEXT, error TEXT,
+                                vendor TEXT NOT NULL DEFAULT 'shippo',
                                 created_at TEXT NOT NULL,
                                 settled_at TEXT NOT NULL DEFAULT (datetime('now')));
   CREATE TABLE order_notifications (order_id INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -132,7 +136,8 @@ await check('first save creates revision 1', async () => {
   const result = await saveRuntimeShippingConfig(db, 0, document());
   assert.equal(result.ok, true);
   assert.equal(result.config.revision, 1);
-  assert.equal(result.config.schema, SHIPPING_SCHEMA_VERSION);
+  // The lowest version that holds it: nothing in it needs 5 (ticket #220).
+  assert.equal(result.config.schema, 4);
 });
 
 await check('an edit at the current revision succeeds and increments it', async () => {
@@ -141,6 +146,117 @@ await check('an edit at the current revision succeeds and increments it', async 
   const second = await saveRuntimeShippingConfig(db, 1, document({ zones: [zone('US', 700)] }));
   assert.equal(second.ok, true);
   assert.equal(second.config.revision, 2);
+});
+
+await check('a relay rate saves as schema 4 and reads back whole', async () => {
+  // Schema 4, so a core that knows 3 at most fails closed on the document
+  // instead of dropping the relay rate it does not understand.
+  const db = await freshDb();
+  const relay = {
+    ...zone(),
+    countries: ['FR'],
+    rates: [
+      { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+      {
+        label: 'Mondial Relay',
+        pricing: { type: 'relay', offer: 'MONR-CpourToi', price: { type: 'flat', amountCents: 390 } },
+      },
+    ],
+  };
+  const saved = await saveRuntimeShippingConfig(db, 0, document({ zones: [relay] }));
+  assert.equal(saved.ok, true);
+  const raw = await readRaw(db);
+  assert.equal(JSON.parse(raw).schema, 4);
+  const parsed = parseRuntimeShippingConfig(raw);
+  assert.equal(parsed.status, 'valid');
+  assert.deepEqual(parsed.config.zones[0].rates[1].pricing, relay.rates[1].pricing);
+});
+
+await check('a rate offered from a threshold saves as schema 5, and a rollback cannot read it', async () => {
+  // Ticket #220. A core that knows 4 at most would read the relay at its price
+  // and charge for what the merchant offered: it fails closed instead.
+  const db = await freshDb();
+  const relay = {
+    ...zone(),
+    countries: ['FR'],
+    rates: [
+      { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+      {
+        label: 'Mondial Relay',
+        pricing: { type: 'relay', offer: 'MONR-CpourToi', price: { type: 'flat', amountCents: 390 } },
+        freeOverCents: 6000,
+      },
+    ],
+  };
+  const saved = await saveRuntimeShippingConfig(db, 0, document({ zones: [relay] }));
+  assert.equal(saved.ok, true);
+  const raw = await readRaw(db);
+  assert.equal(JSON.parse(raw).schema, 5);
+  const parsed = parseRuntimeShippingConfig(raw);
+  assert.equal(parsed.status, 'valid');
+  assert.equal(parsed.config.zones[0].rates[1].freeOverCents, 6000);
+  // The home rate carries nothing it does not use.
+  assert.equal('freeOverCents' in JSON.parse(raw).zones[0].rates[0], false);
+  // Taking the threshold off writes a document v0.8.1 reads again.
+  const back = await saveRuntimeShippingConfig(db, 1, document({ zones: [{ ...relay, rates: [relay.rates[0], { ...relay.rates[1], freeOverCents: null }] }] }));
+  assert.equal(back.ok, true);
+  assert.equal(JSON.parse(await readRaw(db)).schema, 4);
+});
+
+await check('a rate with instructions saves as schema 6, and a rollback cannot read it', async () => {
+  // Ticket #237. A core that knows 5 at most would show the rate without
+  // what it says to the buyer: it fails closed instead.
+  const db = await freshDb();
+  const said = (instructions) => ({
+    ...zone(),
+    countries: ['FR'],
+    rates: [
+      { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+      { label: 'Retrait à l’atelier', pricing: { type: 'pickup', amountCents: 0 }, ...(instructions && { instructions }) },
+    ],
+  });
+  const saved = await saveRuntimeShippingConfig(db, 0, document({ zones: [said('12 rue des Lilas, le mercredi.')] }));
+  assert.equal(saved.ok, true);
+  const raw = await readRaw(db);
+  assert.equal(JSON.parse(raw).schema, 6);
+  assert.equal(SHIPPING_SCHEMA_VERSION, 7);
+  const parsed = parseRuntimeShippingConfig(raw);
+  assert.equal(parsed.status, 'valid');
+  assert.equal(parsed.config.zones[0].rates[1].instructions, '12 rue des Lilas, le mercredi.');
+  // The rate without any carries nothing.
+  assert.equal('instructions' in JSON.parse(raw).zones[0].rates[0], false);
+  // Emptying them writes a document an older core reads again.
+  const back = await saveRuntimeShippingConfig(db, 1, document({ zones: [said(null)] }));
+  assert.equal(back.ok, true);
+  assert.equal(JSON.parse(await readRaw(db)).schema, 4);
+});
+
+await check('a rate limited to postal codes saves as schema 7, and a rollback cannot read it', async () => {
+  // Ticket #317. A core that knows 6 at most would offer the rate to every
+  // address of its zone: it fails closed instead.
+  const db = await freshDb();
+  const local = (postalCodes) => ({
+    ...zone(),
+    countries: ['FR'],
+    rates: [
+      { label: 'Colissimo', pricing: { type: 'flat', amountCents: 690 } },
+      { label: 'Livraison à Figeac', pricing: { type: 'flat', amountCents: 500 }, ...(postalCodes && { postalCodes }) },
+    ],
+  });
+  const saved = await saveRuntimeShippingConfig(db, 0, document({ zones: [local(['46', '12700'])] }));
+  assert.equal(saved.ok, true);
+  const raw = await readRaw(db);
+  assert.equal(JSON.parse(raw).schema, 7);
+  const parsed = parseRuntimeShippingConfig(raw);
+  assert.equal(parsed.status, 'valid');
+  assert.deepEqual(parsed.config.zones[0].rates[1].postalCodes, ['46', '12700']);
+  assert.equal('postalCodes' in JSON.parse(raw).zones[0].rates[0], false);
+  // The same document claimed by version 6 is refused, not read without them.
+  assert.equal(parseRuntimeShippingConfig(JSON.stringify({ ...JSON.parse(raw), schema: 6 })).status, 'invalid');
+  // Emptying them writes a document an older core reads again.
+  const back = await saveRuntimeShippingConfig(db, 1, document({ zones: [local(null)] }));
+  assert.equal(back.ok, true);
+  assert.equal(JSON.parse(await readRaw(db)).schema, 4);
 });
 
 await check('two writes from the same revision: exactly one wins', async () => {

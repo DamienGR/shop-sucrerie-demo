@@ -14,8 +14,12 @@ import {
 } from '../../src/features/media/db.ts';
 import { mediaUsage, mediaUsageForIds, isUnused } from '../../src/features/media/usage.ts';
 import { uploadMedia } from '../../src/features/media/upload.ts';
-import { savePageBody } from '../../src/features/pages/save.ts';
+import { savePageBody, saveWarning } from '../../src/features/pages/save.ts';
 import { resolveHomePath, homeTargetIsValid } from '../../src/features/settings/home.ts';
+import { setCategoryImage } from '../../src/features/categories/db.ts';
+import { crc32 } from 'node:zlib';
+import { PNG_1X1 } from '../helpers/image-bytes.mjs';
+import { TELLTALES, brokenImages, containsText, jpegOrientation, phoneJpeg } from '../helpers/image-metadata.mjs';
 
 // Media lifecycle against a real D1. The properties under test are the ones a
 // mocked database cannot show: that the guarded DELETE and the guarded
@@ -66,18 +70,31 @@ function fakeStorage({ failPut = false, failDelete = false } = {}) {
   };
 }
 
-const png = (name = 'photo.png') =>
-  new File([new Uint8Array(8)], name, { type: 'image/png' });
+/** A real PNG: an upload reads a file through before it stores it (ticket #291). */
+const png = (name = 'photo.png') => new File([PNG_1X1], name, { type: 'image/png' });
 
-/** A real PNG header, so the dimension parser has something valid to read. */
+/** A PNG whose header states `w`×`h`: header, one data chunk, end. */
 const pngSized = (w, h, name = 'photo.png') => {
-  const b = new Uint8Array(24);
-  b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
-  b.set([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 8);
-  const view = new DataView(b.buffer);
-  view.setUint32(16, w);
-  view.setUint32(20, h);
-  return new File([b], name, { type: 'image/png' });
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const bytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', Buffer.alloc(0)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  return new File([bytes], name, { type: 'image/png' });
 };
 
 try {
@@ -93,14 +110,18 @@ try {
        size_bytes INTEGER,
        width INTEGER,
        height INTEGER,
-       created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+       -- migrations/0069_media_metadata.sql: what the stored file carries.
+       metadata TEXT)`,
     `CREATE TABLE products (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        public_id TEXT UNIQUE,
        name TEXT NOT NULL,
        slug TEXT,
        active INTEGER NOT NULL DEFAULT 1,
-       image_key TEXT)`,
+       image_key TEXT,
+       -- migrations/0067_lastmod.sql: a photo attached moves the page's date.
+       updated_at TEXT)`,
     `CREATE TABLE product_images (
        id INTEGER PRIMARY KEY AUTOINCREMENT,
        public_id TEXT UNIQUE,
@@ -116,6 +137,12 @@ try {
        body_markdown TEXT NOT NULL DEFAULT '',
        published INTEGER NOT NULL DEFAULT 0,
        layout TEXT NOT NULL DEFAULT 'standard',
+       -- migrations/0056_page_models.sql: the page's model and its zones.
+       model TEXT NOT NULL DEFAULT '',
+       zones TEXT NOT NULL DEFAULT '{}',
+       -- migrations/0057_seo_fields.sql: what a search engine shows.
+       seo_title TEXT,
+       seo_description TEXT,
        created_at TEXT NOT NULL DEFAULT (datetime('now')),
        updated_at TEXT NOT NULL DEFAULT (datetime('now')))`,
     `CREATE TABLE page_media (
@@ -126,6 +153,16 @@ try {
        key TEXT PRIMARY KEY,
        value TEXT NOT NULL,
        updated_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+    // Migration 0052: a category names the image it presents.
+    `CREATE TABLE categories (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       public_id TEXT UNIQUE,
+       name TEXT NOT NULL,
+       slug TEXT NOT NULL UNIQUE,
+       parent_id INTEGER,
+       image_key TEXT,
+       description TEXT,
+       created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
   ]) {
     await db.prepare(sql).run();
   }
@@ -197,12 +234,39 @@ try {
   });
 
   // A header we cannot parse must cost the dimensions, never the upload — the
-  // renderer simply omits width/height, which is the pre-0029 behaviour.
+  // renderer simply omits width/height, which is the pre-0029 behaviour. A GIF
+  // is stored as it comes (ticket #291), so a short one still reaches here.
   await check('an unreadable header leaves dimensions NULL without failing', async () => {
-    const media = await uploadMedia(db, fakeStorage(), png('junk.png'), 'junk.png');
+    const gif = new File([new TextEncoder().encode('GIF89a')], 'junk.gif', { type: 'image/gif' });
+    const media = await uploadMedia(db, fakeStorage(), gif, 'junk.gif');
     assert.equal(media.width, null);
     assert.equal(media.height, null);
     assert.ok(media.id, 'row was still created');
+  });
+
+  // Ticket #291: what is stored is the photo without the place it was taken.
+  await check('a phone’s photo is stored without its metadata, upright, and measured as stored', async () => {
+    const storage = fakeStorage();
+    const phone = phoneJpeg({ orientation: 6 });
+    const media = await uploadMedia(db, storage, new File([phone], 'IMG_0001.jpg', { type: 'image/jpeg' }), 'IMG_0001.jpg');
+    const stored = new Uint8Array(storage.objects.get(media.image_key).data);
+    for (const word of TELLTALES) assert.ok(!containsText(stored, word), `${word} was stored`);
+    assert.equal(jpegOrientation(stored), 6);
+    assert.ok(containsText(stored, 'ICC_PROFILE'), 'the colour profile was dropped');
+    assert.equal(media.size_bytes, stored.byteLength);
+    assert.ok(media.size_bytes < phone.length);
+    assert.deepEqual([media.width, media.height], [16, 8]);
+  });
+
+  await check('a file that cannot be read through is refused, nothing stored', async () => {
+    const storage = fakeStorage();
+    const before = await countMedia(db);
+    for (const [what, bytes] of Object.entries(brokenImages())) {
+      const type = what.startsWith('JPEG') ? 'image/jpeg' : what.startsWith('PNG') ? 'image/png' : 'image/webp';
+      await assert.rejects(() => uploadMedia(db, storage, new File([bytes], 'x', { type }), 'x'), /JPEG, PNG, WebP ou GIF/, what);
+    }
+    assert.equal(storage.objects.size, 0, 'an object was stored');
+    assert.equal(await countMedia(db), before, 'a row was created');
   });
 
   await check('successful upload writes the object and creates the row', async () => {
@@ -284,6 +348,37 @@ try {
   });
 
   console.log('\nguarded association writes');
+
+  // Ticket #158: a category's image is a use like any other (invariant 10).
+  await check('media presented by a category cannot be deleted', async () => {
+    const m = await newMedia('media/univers.png');
+    await db
+      .prepare("INSERT INTO categories (id, public_id, name, slug) VALUES (31, 'cat_univers31', 'Se faire belle', 'se-faire-belle')")
+      .run();
+    assert.equal(await setCategoryImage(db, 31, m.image_key), true, 'a library image was refused');
+    assert.equal(await deleteMediaRecord(db, m.id), null, 'a category image was deletable');
+
+    const usage = await mediaUsage(db, m.id);
+    assert.deepEqual(usage.categories, [{ id: 31, public_id: 'cat_univers31', name: 'Se faire belle' }]);
+    assert.equal(isUnused(usage), false, 'the grid would offer to delete it');
+
+    // Removing the image from the category frees the file, and only the file's
+    // own route deletes it.
+    assert.equal(await setCategoryImage(db, 31, null), true);
+    assert.equal(await deleteMediaRecord(db, m.id), m.image_key, 'freed media still refused');
+  });
+
+  await check('a category takes an image only while its media row exists', async () => {
+    const m = await newMedia('media/univers-kept.png');
+    await db
+      .prepare("INSERT INTO categories (id, public_id, name, slug) VALUES (32, 'cat_univers32', 'Sacs', 'sacs')")
+      .run();
+    assert.equal(await setCategoryImage(db, 32, m.image_key), true);
+    // A key no longer in the library is refused, and the good one stays.
+    assert.equal(await setCategoryImage(db, 32, 'media/never-existed.png'), false);
+    const row = await db.prepare('SELECT image_key FROM categories WHERE id = 32').first();
+    assert.equal(row.image_key, m.image_key, 'a missing key overwrote the category image');
+  });
 
   await check('a stale selection cannot attach media that was already deleted', async () => {
     const m = await newMedia('media/vanishing.png');
@@ -457,6 +552,92 @@ try {
     const page = await seedPage(23, 'atomic-unpublish', 1);
     const result = await savePageBody(db, page, fieldsFor(page, 'no images', 0));
     assert.equal(result.published, 0, 'unpublish was ignored');
+  });
+
+  // A production refuses to put a page with `[À COMPLÉTER]` markers live
+  // (features/pages/completeness.ts): the pilot published its legal skeletons
+  // as they stood, and its first real order accepted terms naming no seller.
+  const SKELETON = 'Dénomination sociale : [À COMPLÉTER]';
+  const PRODUCTION = { refuseIncomplete: true };
+
+  await check('a production keeps a draft with markers a draft, text saved', async () => {
+    const page = await seedPage(24, 'cgv-draft');
+    const result = await savePageBody(db, page, fieldsFor(page, SKELETON, 1), PRODUCTION);
+    assert.equal(result.published, 0, 'a skeleton went live in production');
+    assert.equal(result.publishRefused, true, 'the refusal was not reported');
+    assert.equal(result.incomplete, true);
+    const saved = await db.prepare('SELECT published, body_markdown FROM pages WHERE id = 24').first();
+    assert.equal(saved.published, 0, 'stored state disagrees with the result');
+    assert.equal(saved.body_markdown, SKELETON, 'the author lost their text');
+    assert.match(saveWarning(result), /n’a pas été publiée/);
+    assert.doesNotMatch(saveWarning(result), /image/, 'the markers were blamed on media');
+  });
+
+  await check('a live page with markers stays live, and says so', async () => {
+    // Demoting a published terms page would reopen the checkout without consent.
+    const page = await seedPage(25, 'cgv-live', 1);
+    const result = await savePageBody(db, page, fieldsFor(page, SKELETON, 1), PRODUCTION);
+    assert.equal(result.published, 1, 'a live page was demoted');
+    assert.match(saveWarning(result), /en ligne et contient encore/);
+  });
+
+  await check('a production publishes a page once its markers are gone', async () => {
+    const page = await seedPage(26, 'cgv-done');
+    const body = 'Dénomination sociale : Atelier Exemple SAS';
+    const result = await savePageBody(db, page, fieldsFor(page, body, 1), PRODUCTION);
+    assert.equal(result.published, 1, 'a finished page was refused');
+    assert.equal(saveWarning(result), '');
+  });
+
+  await check('staging still publishes the skeleton', async () => {
+    // The certification publishes it there to exercise the consent gate (étape 4).
+    const page = await seedPage(27, 'cgv-staging');
+    const result = await savePageBody(db, page, fieldsFor(page, SKELETON, 1));
+    assert.equal(result.published, 1, 'staging refused the skeleton');
+    assert.equal(result.incomplete, false);
+  });
+
+  await check('markers and missing media are both reported', async () => {
+    const page = await seedPage(28, 'cgv-both');
+    const body = `${SKELETON}\n\n![x](/images/media/never-uploaded.png)`;
+    const result = await savePageBody(db, page, fieldsFor(page, body, 1), PRODUCTION);
+    assert.equal(result.published, 0);
+    const warning = saveWarning(result);
+    assert.match(warning, /\[À COMPLÉTER\]/);
+    assert.match(warning, /1 image est introuvable/);
+  });
+
+  // A ```carte block the renderer cannot draw (ADR 0029) keeps a draft a
+  // draft, like the markers, and is never blamed on the media library.
+  const BROKEN_MAP = 'Le samedi :\n\n```carte\nlieu: Marché de Vannes\n```';
+
+  await check('a draft with a map it cannot draw is saved and kept a draft', async () => {
+    const page = await seedPage(29, 'carte-brouillon');
+    const result = await savePageBody(db, page, fieldsFor(page, BROKEN_MAP, 1));
+    assert.equal(result.published, 0, 'a broken map went live');
+    assert.equal(result.publishRefused, true, 'the refusal was not reported');
+    assert.deepEqual(result.mapProblems.length, 1);
+    const saved = await db.prepare('SELECT published, body_markdown FROM pages WHERE id = 29').first();
+    assert.equal(saved.body_markdown, BROKEN_MAP, 'the author lost their text');
+    const warning = saveWarning(result);
+    assert.match(warning, /n’a pas été publiée.*une carte est incomplète \(ligne 5/);
+    assert.doesNotMatch(warning, /image/, 'the map was blamed on media');
+  });
+
+  await check('a live page with a broken map stays live, and says the map is not shown', async () => {
+    const page = await seedPage(33, 'carte-en-ligne', 1);
+    const result = await savePageBody(db, page, fieldsFor(page, BROKEN_MAP, 1));
+    assert.equal(result.published, 1, 'a live page was demoted');
+    assert.match(saveWarning(result), /en ligne, mais une carte est incomplète et ne s’affiche pas/);
+  });
+
+  await check('a page whose map draws publishes without a word', async () => {
+    const page = await seedPage(34, 'carte-ok');
+    const body = '```carte\nlieu: Marché de Vannes\nposition: 47.6582, -2.7608\n```';
+    const result = await savePageBody(db, page, fieldsFor(page, body, 1));
+    assert.equal(result.published, 1);
+    assert.deepEqual(result.mapProblems, []);
+    assert.equal(saveWarning(result), '');
   });
 
   await check('an image-heavy save stays inside D1’s free-plan query budget', async () => {

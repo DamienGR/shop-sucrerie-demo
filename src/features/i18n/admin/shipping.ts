@@ -35,7 +35,7 @@ export const shipping = {
   'admin.shipping.save': 'Enregistrer la livraison',
   'admin.shipping.replaceInvalid': 'Remplacer la configuration invalide',
   'admin.shipping.stripeNote':
-    'Stripe affiche les tarifs du pays choisi dans le panier, puis confirme l’adresse définitive sur sa page de paiement. Les autres moyens de paiement demandent l’adresse avant le paiement.',
+    'Stripe affiche les tarifs du pays choisi dans le panier, puis confirme l’adresse définitive sur sa page de paiement. Les autres moyens de paiement demandent l’adresse avant le paiement, comme la carte quand un tarif de la zone est un point relais, a des instructions pour l’acheteur ou se limite à des codes postaux.',
 
   // ─── Zones ─────────────────────────────────────────────────────────────────────
   'admin.shipping.zone.name': 'Nom de la zone',
@@ -47,7 +47,8 @@ export const shipping = {
   'admin.shipping.zone.restOfWorld': 'Reste du monde',
   'admin.shipping.zone.unknownCode': 'Code inconnu : {code}',
   'admin.shipping.zone.freeOver': 'Livraison offerte dès ({devise})',
-  'admin.shipping.zone.freeOverHint': 'Laisser vide pour désactiver.',
+  'admin.shipping.zone.freeOverHint':
+    'Ajoute une option « Livraison offerte », à domicile. Laisser vide pour désactiver.',
 
   // ─── Tarifs et tranches de poids ───────────────────────────────────────────────
   'admin.shipping.rate.label': 'Libellé du tarif',
@@ -55,8 +56,22 @@ export const shipping = {
   'admin.shipping.rate.mode.flat': 'Prix forfaitaire',
   'admin.shipping.rate.mode.weight': 'Selon le poids de la commande',
   'admin.shipping.rate.mode.pickup': 'Retrait sur place',
+  'admin.shipping.rate.mode.relay': 'Point relais (Boxtal)',
   'admin.shipping.rate.pickupFee': 'Frais (0 = gratuit)',
+  'admin.shipping.rate.relayOffer': 'Offre relais',
+  'admin.shipping.rate.relayOfferChoose': 'Choisir une offre',
+  'admin.shipping.rate.relayPricing': 'Prix du relais',
+  'admin.shipping.rate.relayPricing.flat': 'Forfaitaire',
+  'admin.shipping.rate.relayPricing.weight': 'Selon le poids',
+  'admin.shipping.rate.relayHint': 'L’acheteur choisit son point parmi ceux de cette offre, et l’étiquette s’achète chez Boxtal sur la même offre. Le prix reste le vôtre ; pour offrir le relais, remplissez « Offert dès » sur ce tarif.',
+  'admin.shipping.rate.relayNoKeys': 'Les clés Boxtal ne sont pas enregistrées dans Réglages : ce tarif n’est pas proposé à la commande tant qu’elles manquent.',
   'admin.shipping.rate.price': 'Prix',
+  'admin.shipping.rate.freeOver': 'Offert dès ({devise})',
+  'admin.shipping.rate.postalCodes': 'Codes postaux desservis',
+  'admin.shipping.rate.postalCodesHint':
+    'Facultatif. Vide : toute la zone. Sinon, des codes ou leurs débuts, séparés par des virgules : « 46 » sert tout le Lot, « 12700 » une seule commune. Le tarif n’est alors proposé qu’aux adresses qui correspondent, et le paiement par carte demande l’adresse avant de passer chez Stripe.',
+  'admin.shipping.rate.instructions': 'Instructions pour l’acheteur',
+  'admin.shipping.rate.instructionsHint': 'Facultatif. L’acheteur les lit sous ce tarif avant de payer, puis sur sa commande et dans ses e-mails : pour un retrait, l’adresse, les horaires et comment convenir d’un moment. Gras, italique, listes et liens comme dans une page, sans image ; {max} caractères au plus.',
   'admin.shipping.rate.remove': 'Retirer le tarif',
   'admin.shipping.rate.add': 'Ajouter un tarif',
   'admin.shipping.band.heading': 'Tranches de poids',
@@ -93,6 +108,18 @@ export const shipping = {
   'admin.shipping.error.freeLabelReserved':
     '« {libelle} » est réservé tant qu’un seuil de livraison offerte est défini.',
   'admin.shipping.error.pricingMode': 'Choisissez un mode de tarification.',
+  'admin.shipping.error.relayOffer': 'Choisissez une offre de point relais.',
+  'admin.shipping.error.pickupFreeOver':
+    'Un retrait sur place ne s’offre pas dès un montant : indiquez ses frais, 0 pour gratuit.',
+  'admin.shipping.error.postalCode':
+    '« {code} » n’est pas un code postal : des chiffres et des lettres, sans espace ni autre signe, les codes séparés par des virgules.',
+  'admin.shipping.error.postalCodesCount': 'Un tarif se limite à {max} codes postaux au plus.',
+  'admin.shipping.error.postalCodes': 'Les codes postaux de ce tarif sont mal formés ({max} au plus, chiffres et lettres).',
+  'admin.shipping.error.postalCodesMode':
+    'Seule une livraison à domicile se limite à des codes postaux : un retrait n’envoie rien, et un point relais n’est pas l’adresse.',
+  'admin.shipping.error.instructionsLength': 'Les instructions ne doivent pas dépasser {max} caractères.',
+  'admin.shipping.error.instructionsImage':
+    'Les instructions ne prennent pas d’image : décrivez le lieu, ou mettez un lien vers une page qui le montre.',
   'admin.shipping.error.priceRequired': 'Indiquez un prix.',
   'admin.shipping.error.bandRequired': 'Ajoutez au moins une tranche de poids.',
   'admin.shipping.error.bandsMax': 'Au maximum {max} tranches par tarif.',
@@ -139,4 +166,25 @@ export const shipping = {
   'admin.shipping.labelPurchase.answered': 'Shippo a répondu {statut}.',
   'admin.shipping.labelPurchase.ratesExpired': 'Cette liste de tarifs a expiré. Redemandez les tarifs.',
   'admin.shipping.labelPurchase.notPurchased': 'Shippo n’a pas pu acheter cette étiquette.',
+
+  // ─── Boxtal (features/shipping/boxtal/) ────────────────────────────────────────
+  'admin.shipping.boxtal.unreachable': 'Boxtal est injoignable pour le moment.',
+  'admin.shipping.boxtal.keysRejected':
+    'Boxtal a refusé les clés d’API. Vérifiez qu’elles sont celles d’une application v3, et du bon environnement (bac à sable ou production).',
+  'admin.shipping.boxtal.unreadable': 'Boxtal a répondu {statut} avec un contenu illisible.',
+  'admin.shipping.boxtal.answered': 'Boxtal a répondu {statut}.',
+  'admin.shipping.boxtal.answeredCodes': 'Boxtal a répondu {statut} ({codes}).',
+  'admin.shipping.boxtal.unexpected': 'Boxtal a répondu dans un format inattendu.',
+  'admin.shipping.boxtal.unknownOffer': 'Boxtal ne connaît pas l’offre {offre}.',
+  'admin.shipping.boxtal.pickupPointRefused':
+    'Boxtal refuse ce point relais : il n’existe plus ou ne prend plus ce colis. Prévenez l’acheteur, achetez l’étiquette dans Boxtal vers un point voisin, puis saisissez le suivi à la main.',
+  'admin.shipping.boxtal.orderNotFound': 'Boxtal ne connaît aucune expédition sous cette référence.',
+  'admin.shipping.boxtal.notCancellable':
+    'Boxtal refuse l’annulation : le transporteur a sans doute déjà pris le colis.',
+  'admin.shipping.boxtal.quoteUnreachable': 'Le devis de Boxtal est injoignable pour le moment.',
+  'admin.shipping.boxtal.quoteKeysRejected':
+    'Boxtal a refusé les clés du devis. Vérifiez qu’elles sont celles d’une application v1, et du bon environnement.',
+  'admin.shipping.boxtal.quoteAnswered': 'Le devis de Boxtal a répondu {statut}.',
+  'admin.shipping.boxtal.quoteRefused': 'Le devis de Boxtal a répondu {statut} ({code}).',
+  'admin.shipping.boxtal.quoteUnexpected': 'Le devis de Boxtal a répondu dans un format inattendu.',
 } satisfies Catalog;

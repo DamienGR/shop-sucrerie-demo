@@ -236,16 +236,79 @@ describe('shopctl provision', () => {
     });
 
     // ADR 0005: a backup carries personal data, so its conservation is
-    // bounded. The bucket can only say it with an age, and it says it once.
-    it('bounds the backups bucket with one retention rule, added once', () => {
+    // bounded. The bucket can only say it with an age, and it says it once —
+    // for the archives by their prefix, and for the media pool twice as long,
+    // so that a pooled copy outlives every archive that names it (ADR 0019).
+    it('bounds the backups bucket with its two retention rules, added once', () => {
       const target = shop();
       const expected = names(target.slug, 'staging');
+      const rules = (action) => [
+        { name: 'shopctl-retention', prefix: `${target.slug}-staging-`, days: 90, action },
+        { name: 'shopctl-pool', prefix: 'pool/', days: 180, action },
+      ];
       const first = target.json(['provision', '--env', 'staging']);
-      expect(first.report.retention).toEqual({ days: 90, action: 'create' });
+      expect(first.report.retention).toEqual({ days: 90, poolDays: 180, action: 'create', rules: rules('create') });
       const second = target.json(['provision', '--env', 'staging']);
-      expect(second.report.retention).toEqual({ days: 90, action: 'keep' });
+      expect(second.report.retention).toEqual({ days: 90, poolDays: 180, action: 'keep', rules: rules('keep') });
       const bucket = target.read().r2.find((entry) => entry.name === expected.backups);
-      expect(bucket.lifecycle).toEqual([{ name: 'shopctl-retention', days: 90 }]);
+      expect(bucket.lifecycle).toEqual([
+        { name: 'shopctl-retention', prefix: `${target.slug}-staging-`, days: 90 },
+        { name: 'shopctl-pool', prefix: 'pool/', days: 180 },
+      ]);
+    });
+
+    // ADR 0036: a production that issues invoices keeps them ten years. The
+    // lock is added once, never on staging, and never loosened by this CLI.
+    it('locks the invoices of a production that issues them, once, and never loosens a lock', () => {
+      const target = shop({ invoiceStrategy: 'invoice' });
+      const files = names(target.slug, 'production').files;
+      const lock = { name: 'shopctl-invoices', prefix: 'invoices/', days: 3653 };
+      const staging = target.json(['provision', '--env', 'staging']);
+      expect(staging.report.invoiceLock).toBeNull();
+      const first = target.json(['provision', '--env', 'production']);
+      expect(first.status, first.stderr).toBe(EXIT_CODES.ok);
+      expect(first.report.invoiceLock).toEqual({ ...lock, action: 'create' });
+      expect(target.read().r2.find((entry) => entry.name === files).locks).toEqual([lock]);
+      const second = target.json(['provision', '--env', 'production']);
+      expect(second.report.invoiceLock).toEqual({ ...lock, action: 'keep' });
+      expect(target.read().r2.find((entry) => entry.name === files).locks).toEqual([lock]);
+
+      target.account({
+        r2: target.read().r2.map((bucket) => (bucket.name === files ? { ...bucket, locks: [{ ...lock, days: 30 }] } : bucket)),
+      });
+      const shorter = target.json(['provision', '--env', 'production']);
+      expect(shorter.report.invoiceLock.action).toBe('differs');
+      expect(target.read().r2.find((entry) => entry.name === files).locks).toEqual([{ ...lock, days: 30 }]);
+    });
+
+    it('locks nothing for a shop that does not issue invoices', () => {
+      const target = shop();
+      const { report } = target.json(['provision', '--env', 'production']);
+      expect(report.invoiceLock).toBeNull();
+      expect(target.read().r2.every((bucket) => !bucket.locks)).toBe(true);
+    });
+
+    // Every bucket provisioned up to v0.3.31 expires EVERYTHING after 90 days,
+    // which would take a pooled copy away from the archives still naming it.
+    // A dry run says so; a real run replaces the rule.
+    it('replaces the bucket-wide rule of v0.3.31 by the scoped ones', () => {
+      const target = shop();
+      const expected = names(target.slug, 'staging');
+      target.run(['provision', '--env', 'staging']);
+      target.account({
+        r2: target.read().r2.map((bucket) => (bucket.name === expected.backups ? { ...bucket, lifecycle: [{ name: 'shopctl-retention', days: 90 }] } : bucket)),
+      });
+
+      const dry = target.json(['provision', '--env', 'staging', '--dry-run']);
+      expect(dry.report.retention.action).toBe('update');
+      expect(target.read().r2.find((entry) => entry.name === expected.backups).lifecycle).toEqual([{ name: 'shopctl-retention', days: 90 }]);
+
+      const real = target.json(['provision', '--env', 'staging']);
+      expect(real.report.retention.rules.map((rule) => rule.action)).toEqual(['update', 'create']);
+      expect(target.read().r2.find((entry) => entry.name === expected.backups).lifecycle).toEqual([
+        { name: 'shopctl-retention', prefix: `${target.slug}-staging-`, days: 90 },
+        { name: 'shopctl-pool', prefix: 'pool/', days: 180 },
+      ]);
     });
 
     it('renders the environment configuration with the id Cloudflare assigned', () => {
@@ -464,6 +527,55 @@ describe('shopctl provision', () => {
       const { report, status } = target.json(['provision', '--env', 'staging']);
       expect(status).toBe(EXIT_CODES.ok);
       expect(report.exposure.images.domains).toEqual(['images.example.fr']);
+    });
+  });
+
+  // The domain is attached to a bucket provisioning has just created, and
+  // `deploy` refuses production until it is: the step belongs here.
+  it('asks for a declared images domain to be attached before production deploys', () => {
+    const target = shop({ cloudflare: { imagesDomain: 'images.boutique.example.fr' } });
+    const production = target.run(['provision', '--env', 'production']);
+    expect(production.status, production.stderr).toBe(EXIT_CODES.ok);
+    expect(production.stdout).toMatch(/images\.boutique\.example\.fr : attachez-le à minshop-atelier-test-production-images/);
+    const staging = target.run(['provision', '--env', 'staging']);
+    expect(staging.stdout).not.toMatch(/attachez-le/);
+  });
+
+  // Demo is the rail a shop falls back to while no real one is configured.
+  // Behind staging's Access it is how a fresh shop is tried; on a public
+  // production it is an order form that takes no payment, open from the first
+  // deploy until Stripe is configured (certification step 9, 2026-10-20).
+  describe('the demo checkout', () => {
+    const disabled = (target) => target.query("SELECT value FROM settings WHERE key = 'payment_methods_disabled'");
+
+    it('is switched off in a production that has never been installed, once', () => {
+      const target = shop({ migrations: true });
+      const first = target.json(['provision', '--env', 'production']);
+      expect(first.status, first.stderr).toBe(EXIT_CODES.ok);
+      expect(first.report.demoCheckout).toBe('create');
+      expect(disabled(target)).toEqual([{ value: 'demo' }]);
+      expect(target.json(['provision', '--env', 'production']).report.demoCheckout).toBe('keep');
+    });
+
+    it('is left on in staging, behind its Access application', () => {
+      const target = shop({ migrations: true });
+      const { report } = target.json(['provision', '--env', 'staging']);
+      expect(report.demoCheckout).toBeNull();
+      expect(disabled(target)).toEqual([]);
+    });
+
+    // Once the shop is installed, which methods it offers is the merchant's
+    // setting: a re-run of provision must not switch back what they turned on.
+    it('is the merchant’s once the shop is installed', () => {
+      const target = shop({ migrations: true });
+      target.run(['provision', '--env', 'production']);
+      target.sql([
+        "DELETE FROM settings WHERE key = 'payment_methods_disabled';",
+        "INSERT INTO settings (key, value) VALUES ('setup_complete', '1');",
+      ]);
+      const { report } = target.json(['provision', '--env', 'production']);
+      expect(report.demoCheckout).toBe('merchant');
+      expect(disabled(target)).toEqual([]);
     });
   });
 

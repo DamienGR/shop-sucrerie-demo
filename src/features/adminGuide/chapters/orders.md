@@ -1,0 +1,70 @@
+## Commandes
+
+Les commandes de votre boutique. Une commande n’arrive ici qu’une fois payée.
+
+### Expédier une commande
+
+1. Ouvrez la commande : articles avec leur photo (celle de la variante commandée, si elle en a une), adresse de livraison, et commentaire de l’acheteur s’il y en a un.
+2. Préparez et envoyez le colis.
+3. Dans **Expédition**, choisissez le **Transporteur** et saisissez le **N° de suivi**.
+4. Cliquez sur **Marquer comme expédiée**. Le client est prévenu par e-mail.
+
+Une erreur ? **Marquer comme non expédiée** annule l’expédition.
+
+### Préparer un retrait sur place
+
+Une commande à retirer n’est pas expédiée : elle est prête, et l’acheteur vient la chercher. La liste dit « À préparer », puis « Prête à retirer ».
+
+1. Ouvrez la commande : le tarif choisi dit où l’acheteur viendra, et les instructions qu’il a lues sont rappelées sous **Instructions données à l’acheteur**.
+2. Préparez la commande.
+3. Dans **Retrait**, cliquez sur **Marquer comme prête à retirer**. Ni transporteur ni numéro de suivi : le client reçoit un e-mail qui lui dit que sa commande est prête, où la retirer et comment.
+
+Une erreur ? **Marquer comme non prête** annule.
+
+### Acheter l’étiquette chez Boxtal
+
+Si votre boutique est reliée à Boxtal, la commande propose d’acheter l’étiquette :
+
+1. Vérifiez l’expéditeur, le destinataire et le colis.
+2. Cliquez sur **Voir les offres**, puis choisissez une offre.
+3. Cliquez sur **Acheter l’étiquette**. Boxtal la facture à votre compte.
+4. Imprimez l’**Étiquette (PDF)**. Le suivi s’enregistre et le client est prévenu, sans rien d’autre à faire.
+
+### Les virements
+
+Une commande à payer par virement attend en haut de la liste, parmi les virements attendus.
+
+- Le virement est sur votre relevé ? Vérifiez le montant et la référence, puis cliquez sur **Virement reçu** : la commande est créée et le client reçoit sa confirmation.
+- Il n’arrive pas ? **Abandonner** remet les articles en vente.
+
+### Rembourser
+
+Dans la commande, section **Remboursements** :
+
+- **Rembourser … via le prestataire** rend toute la somme au client, sur son moyen de paiement. Pour ne rendre qu’une partie, passez par l’espace de votre prestataire (Stripe pour la carte) : le remboursement apparaît ensuite ici tout seul.
+- Vous avez rendu l’argent autrement ? **Enregistrer le remboursement** le note ici. Rien n’est versé : vos comptes restent justes.
+
+### Retrouver une commande
+
+- La recherche trouve une commande par son numéro.
+- Les filtres **Paiement**, **Traitement** et **Moyen de paiement** réduisent la liste. « Traitée » réunit les commandes expédiées et les retraits prêts.
+- **Exporter en CSV** télécharge la liste, à ouvrir dans un tableur.
+
+### Une boutique qui vend de l’alcool
+
+Quand votre boutique vend de l’alcool, l’agence l’active avec vous, et la boutique applique d’elle-même ce que la loi demande :
+
+- le panier, l’achat immédiat et la page de commande demandent au client de cocher « Je certifie avoir 18 ans révolus. » ; sans cette case, la commande est refusée avant de réserver le stock ;
+- chaque page de la boutique affiche « L’abus d’alcool est dangereux pour la santé, à consommer avec modération. » ;
+- l’accueil et les pages qui mènent au paiement affichent le bandeau officiel d’interdiction de vente aux mineurs.
+
+La preuve reste sur la commande : **Exporter en CSV** donne, dans la colonne « Age confirmed at », le jour et l’heure où le client a coché la case.
+
+Deux points restent à votre charge :
+
+1. Ajoutez à vos conditions générales de vente une clause comme : « La vente d’alcool est interdite aux mineurs de moins de 18 ans. En passant commande, l’acheteur certifie avoir 18 ans révolus. »
+2. Sauf si vous vendez votre propre récolte, proposez des éthylotests à la vente, comme un produit de votre catalogue, avec le bandeau de la sécurité routière sur la page de paiement : demandez-le à l’agence.
+
+### Les encadrés à traiter
+
+En haut de la liste, un encadré signale ce qui attend une action : une anomalie de stock, un remboursement non appliqué, un achat d’étiquette incertain. Ouvrez la commande : elle explique quoi faire.

@@ -31,7 +31,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { CLIENT_MANIFEST } from '../../../scripts/manifest.mjs';
 import { inputError, preconditionError, usageError, verificationError } from '../errors.mjs';
-import { describeGateFailure, runShopGates } from '../gates.mjs';
+import { describeGateFailure, runCoreChangeGate, runShopGates } from '../gates.mjs';
 import { withCoreVersion } from '../manifest-template.mjs';
 import { assertForgeReady, openPullRequest, originUrl } from '../forge.mjs';
 import { capture, run } from '../process.mjs';
@@ -54,13 +54,14 @@ import {
   mergedCoreTags,
   migrationNotes,
   pendingMigrations,
+  previousCoreTag,
   publishedCoreTags,
   requireCoreRemote,
   rewrittenMigrations,
   upgradeBranch,
   worktreeState,
 } from '../upgrade.mjs';
-import { compareVersions, isBreakingStep, latestVersion, tagForVersion, versionFromTag } from '../version.mjs';
+import { compareVersions, isBreakingStep, isCoreTag, latestVersion, tagForVersion, versionFromTag } from '../version.mjs';
 
 export const CORE_OPTIONS = {
   '--to': 'tag',
@@ -152,6 +153,21 @@ export function coreState(shop, { offline = false, published = null } = {}) {
 
   const behind = available && merged ? available.filter((tag) => compareVersions(tag, merged) > 0) : [];
 
+  // A manifest ahead of the history is either edited by hand or sitting in a
+  // clone that never fetched the tag it names: an upgrade merged on the forge
+  // and pulled from the shop's origin brings its commits, not the core's tags.
+  // Only the second is fixed by fetching, and telling the operator to "correct"
+  // the manifest instead would put the wrong version in it (certification,
+  // step 10). Offline, a tag missing here is all there is to go on; online, the
+  // core must also publish it.
+  const local = localCoreTags(root);
+  const declaredTag = tagForVersion(declared);
+  const declaredUnfetched =
+    isCoreTag(declaredTag) &&
+    !local.includes(declaredTag) &&
+    (merged === null || compareVersions(declared, merged) > 0) &&
+    (available ? available.includes(declaredTag) : true);
+
   // Two kinds of difference, and conflating them would make the report useless.
   // A GENERATED file always differs — `wrangler.jsonc` is rendered from this
   // shop's manifest, so every shop in the fleet differs there from the day it
@@ -175,11 +191,12 @@ export function coreState(shop, { offline = false, published = null } = {}) {
       // `core status` to catch: a manifest edited by hand, or a merge that took
       // the core without the manifest bump that goes with it.
       declaresMerged: merged !== null && compareVersions(declared, merged) === 0,
+      declaredUnfetched,
     },
     drift,
     generated,
     worktree: { branch: worktree.branch, clean: worktree.clean, dirty: worktree.dirty },
-    tags: { local: localCoreTags(root), published: available },
+    tags: { local, published: available },
   };
 }
 
@@ -193,15 +210,18 @@ export function stateFindings(state) {
   if (!state.core.remote) {
     findings.push({ status: 'fail', message: `pas de remote « ${CORE_REMOTE} » : cette boutique ne peut recevoir aucune version du socle.` });
   }
+  const fetchHint = state.core.declaredUnfetched
+    ? `, mais ce clone n'a pas le tag v${state.core.declared} : récupérez les tags du socle (git fetch --tags ${CORE_REMOTE}) et relancez avant de toucher au manifeste`
+    : '';
   if (state.core.merged === null) {
     findings.push({
       status: 'fail',
-      message: 'aucun tag du socle n\'est fusionné dans HEAD : la version réellement embarquée est inconnue.',
+      message: `aucun tag du socle n'est fusionné dans HEAD : la version réellement embarquée est inconnue${fetchHint}.`,
     });
   } else if (!state.core.declaresMerged) {
     findings.push({
       status: 'fail',
-      message: `le manifeste déclare ${state.core.declared} et l'historique porte ${state.core.mergedTag}.`,
+      message: `le manifeste déclare ${state.core.declared} et l'historique porte ${state.core.mergedTag}${fetchHint}.`,
     });
   } else {
     findings.push({ status: 'ok', message: `socle ${state.core.mergedTag}, déclaré et fusionné.` });
@@ -247,15 +267,14 @@ function statusCommand(args, reporter) {
   return 0;
 }
 
-/** The version an upgrade targets, from `--to`. */
-export function resolveTarget(value, state) {
+/** The version an upgrade targets, from `--to`. A missing one gets no
+ *  suggestion: before the fetch, the clone's tags may be stale (certification,
+ *  step 10). */
+export function resolveTarget(value) {
   if (value === undefined) {
-    const suggestion = state.core.behind.at(-1) ?? state.core.latest;
     throw usageError(
       '--to est obligatoire.',
-      suggestion
-        ? `Une mise à niveau nomme la version qu'elle prend : --to v${suggestion}. \`shopctl core status\` liste les versions publiées.`
-        : 'Une mise à niveau nomme la version qu\'elle prend : --to v1.1.0. Rien n\'est deviné ici.',
+      'Une mise à niveau nomme la version qu\'elle prend : --to v1.1.0. `shopctl core status` liste les versions publiées ; rien n\'est deviné ici.',
     );
   }
   const tag = tagForVersion(String(value));
@@ -312,32 +331,29 @@ export function upgradeShop({
 
   // ------------------------------------------------------------- 1. le socle
   requireCoreRemote(root);
-  const state = coreState(shop, { offline: true });
-  const target = resolveTarget(to, state);
+  // A forgotten `--to` is a usage error, and must not cost a fetch first.
+  const target = resolveTarget(to);
 
   // The forge is asked BEFORE anything is merged, like `new` does: a missing or
   // unauthenticated `gh` must cost a message, not a merged branch nobody can
   // push.
   if (openPr) assertForgeReady({ cwd: root });
 
-  reporter.section(`Boutique ${slug} — socle ${state.core.mergedTag ?? 'inconnu'} → ${target.tag}`);
+  // The tags BEFORE the state. The version a shop is on is the newest core tag
+  // merged into HEAD, and a clone only knows the tags it has fetched: `git pull`
+  // from the shop's own origin brings the merged upgrades, not the core's tags.
+  // Read first, a clone last fetched at v0.3.5 announced « v0.3.5 → v0.3.22 »
+  // for a shop on v0.3.20, with 283 « diverged » files and a migration its
+  // database already had — and wrote all three into the pull request
+  // (certification, step 10).
   fetchCoreTags(root);
-  if (!hasTag(root, target.tag)) {
-    const known = localCoreTags(root);
-    throw inputError(
-      `le socle ne publie pas de tag « ${target.tag} ».`,
-      known.length > 0
-        ? `Versions connues de ce clone : ${known.join(', ')}.`
-        : 'Ce dépôt ne publie aucun tag de version ; une boutique ne se met à niveau que vers un tag immuable (ADR 0003).',
-    );
-  }
-  reporter.ok(`tag ${target.tag} récupéré depuis « ${CORE_REMOTE} »`);
+  const state = coreState(shop, { offline: true });
 
   // ------------------------------------------------ 2. le sens de la marche
   //
   // The branch is decided here rather than further down, because whether this
   // run is a FRESH upgrade or the RESUMPTION of one is decided by which branch
-  // is checked out.
+  // is checked out — and the heading already says where the step starts.
   const branch = branchName ? String(branchName) : upgradeBranch(target.tag);
   const onUpgradeBranch = currentBranch(root) === branch;
   // The base of the pull request: the branch the operator started from. On a
@@ -354,6 +370,24 @@ export function upgradeShop({
   // shop merged, unbumped and unproposed, which is the worst of the three
   // states.
   const resuming = alreadyMerged && onUpgradeBranch;
+  // On a resumption the tag is already merged, so `mergedTag` IS the target:
+  // where the step started is read from the merge that brought it, whose first
+  // parent is the shop before the step. The heading said « v0.3.26 → v0.3.26 »
+  // on the pilot's resumed upgrade (certification, step 11).
+  const fromTag = resuming ? previousCoreTag(root, target.tag) : state.core.mergedTag;
+
+  reporter.section(`Boutique ${slug} — socle ${fromTag ?? 'inconnu'} → ${target.tag}`);
+  if (!hasTag(root, target.tag)) {
+    const known = localCoreTags(root);
+    throw inputError(
+      `le socle ne publie pas de tag « ${target.tag} ».`,
+      known.length > 0
+        ? `Versions connues de ce clone : ${known.join(', ')}.`
+        : 'Ce dépôt ne publie aucun tag de version ; une boutique ne se met à niveau que vers un tag immuable (ADR 0003).',
+    );
+  }
+  reporter.ok(`tag ${target.tag} récupéré depuis « ${CORE_REMOTE} »`);
+
   if (alreadyMerged && !resuming) {
     reporter.ok(`déjà sur ${target.tag} ; rien à fusionner.`);
     return { shop: state.shop, from: state.core.merged, to: target.version, changed: false, upToDate: true };
@@ -366,9 +400,6 @@ export function upgradeShop({
   }
 
   // ---------------------------------------------------- 3. ce que le pas fait
-  // On a resumption the tag is already merged, so `mergedTag` IS the target and
-  // the step's content has to be read from the version before it.
-  const fromTag = resuming ? (state.tags.local.filter((tag) => compareVersions(tag, target.version) < 0).at(-1) ?? null) : state.core.mergedTag;
   const fromVersion = fromTag ? versionFromTag(fromTag) : null;
   const notes = migrationNotes(root, target.tag, { from: fromVersion });
   const migrations = fromTag ? pendingMigrations(root, fromTag, target.tag) : [];
@@ -426,14 +457,18 @@ export function upgradeShop({
   }
 
   const merge = resuming
-    ? { ok: true, conflicts: [], output: '' }
+    ? { ok: true, conflicts: [], resolved: [], output: '' }
     : mergeCoreTag(root, target.tag, { message: `Fusionner le socle ${target.tag}` });
+  const generatedResolved = merge.resolved.length > 0
+    ? `conflit sur ${merge.resolved.length} fichier${merge.resolved.length > 1 ? 's' : ''} généré${merge.resolved.length > 1 ? 's' : ''}, repris du socle : ${merge.resolved.join(', ')}`
+    : null;
   if (!merge.ok) {
     const aborted = abortOnConflict ? abortMerge(root) : false;
     throw verificationError(
       `la fusion de ${target.tag} entre en conflit sur ${merge.conflicts.length} fichier${merge.conflicts.length > 1 ? 's' : ''}.`,
       [
         merge.conflicts.map((entry) => `  ${entry.path} (${entry.owner})`).join('\n'),
+        ...(generatedResolved && !aborted ? [`Déjà résolu : ${generatedResolved} ; la reprise le rend à nouveau.`] : []),
         aborted
           ? `Fusion défaite ; la branche ${branch} est revenue à son état d'avant.`
           : `Résolvez dans ${root}, puis \`git commit\` et relancez la commande — elle reprend la branche ${branch}. \`git merge --abort\` défait tout.`,
@@ -441,6 +476,7 @@ export function upgradeShop({
       { branch, conflicts: merge.conflicts, aborted },
     );
   }
+  if (generatedResolved) reporter.ok(generatedResolved);
   if (!resuming) reporter.ok(`socle ${target.tag} fusionné`);
 
   // ------------------------------------- 5. le manifeste et les fichiers générés
@@ -453,11 +489,17 @@ export function upgradeShop({
   const manifestPath = resolve(root, shop.file ?? CLIENT_MANIFEST);
   writeFileSync(manifestPath, withCoreVersion(readFileSync(manifestPath, 'utf8'), target.version));
   run('node', ['scripts/prepare-client.mjs', slug], { cwd: root, stdio: 'ignore' });
+  // And the files the ownership gate renders, by the new core's script: a
+  // shop's .github/dependabot.yml is the core's rendered for a shop (ticket
+  // #81), and the merge took the core's copy if the two conflicted.
+  capture('node', ['scripts/check-paths.mjs', '--write'], { cwd: root, allowFailure: true });
   const bump = commitAll(root, `Passer la boutique ${slug} au socle ${target.tag}`);
-  reporter.ok(`manifeste à ${target.version}, configuration Wrangler rendue${bump.committed ? '' : ' (rien à valider)'}`);
+  reporter.ok(`manifeste à ${target.version}, configuration Wrangler et fichiers générés rendus${bump.committed ? '' : ' (rien à valider)'}`);
 
   // ------------------------------------------------------- 6. les portes
   let checks = [];
+  /** @type {ReturnType<typeof runCoreChangeGate>|null} */
+  let coreChange = null;
   if (verify) {
     const gates = runShopGates(root);
     checks = gates.checks;
@@ -470,6 +512,31 @@ export function upgradeShop({
         `la boutique ne passe plus ses propres portes après la fusion de ${target.tag}.`,
         `La branche ${branch} est conservée dans ${root} pour être lue. Rien n'a été poussé ni déployé.`,
         { branch, checks },
+      );
+    }
+
+    // The pull request's own gate (ticket #86). Not a refusal: the merge is
+    // sound and a core file both sides edited is the ADR 0003 case, which an
+    // approval settles. What was wrong is the ✓ printed here before CI's ✗.
+    coreChange = runCoreChangeGate(root, base);
+    if (!coreChange.evaluated) {
+      reporter.warn(
+        `porte core-change non évaluée : ${coreChange.reason}`,
+        'La CI de la pull request la jugera : le job « File ownership » dit quels fichiers du cœur demandent une approbation.',
+      );
+    } else if (coreChange.core.length === 0) {
+      reporter.ok('porte core-change : aucun fichier du cœur à approuver');
+    } else if (coreChange.approved) {
+      reporter.ok(`porte core-change : ${coreChange.core.length} fichier${coreChange.core.length > 1 ? 's' : ''} du cœur, approuvé${coreChange.core.length > 1 ? 's' : ''} par ${coreChange.approved}`);
+    } else {
+      reporter.warn(
+        `porte core-change : ${coreChange.core.length} fichier${coreChange.core.length > 1 ? 's' : ''} du cœur sans approbation, le job « File ownership » de la pull request échouera.`,
+        [
+          ...coreChange.core.slice(0, 10).map((path) => `  ${path}`),
+          ...(coreChange.core.length > 10 ? [`  … et ${coreChange.core.length - 10} autres`] : []),
+          `La boutique les avait modifiés et ${target.tag} aussi : la fusion n'est l'exacte copie ni de l'un ni de l'autre (ADR 0003).`,
+          'Relisez-les, puis approuvez : étiquette `core-change` sur la pull request, ou un commit portant le trailer `Approves-core-change: <raison>`.',
+        ].join('\n'),
       );
     }
   } else {
@@ -491,7 +558,7 @@ export function upgradeShop({
       branch,
       base,
       title: `Socle ${target.tag}`,
-      body: pullRequestBody({ slug, from: fromVersion, target, migrations, notes, drift: state.drift }),
+      body: pullRequestBody({ slug, from: fromVersion, target, migrations, notes, drift: state.drift, coreChange }),
     });
     reporter.ok(`pull request ${pullRequest.created ? 'ouverte' : 'déjà ouverte'}${pullRequest.url ? ` : ${pullRequest.url}` : ''}`);
   }
@@ -512,6 +579,7 @@ export function upgradeShop({
     notes: notes.map(({ version, file }) => ({ version, file })),
     drift: state.drift,
     checks,
+    coreChange: coreChange && { evaluated: coreChange.evaluated, paths: coreChange.core, approved: coreChange.approved },
     pullRequest,
   };
 }
@@ -524,7 +592,7 @@ export function upgradeShop({
  * this shop had already diverged on. The last one is the interesting column: it
  * is the list of places where the merge made a choice.
  */
-export function pullRequestBody({ slug, from, target, migrations, notes, drift }) {
+export function pullRequestBody({ slug, from, target, migrations, notes, drift, coreChange = null }) {
   const lines = [
     `Mise à niveau du socle de **${slug}** : ${from ? `v${from}` : 'version inconnue'} → **${target.tag}**.`,
     '',
@@ -546,6 +614,27 @@ export function pullRequestBody({ slug, from, target, migrations, notes, drift }
     if (drift.length > 20) lines.push(`- … et ${drift.length - 20} autres`);
     lines.push('', 'C\'est là que la fusion a dû choisir. À relire en premier.', '');
   }
-  lines.push('## Avant de fusionner', '', '- [ ] `npm run verify` vert', '- [ ] `shopctl deploy --env staging` puis smoke test', '- [ ] notes de migration appliquées', '');
+  // The files the File ownership job will name (ticket #86), said where the
+  // reviewer reads first rather than discovered in a red check.
+  const toApprove = coreChange?.evaluated && !coreChange.approved ? coreChange.core : [];
+  if (toApprove.length > 0) {
+    lines.push(`## Écarts du cœur à approuver (${toApprove.length})`, '');
+    lines.push(
+      `La boutique avait modifié ces fichiers du cœur, et ${target.tag} aussi : la fusion n'est l'exacte copie ni de l'un ni de l'autre, et le job « File ownership » échoue tant qu'ils ne sont pas approuvés (ADR 0003).`,
+      '',
+    );
+    for (const path of toApprove.slice(0, 20)) lines.push(`- \`${path}\``);
+    if (toApprove.length > 20) lines.push(`- … et ${toApprove.length - 20} autres`);
+    lines.push('', 'Relisez-les, puis posez l\'étiquette `core-change` sur cette pull request, ou poussez un commit portant le trailer `Approves-core-change: <raison>`.', '');
+  }
+  lines.push(
+    '## Avant de fusionner',
+    '',
+    '- [ ] `npm run verify` vert',
+    '- [ ] `shopctl deploy --env staging` puis smoke test',
+    '- [ ] notes de migration appliquées',
+    ...(toApprove.length > 0 ? ['- [ ] écarts du cœur relus et approuvés'] : []),
+    '',
+  );
   return lines.join('\n');
 }

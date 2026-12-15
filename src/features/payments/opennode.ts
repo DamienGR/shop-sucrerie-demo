@@ -12,6 +12,8 @@ import {
   pendingToPaidOrder,
 } from './lightning/pending';
 import { toMajorUnits } from '../../money';
+import { t } from '../i18n';
+import { readStoreName } from '../settings/storeName';
 
 /**
  * OpenNode — hosted Lightning checkout (custodial processor). Behaves like Stripe:
@@ -49,10 +51,13 @@ export function createOpenNodeProvider(
       // Shipping is charged only when the in-app step already priced it against a
       // submitted address; the hosted OpenNode page cannot collect one.
       const shippingCents = params.selectedShipping?.amountCents ?? 0;
-      const totalCents =
-        params.lineItems.reduce((s, l) => s + l.amountCents * l.quantity, 0) + shippingCents;
+      const subtotalCents = params.lineItems.reduce((s, l) => s + l.amountCents * l.quantity, 0);
+      // A discount code comes off the items, never the delivery (ADR 0033).
+      const discountCents = Math.min(params.discount?.amountCents ?? 0, subtotalCents);
+      const totalCents = subtotalCents - discountCents + shippingCents;
       const origin = new URL(params.successUrl).origin;
       const publicId = params.metadata?.public_id ?? crypto.randomUUID();
+      const storeName = await readStoreName(db);
 
       const res = await fetch(`${base}/v1/charges`, {
         method: 'POST',
@@ -60,7 +65,10 @@ export function createOpenNodeProvider(
         body: JSON.stringify({
           amount: toMajorUnits(totalCents, currency), // OpenNode wants the fiat main-unit amount (currency-scaled)
           currency: currency.toUpperCase(),
-          description: `Order ${publicId.slice(0, 8)}`,
+          description: t('payment.invoice.description', {
+            boutique: storeName,
+            reference: publicId.slice(0, 8),
+          }),
           order_id: publicId,
           // Per-provider route so OpenNode is verified as OpenNode even when it
           // ISN'T the store's default rail (the bare /api/webhook route verifies
@@ -89,10 +97,12 @@ export function createOpenNodeProvider(
         amountSat: null,
         amountTotalCents: totalCents,
         currency,
-        email: params.selectedShipping?.email ?? null,
+        email: params.selectedShipping?.email ?? params.customerEmail ?? null,
         itemsJson: params.orderItemsJson ?? null,
+        discountCents,
         shippingCents,
         shippingLabel: params.selectedShipping?.label ?? null,
+        shippingInstructions: params.selectedShipping?.instructions ?? null,
         shippingWeightGrams: params.selectedShipping?.weightGrams ?? null,
         deliveryMethod: params.selectedShipping?.deliveryMethod ?? null,
         shipAddressJson: params.selectedShipping

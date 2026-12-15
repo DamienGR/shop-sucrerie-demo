@@ -1,6 +1,22 @@
 import MarkdownIt from 'markdown-it';
 import type { MarkdownIt as MarkdownItInstance, Token } from 'markdown-it';
 import { mediaUrl } from '../media/url.ts';
+import { isPlaceMapInfo, parsePlace, type ParsedPlace } from '../maps/place.ts';
+import {
+  placeErrorMessage,
+  renderPlaceErrors,
+  renderPlaceMap,
+  type PlaceMapOptions,
+} from '../maps/render.ts';
+import { tileGrid, type Tile } from '../maps/tiles.ts';
+import { mediaSideOf } from './mediaSide.ts';
+import {
+  installBlocks,
+  renderBoxProblems,
+  renderColumnsProblems,
+  type BoxProblem,
+  type ColumnsProblem,
+} from './blocks.ts';
 
 /**
  * Server-only Markdown renderer, shared by the storefront route and the admin
@@ -21,6 +37,11 @@ const md = new MarkdownIt({
   breaks: false,
   typographer: false,
 });
+// The reader behind the excerpt and the media and map extraction knows the
+// named blocks (blocks.ts), whatever the caller renders: a `::: colonnes` line
+// is never words of a meta description, and a photo in a column is a photo
+// the page uses.
+installBlocks(md);
 
 /** Root-relative media reference the editor inserts: /images/<key>. */
 const LOCAL_IMAGE_PREFIX = '/images/';
@@ -57,6 +78,33 @@ function inlineTextOf(tokens: Token[]): string {
     .join('');
 }
 
+/**
+ * How wide a photo of a row is drawn (base.css): half the measure on a
+ * phone; past it, a share of a measure of 48 to 72rem, two to four to a line.
+ * 30rem covers a row of two in the wide layout without fetching a desktop
+ * original for a row of four.
+ */
+export const ROW_IMAGE_SIZES = '(min-width: 640px) 30rem, 50vw';
+
+/** The `src`, and the ladder with its sizes, of one photo of a row. */
+export interface RowImageSources {
+  src: string;
+  srcset?: string;
+  sizes?: string;
+}
+
+/**
+ * The attribute the renderer puts on a row's links, and only there: a
+ * merchant's text cannot write it, since `html: false` escapes the `>` after
+ * it. The page route loads the lightbox only where it finds one.
+ */
+const LIGHTBOX_LINK = ' data-lightbox>';
+
+/** Whether rendered HTML holds a photo the lightbox opens. */
+export function usesLightbox(html: string): boolean {
+  return html.includes(LIGHTBOX_LINK);
+}
+
 export interface RenderOptions {
   /** config.images.baseUrl — lets page images use a custom image origin. */
   baseUrl?: string;
@@ -76,6 +124,51 @@ export interface RenderOptions {
    * behaviour, so a page mixing measured and unmeasured images still works.
    */
   dimensions?: Map<string, { width: number; height: number }>;
+  /**
+   * Draw ```carte blocks as the map of a place (ADR 0029). Content pages only:
+   * a renderer called without it — a product description, a theme's text —
+   * leaves the block the code block it always was.
+   */
+  placeMaps?: PlaceMapOptions & {
+    /**
+     * Admin preview: say what is wrong with a block it cannot draw. The
+     * storefront draws nothing there instead; the save already said why.
+     */
+    showErrors?: boolean;
+  };
+  /**
+   * Make each photo of a row a link to the photo itself (ticket #205), which
+   * the page's lightbox (`Lightbox.astro`) opens over the page; without
+   * JavaScript, the link opens the photo. Content pages and their preview
+   * only: a row in a product description stays a row of pictures.
+   */
+  lightbox?: boolean;
+  /**
+   * Lighter sources for the photos of a row (ticket #205): a square a
+   * quarter of the measure wide needs no original from a phone. Null, or no
+   * function, keeps the original, which is what a shop without on-demand
+   * image delivery serves. The lightbox's link keeps the original either way.
+   */
+  rowImageSources?: (key: string) => RowImageSources | null;
+  /**
+   * Read the named `:::` blocks (blocks.ts, ADR 0030): columns. Content pages,
+   * their preview and a page model's zones: a renderer called without it
+   * leaves `::: colonnes` the text it always was.
+   */
+  blocks?: {
+    /**
+     * Admin preview: say what is wrong with a block above it. The storefront
+     * draws the block anyway, as well as it can; nothing is lost.
+     */
+    showErrors?: boolean;
+  };
+  /**
+   * The `id` of each heading, from its plain text and level; `undefined`
+   * leaves one without. The admin guide's anchors (ticket #188): a page body
+   * renders without it, so no merchant heading can claim an id the page's own
+   * markup uses.
+   */
+  headingId?: (text: string, level: number) => string | undefined;
 }
 
 /**
@@ -87,14 +180,25 @@ export interface RenderOptions {
 function installImageRule(
   instance: MarkdownItInstance,
   baseUrl: string,
-  dimensions?: RenderOptions['dimensions'],
+  options: Pick<RenderOptions, 'dimensions' | 'lightbox' | 'rowImageSources'>,
 ): void {
-  instance.renderer.rules.image = (tokens, idx, options, _env, self) => {
+  const { dimensions } = options;
+  instance.renderer.rules.image = (tokens, idx, renderOptions, _env, self) => {
     const token = tokens[idx];
     // attrGet is typed string | number since markdown-it 15; src is always a string.
     const src = String(token.attrGet('src') ?? '');
     const key = localKeyFromSrc(src, baseUrl);
     if (key) token.attrSet('src', mediaUrl(key, baseUrl));
+    // The photo itself, before a row's lighter sources replace it: what the
+    // lightbox shows, and what its link opens without JavaScript.
+    const original = String(token.attrGet('src') ?? '');
+    const inRow = token.meta?.row === true;
+    const sources = inRow && key ? options.rowImageSources?.(key) : null;
+    if (sources) {
+      token.attrSet('src', sources.src);
+      if (sources.srcset) token.attrSet('srcset', sources.srcset);
+      if (sources.sizes) token.attrSet('sizes', sources.sizes);
+    }
     // markdown-it's DEFAULT image rule fills `alt` from the token's inline
     // children; overriding the rule means doing it here too. Without this every
     // image renders alt="" — the alt text an author typed is silently dropped.
@@ -112,7 +216,169 @@ function installImageRule(
     }
     // renderToken escapes attribute values, and alt text goes through the
     // default renderer, so neither can break out into markup.
-    return self.renderToken(tokens, idx, options);
+    const image = self.renderToken(tokens, idx, renderOptions);
+    if (!inRow || !options.lightbox) return image;
+    // The href is the source markdown-it already checked against its scheme
+    // blocklist, escaped like any attribute.
+    return `<a href="${instance.utils.escapeHtml(original)}"${LIGHTBOX_LINK}${image}</a>`;
+  };
+}
+
+/** Every image among inline tokens, a link's included. */
+function imagesIn(tokens: Token[]): Token[] {
+  return tokens.flatMap((token) =>
+    token.type === 'image' ? [token] : token.children?.length ? imagesIn(token.children) : [],
+  );
+}
+
+/** What separates the images of a row: a line break, or nothing but spaces. */
+function isGap(token: Token): boolean {
+  return (
+    token.type === 'softbreak' ||
+    token.type === 'hardbreak' ||
+    (token.type === 'text' && token.content.trim() === '')
+  );
+}
+
+/**
+ * The paragraphs that stand at the top of the body, or at the top of a
+ * column or a box (blocks.ts): each is a page of its own width, where a photo
+ * moves and a row lines up as they do in the body. A paragraph in a list, a
+ * quote or anything else does not.
+ */
+function topLevelParagraphs(tokens: Token[]): Set<number> {
+  const found = new Set<number>();
+  const open: string[] = [];
+  tokens.forEach((token, idx) => {
+    if (token.type === 'paragraph_open') {
+      const parent = open.at(-1);
+      if (parent === undefined || parent === 'minshop_column_open' || parent === 'minshop_box_open') found.add(idx);
+    }
+    if (token.nesting === 1) open.push(token.type);
+    else if (token.nesting === -1) open.pop();
+  });
+  return found;
+}
+
+/**
+ * A paragraph that holds one image and nothing else is a photo of the page,
+ * and says so: `markdown-media`, which base.css starts below a photo set
+ * beside its text. When that image's title is a side word (mediaSide.ts,
+ * ticket #195), the paragraph also takes the side's class, from a closed list.
+ *
+ * A paragraph that holds several images and nothing else — written one under
+ * the other with no blank line, which Markdown joins into one paragraph — is
+ * a row of photos (ticket #194): `markdown-gallery`, which base.css lays out
+ * as a row. CSS alone cannot tell it from a sentence that holds two images
+ * (`p:has(> img + img)` takes both), hence the class. A line break that ends
+ * in two spaces or a backslash would be a `<br>` among the photos: in a row
+ * it is the line break any other one is. Each photo of a row is marked for
+ * the image rule, which can link it to itself for the lightbox (ticket #205).
+ *
+ * The word itself never reaches the page, wherever the image stands: in
+ * `title` it would be a tooltip reading « gauche ». Only a photo at the top
+ * level of the body moves; one inside a sentence, a list, a quote or a row of
+ * photos stays where it is. Any other title stays a title.
+ */
+function installMediaRule(instance: MarkdownItInstance): void {
+  instance.core.ruler.push('minshop_media', (state) => {
+    const atTop = topLevelParagraphs(state.tokens);
+    state.tokens.forEach((token, idx) => {
+      if (token.type !== 'inline') return;
+      const children = token.children ?? [];
+      const images = imagesIn(children);
+      if (images.length === 0) return;
+      const sides = images.map((image) => mediaSideOf(String(image.attrGet('title') ?? '')));
+      images.forEach((image, i) => {
+        if (sides[i] && image.attrs) image.attrs = image.attrs.filter(([name]) => name !== 'title');
+      });
+
+      const open = state.tokens[idx - 1];
+      if (open?.type !== 'paragraph_open' || !atTop.has(idx - 1) || open.hidden) return;
+      const content = children.filter((child) => !isGap(child));
+      if (!content.every((child) => child.type === 'image')) return;
+      if (content.length === 1) {
+        open.attrJoin('class', 'markdown-media');
+        if (sides[0]) open.attrJoin('class', `markdown-media--${sides[0]}`);
+        return;
+      }
+      open.attrJoin('class', 'markdown-gallery');
+      // For the image rule: a row's photo may take lighter sources and a link
+      // to itself (ticket #205); a photo anywhere else takes neither.
+      for (const image of content) image.meta = { ...image.meta, row: true };
+      token.children = children.map((child) =>
+        child.type === 'hardbreak' ? new state.Token('softbreak', 'br', 0) : child,
+      );
+    });
+  });
+}
+
+/**
+ * A ```carte fence becomes a map, built from the parsed place and never from
+ * the block's text (features/maps/render.ts). Every other fence keeps
+ * markdown-it's own rule.
+ */
+function installPlaceMapRule(
+  instance: MarkdownItInstance,
+  maps: NonNullable<RenderOptions['placeMaps']>,
+  sourceMap: boolean,
+): void {
+  const fence = instance.renderer.rules.fence;
+  instance.renderer.rules.fence = (tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    if (!isPlaceMapInfo(token.info)) {
+      return fence ? fence(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options);
+    }
+    const fenceLine = (token.map?.[0] ?? 0) + 1;
+    // The same plumbing renderToken adds to every other block, from numbers only.
+    const source =
+      sourceMap && token.map
+        ? ` data-source-line="${token.map[0] + 1}" data-source-end="${token.map[1] + 1}"`
+        : '';
+    const parsed = parsePlace(token.content);
+    if ('errors' in parsed) {
+      return maps.showErrors ? renderPlaceErrors(parsed.errors, fenceLine, source) : '';
+    }
+    return renderPlaceMap(parsed.place, maps, source);
+  };
+}
+
+/**
+ * The named blocks, read and drawn. Their markup is the default renderer's
+ * from tokens blocks.ts wrote: a tag and classes from closed lists, plus the
+ * editor's source lines. The preview adds, above a block it had to draw as
+ * well as it could, what is wrong with it.
+ */
+function installBlocksRendering(instance: MarkdownItInstance, showErrors: boolean): void {
+  installBlocks(instance);
+  if (!showErrors) return;
+  instance.renderer.rules.minshop_columns_open = (tokens, idx, options, _env, self) => {
+    const problems = (tokens[idx].meta?.problems ?? []) as ColumnsProblem[];
+    return renderColumnsProblems(problems) + self.renderToken(tokens, idx, options);
+  };
+  instance.renderer.rules.minshop_box_open = (tokens, idx, options, _env, self) => {
+    const problems = (tokens[idx].meta?.problems ?? []) as BoxProblem[];
+    return renderBoxProblems(problems) + self.renderToken(tokens, idx, options);
+  };
+}
+
+/**
+ * An `id` on each heading the caller names. The text is the heading's plain
+ * text (the alt-text rule's), so `**gras**` in a title does not reach the id;
+ * renderToken escapes the value like any attribute.
+ */
+function installHeadingIdRule(
+  instance: MarkdownItInstance,
+  headingId: NonNullable<RenderOptions['headingId']>,
+): void {
+  const open = instance.renderer.rules.heading_open;
+  instance.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    const inline = tokens[idx + 1];
+    const text = inline?.type === 'inline' ? inlineTextOf(inline.children ?? []) : '';
+    const id = headingId(text, Number(token.tag.slice(1)));
+    if (id) token.attrSet('id', id);
+    return open ? open(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options);
   };
 }
 
@@ -124,7 +390,11 @@ export function renderMarkdown(markdown: string, options: RenderOptions = {}): s
     breaks: false,
     typographer: false,
   });
-  installImageRule(instance, baseUrl, options.dimensions);
+  installImageRule(instance, baseUrl, options);
+  installMediaRule(instance);
+  if (options.placeMaps) installPlaceMapRule(instance, options.placeMaps, options.sourceMap === true);
+  if (options.headingId) installHeadingIdRule(instance, options.headingId);
+  if (options.blocks) installBlocksRendering(instance, options.blocks.showErrors === true);
 
   if (options.sourceMap) {
     // Block tokens carry `map: [startLine, endLine]`. Stamping the start line on
@@ -158,8 +428,15 @@ export function markdownExcerpt(markdown: string, maxLength = 160): string {
     .filter((token) => token.type === 'inline')
     .map((token) =>
       (token.children ?? [])
-        .filter((child) => child.type === 'text' || child.type === 'code_inline')
-        .map((child) => child.content)
+        // A wrapped line is a softbreak token with no content: it stands for a
+        // space, or the words on either side of it run together.
+        .map((child) =>
+          child.type === 'softbreak' || child.type === 'hardbreak'
+            ? ' '
+            : child.type === 'text' || child.type === 'code_inline'
+              ? child.content
+              : '',
+        )
         .join(''),
     )
     .join(' ')
@@ -196,4 +473,49 @@ export function extractMediaKeys(markdown: string, options: RenderOptions = {}):
   // A Set keeps insertion order, so repeated references collapse to one entry
   // and page_media never gets a duplicate row.
   return [...keys];
+}
+
+/**
+ * Whether the text holds an image, from this store or anywhere: a text that
+ * takes none (a shipping rate's instructions, ticket #237) is refused on save
+ * rather than rendered without it. From parser tokens, like extractMediaKeys,
+ * so `![x](y)` written inside a code block is text and refuses nothing.
+ */
+export function markdownHasImage(markdown: string): boolean {
+  const walk = (tokens: ReturnType<typeof md.parse>): boolean =>
+    tokens.some((token) => token.type === 'image' || (token.children?.length ? walk(token.children) : false));
+  return walk(md.parse(markdown, {}));
+}
+
+/**
+ * Every ```carte block of a body, parsed, with the line its fence opens on.
+ * From parser tokens, like extractMediaKeys: a ```carte written inside another
+ * code block, or indented as code, is text and draws nothing.
+ */
+export function placeMapBlocks(markdown: string): Array<{ fenceLine: number; parsed: ParsedPlace }> {
+  return md
+    .parse(markdown, {})
+    .filter((token) => token.type === 'fence' && isPlaceMapInfo(token.info))
+    .map((token) => ({ fenceLine: (token.map?.[0] ?? 0) + 1, parsed: parsePlace(token.content) }));
+}
+
+/** What is wrong with the body's maps, one message per problem; [] when none. */
+export function placeMapProblems(markdown: string): string[] {
+  return placeMapBlocks(markdown).flatMap(({ fenceLine, parsed }) =>
+    'errors' in parsed ? parsed.errors.map((error) => placeErrorMessage(error, fenceLine)) : [],
+  );
+}
+
+/**
+ * Whether one of the body's maps draws this tile. The tile route asks it on a
+ * cache miss, and refuses every other tile: what makes it a relay for the
+ * shop's own maps rather than an open proxy to the tile server.
+ */
+export function placeMapsDrawTile(markdown: string, tile: Tile): boolean {
+  return placeMapBlocks(markdown).some(({ parsed }) => {
+    if ('errors' in parsed || parsed.place.zoom !== tile.z) return false;
+    return tileGrid(parsed.place.lat, parsed.place.lon, parsed.place.zoom).tiles.some(
+      (drawn) => drawn !== null && drawn.x === tile.x && drawn.y === tile.y,
+    );
+  });
 }

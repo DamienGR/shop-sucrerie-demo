@@ -1,5 +1,6 @@
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import { withPublicId } from '../ids/publicId.ts';
+import { withCardVariants, type ListedProduct } from './cardVariants.ts';
 
 export interface Product {
   id: number;
@@ -28,6 +29,32 @@ export interface Product {
   /** Precomputed semantic neighbours as a JSON id array; null = not computed yet
    *  (see migration 0024 / features/search relatedIds). */
   related_ids: string | null;
+  /** Tags the theme reads, comma-joined slugs (migration 0053, features/
+   *  products/tags.ts); null = none. */
+  tags: string | null;
+  /** What a search engine shows of the product page (migration 0057,
+   *  features/seo/fields.ts); null = derived from the name and description. */
+  seo_title: string | null;
+  seo_description: string | null;
+  /** The technical sheet (migration 0071, ticket #309): a JSON object of the
+   *  theme's field keys and the merchant's values (features/productFields/
+   *  fields.ts); null = none. */
+  fields: string | null;
+  /** The net quantity, number and unit (migration 0072, ticket #310): what
+   *  the price per kilo or per litre is computed from (features/products/
+   *  netQuantity.ts); null = none. A variant without its own inherits it. */
+  net_quantity: number | null;
+  net_unit: string | null;
+  /** A reduction the merchant declared (migration 0075, ticket #316): a
+   *  percentage off every price of the product, from a first day to an
+   *  optional last day of the shop's calendar (features/products/sale.ts).
+   *  Null = none. */
+  sale_percent: number | null;
+  sale_starts_on: string | null;
+  sale_ends_on: string | null;
+  /** When the page last changed for a visitor (migration 0067, ticket #277):
+   *  the sitemap's <lastmod>. NULL = not since the migration. */
+  updated_at: string | null;
   created_at: string;
 }
 
@@ -42,12 +69,29 @@ export interface ProductFields {
   active: number;
   weight_grams: number | null;
   requires_shipping: number;
+  /** Already normalised and joined (storeTags). */
+  tags: string | null;
+  /** Plain text, one line; the description at most 160 characters. */
+  seo_title: string | null;
+  seo_description: string | null;
+  /** A positive number of a NET_UNITS unit, or both null (`parseNetQuantity()`). */
+  net_quantity: number | null;
+  net_unit: string | null;
 }
 
 /** Full input for create/update — form fields plus resolved image key + slug. */
 export interface ProductInput extends ProductFields {
   image_key: string | null;
   slug: string;
+  /** The technical sheet as stored (`parseProductFieldsForm()`), merged with
+   *  what the row held: a key the theme no longer declares is kept. */
+  fields: string | null;
+}
+
+/** The storefront's page of active products, as SQL: bound (limit, offset).
+ *  Exported so a listing can wrap it (features/products/cardVariants.ts). */
+export function listProductsSql(orderBy = 'created_at DESC'): string {
+  return `SELECT * FROM products WHERE active = 1 ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
 }
 
 /** listProducts, unexecuted — for a batched read (categories/db.ts says why). */
@@ -57,11 +101,7 @@ export function listProductsStatement(
   offset = 0,
   orderBy = 'created_at DESC',
 ): D1PreparedStatement {
-  return db
-    .prepare(
-      `SELECT * FROM products WHERE active = 1 ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-    )
-    .bind(limit, offset);
+  return db.prepare(listProductsSql(orderBy)).bind(limit, offset);
 }
 
 /** A page of active products for the storefront, newest first. */
@@ -72,6 +112,21 @@ export async function listProducts(
   orderBy = 'created_at DESC',
 ): Promise<Product[]> {
   const { results } = await listProductsStatement(db, limit, offset, orderBy).all<Product>();
+  return results ?? [];
+}
+
+/** listProducts with each row's active variants (`card_variants`), for a
+ *  surface that says a product's price: llms.txt (ticket #280). */
+export async function listListedProducts(
+  db: D1Database,
+  limit: number,
+  offset = 0,
+  orderBy = 'created_at DESC',
+): Promise<ListedProduct[]> {
+  const { results } = await db
+    .prepare(withCardVariants(listProductsSql(orderBy), orderBy))
+    .bind(limit, offset)
+    .all<ListedProduct>();
   return results ?? [];
 }
 
@@ -205,6 +260,19 @@ export async function getProductsByIds(db: D1Database, ids: number[]): Promise<P
   return ids.map((id) => byId.get(id)).filter((p): p is Product => p !== undefined);
 }
 
+/** getProductsByIds as cards read them, the variants included (ticket #161):
+ *  the stored semantic neighbours of a product page. Same order rule. */
+export async function getListedProductsByIds(db: D1Database, ids: number[]): Promise<ListedProduct[]> {
+  if (ids.length === 0) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(withCardVariants(`SELECT * FROM products WHERE id IN (${placeholders}) AND active = 1`))
+    .bind(...ids)
+    .all<ListedProduct>();
+  const byId = new Map((results ?? []).map((p) => [p.id, p]));
+  return ids.map((id) => byId.get(id)).filter((p): p is ListedProduct => p !== undefined);
+}
+
 /** Active products for many public IDs in one cart-resolution read. */
 export async function getProductsByPublicIds(
   db: D1Database,
@@ -282,6 +350,7 @@ export async function addProductImage(
       .bind(productId, imageKey, (row?.m ?? -1) + 1, publicId)
       .run(),
   );
+  await touchProduct(db, productId);
 }
 
 export async function getProductImage(
@@ -410,30 +479,61 @@ export async function getProductBySlug(db: D1Database, slug: string): Promise<Pr
   return db.prepare('SELECT * FROM products WHERE slug = ?').bind(slug).first<Product>();
 }
 
-/** Insert a product and return its new id (needed for category links). */
+/**
+ * A new row under a product — a variant, an extra, a field, a photo, a
+ * category — changes its page: the date the sitemap gives it moves (ticket
+ * #277). Updates and deletes move it through the triggers of migration 0067;
+ * an insert is the code's to say, since `shopctl restore` inserts too.
+ */
+export function touchProductStatement(db: D1Database, productId: number): D1PreparedStatement {
+  return db.prepare("UPDATE products SET updated_at = datetime('now') WHERE id = ?").bind(productId);
+}
+
+export async function touchProduct(db: D1Database, productId: number): Promise<void> {
+  await touchProductStatement(db, productId).run();
+}
+
+/** Insert a product and return its new id (needed for category links). Its
+ *  first price starts its history (migration 0075, ticket #316) in the same
+ *  batch: an INSERT is the writer's to record, a change the trigger's. */
 export async function createProduct(db: D1Database, p: ProductInput): Promise<number> {
   return withPublicId('product', async (publicId) => {
-    const row = await db
-      .prepare(
-        `INSERT INTO products (name, slug, sku, description, price_cents, currency, image_key, stock, active, weight_grams, requires_shipping, public_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING id`,
-      )
-      .bind(p.name, p.slug, p.sku, p.description, p.price_cents, p.currency, p.image_key, p.stock, p.active, p.weight_grams, p.requires_shipping, publicId)
-      .first<{ id: number }>();
-    return row!.id;
+    const [inserted] = await db.batch([
+      db
+        .prepare(
+          `INSERT INTO products (name, slug, sku, description, price_cents, currency, image_key, stock, active, weight_grams, requires_shipping, tags, seo_title, seo_description, fields, net_quantity, net_unit, public_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+           RETURNING id`,
+        )
+        .bind(p.name, p.slug, p.sku, p.description, p.price_cents, p.currency, p.image_key, p.stock, p.active, p.weight_grams, p.requires_shipping, p.tags, p.seo_title, p.seo_description, p.fields, p.net_quantity, p.net_unit, publicId),
+      db
+        .prepare('INSERT INTO price_history (product_id, variant_id, price_cents) SELECT id, NULL, price_cents FROM products WHERE public_id = ?')
+        .bind(publicId),
+    ]);
+    return (inserted.results as { id: number }[])[0].id;
   });
 }
 
-export async function updateProduct(db: D1Database, id: number, p: ProductInput): Promise<void> {
+/**
+ * Write a product's fields. `stock: null` leaves the stock as it is: the
+ * product form counts it separately, guarded on the value it showed
+ * (`countStock()`, ticket #292), so a save that corrects a description never
+ * writes back a stock a sale has since moved.
+ */
+export async function updateProduct(
+  db: D1Database,
+  id: number,
+  p: Omit<ProductInput, 'stock'> & { stock: number | null },
+): Promise<void> {
   await db
     .prepare(
       `UPDATE products
-         SET name = ?, slug = ?, sku = ?, description = ?, price_cents = ?, currency = ?, image_key = ?, stock = ?, active = ?,
-             weight_grams = ?, requires_shipping = ?
+         SET name = ?, slug = ?, sku = ?, description = ?, price_cents = ?, currency = ?, image_key = ?, stock = COALESCE(?, stock), active = ?,
+             weight_grams = ?, requires_shipping = ?, tags = ?, seo_title = ?, seo_description = ?, fields = ?,
+             net_quantity = ?, net_unit = ?
        WHERE id = ?`,
     )
-    .bind(p.name, p.slug, p.sku, p.description, p.price_cents, p.currency, p.image_key, p.stock, p.active, p.weight_grams, p.requires_shipping, id)
+    .bind(p.name, p.slug, p.sku, p.description, p.price_cents, p.currency, p.image_key, p.stock, p.active, p.weight_grams, p.requires_shipping, p.tags, p.seo_title, p.seo_description, p.fields, p.net_quantity, p.net_unit, id)
     .run();
 }
 
@@ -456,7 +556,11 @@ export async function deleteProduct(db: D1Database, id: number): Promise<void> {
   // Clear category links first (FKs aren't enforced on D1).
   await db.batch([
     db.prepare('DELETE FROM product_categories WHERE product_id = ?').bind(id),
+    // Its place in every category's order (ticket #239); the others close up.
+    db.prepare('DELETE FROM category_product_positions WHERE product_id = ?').bind(id),
     db.prepare('DELETE FROM product_images WHERE product_id = ?').bind(id),
+    // Its personalisation fields go with it; an order line keeps its own copy.
+    db.prepare('DELETE FROM product_custom_fields WHERE product_id = ?').bind(id),
     db.prepare('DELETE FROM products WHERE id = ?').bind(id),
   ]);
 }

@@ -25,7 +25,8 @@ limiteurs existaient et répondaient sans erreur, mais celui de Cloudflare
 comptait trop large pour arrêter un essai patient de mots de passe. En
 `v0.3.5`, la boutique compte elle-même les tentatives de connexion, et la porte
 l'a vue refuser la sixième. La production de l'étape 9 n'a pas Access devant
-son administration : la même porte s'y rejoue.
+son administration : la même porte s'y est rejouée le 2026-10-21, 17
+contrôles sur 17.
 
 ## Les neuf lignes
 
@@ -64,6 +65,8 @@ ici :
 | les limiteurs de Cloudflare comptent par localisation et par machine, et laissent passer un essai patient | en réel | un essai patient sur la connexion à l'administration de production, sans Access, ne bute que sur Turnstile s'il est activé et sur le coût du hachage (PBKDF2, 100 000 itérations) ; la recherche et le checkout restent protégés d'une inondation | compteur exact des tentatives de connexion (migration 0044) et porte recalibrée, en `v0.3.5` ; rejoué contre le staging, 18 sur 18 (#13 de la boutique) |
 | `shopctl` recopiait le nom du compte Cloudflare, « <adresse>'s Account » | en répétition | l'adresse de connexion de l'opérateur publiée dans cinq rapports de l'étape 3, et dans les journaux et artefacts du `Nightly`, publics | masquée à la source en `v0.3.4` (#65) ; rapports masqués dans la boutique, journaux et artefacts des anciens `Nightly` supprimés |
 | `sharp` 0.35.2 sous `miniflare` | en répétition | deux alertes élevées de `npm audit`, dans un outil de test | forcé en 0.35.5, `v0.3.4` (#65) |
+| les champs de clé du coffre recevaient le mot de passe que le navigateur a enregistré | en réel, à l'étape 9, le 2026-10-21 | enregistrer une section de Réglages remplaçait sa clé par le mot de passe de l'administration, sans rien dire ; la boutique l'envoyait au fournisseur comme jeton (Resend a répondu 400 au staging), et une clé Stripe remplacée arrêtait les paiements | `autocomplete="new-password"` et refus côté serveur, `v0.3.16` ; la porte de sécurité le rejoue |
+| `markdown-it` 15.0.2 | en réel, au `Nightly` du 2026-10-21 | deux alertes élevées de `npm audit --omit=dev`, dans le Worker : un déni de service en temps quadratique sur le Markdown que l'administration saisit (avec `html: false`, une seule des deux s'applique) | 15.0.3, `v0.3.15` |
 | un JWT d'exemple signé « sig », commité par un test du socle puis retiré | en réel | `check:secrets:history` rouge sur toute boutique en `v0.3.4` | la règle exige une signature de vraie longueur (#67) |
 | chaque `HEAD` d'image levait une exception de l'API Cache | en réel | une ligne d'erreur par requête ; la réponse restait un 200 | le `HEAD` ne passe plus par le cache (#67) |
 | `deploy` s'arrêtait dans le shell de la fiche : un test héritait de `CLOUDFLARE_ACCOUNT_ID`, un autre de `core.autocrlf` | en réel | outillage, pas une faille ; rien téléversé | tests indépendants du poste (#67) |
@@ -102,4 +105,10 @@ l'étape 3 cite est archivé hors du dépôt.
    `BASE_URL=… npm run test:security:remote -- --limiteurs` contre le staging.
    Fait le 2026-10-15 : 18 contrôles sur 18 ;
 3. la même porte contre la production, à l'étape 9, puisque c'est elle qui n'a
-   pas Access. Reste à faire : c'est une case de l'étape 9 du plan.
+   pas Access. Fait le 2026-10-21 contre `certif-minshop.miijot.fr`, sur le
+   compte B : 17 contrôles sur 17 (celui de la preview restée privée n'a pas
+   lieu d'être sans Access). La recherche refuse dans ses 450 premières
+   requêtes, le checkout dans ses 150 premières sans rien réserver, la
+   connexion au plus tard à la sixième tentative, pour un quart d'heure.
+   Preuve : `client/certification/etape-9/porte-distante.txt` de
+   `shop-pilote-certif` (pull request #27).

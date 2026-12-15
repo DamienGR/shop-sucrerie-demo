@@ -30,7 +30,18 @@ import {
   vaultReady,
   type SecretName,
 } from '../../features/secrets/store';
+import { submittedSecret } from '../../features/secrets/submitted';
 import {
+  environmentStripeMode,
+  isWebhookSecret,
+  stripeKeyMode,
+  stripeKeyRefusal,
+} from '../../features/payments/stripeMode';
+import { adminCredential } from '../../features/auth/admin';
+import { lastAdminTokenUse } from '../../features/auth/adminToken';
+import { calendarDate, formatDateTime } from '../../features/i18n/format';
+import {
+  emailConfigured,
   featureAvailability,
   lightningConfigurationError,
   semanticSearchAvailable,
@@ -38,16 +49,54 @@ import {
   type RuntimeCapabilities,
 } from '../../features/settings/availability';
 import { getEmailProvider } from '../../features/email';
+import { ownerAlertRecipient } from '../../features/email/orderPolicy';
+import { contactRecipient, contactSettings } from '../../features/contact/policy';
+import {
+  CONTACT_LIMITS,
+  defaultContactReasons,
+  isContactAddress,
+  parseReasonsInput,
+} from '../../features/contact/form';
+import {
+  BANK_TRANSFER_DEFAULT_DAYS,
+  BANK_TRANSFER_MAX_DAYS,
+  BANK_TRANSFER_MIN_DAYS,
+  formatIban,
+  isValidBic,
+  isValidIban,
+  normalizeBic,
+  normalizeIban,
+} from '../../features/payments/bankTransfer';
 import { normalizeTimeZone, allTimeZones } from '../../features/settings/timeZone';
 import { WEIGHT_UNITS, isWeightUnit } from '../../features/shipping/weight';
 import { shippingFor } from '../../features/shipping/effective';
+import { getBoxtalSettings } from '../../features/shipping/boxtal/index.ts';
+import { BOXTAL_HOME_OFFERS, parseRetainedOffers, type BoxtalCollection } from '../../features/shipping/boxtal/offers.ts';
+import { BOXTAL_CONTENTS, boxtalContent } from '../../features/shipping/boxtal/contents.ts';
 import SecretField from '../../components/SecretField.astro';
 import MethodToggle from '../../components/MethodToggle.astro';
 import { onDemandImageDeliveryAvailable } from '../../features/products/image';
 import { catalogIsOrphaned } from '../../features/navigation/db';
 import { CACHE_TAG } from '../../features/cache/tags';
 import { purgeCacheTags } from '../../features/cache/purge';
-import { t, tn } from '../../features/i18n';
+import { t, tn, type MessageKey } from '../../features/i18n';
+import Rich from '../../features/i18n/Rich.astro';
+import SeoFields from '../../features/seo/SeoFields.astro';
+import { parseSeoFields } from '../../features/seo/fields';
+import { ORDER_COMMENT_MAX_LENGTH } from '../../features/orders/comment';
+import { parseUmamiForm, UMAMI_CLOUD_SCRIPT } from '../../features/audience/umami';
+import {
+  parseMerchantForm,
+  serializeDayRange,
+  serializeReturnPolicy,
+  MAX_HANDLING_DAYS,
+  MAX_RETURN_DAYS,
+  MIN_RETURN_DAYS,
+} from '../../features/seo/merchant';
+import { invoicingState, issuesSpecimens } from '../../features/invoices/context';
+import { hasIssuedDocuments } from '../../features/invoices/db';
+import { LEGAL_FORMS, parseSellerForm, serializeSeller } from '../../features/invoices/seller';
+import { formatNumber, isValidPrefix, issueYear, normalizePrefix, seriesFor } from '../../features/invoices/number';
 
 const capabilities: RuntimeCapabilities = {
   vault: vaultReady(),
@@ -58,6 +107,9 @@ const capabilities: RuntimeCapabilities = {
   vectorize: !!env.VECTORIZE,
 };
 
+// Marks a background save's 400 as a refusal written for the merchant.
+const SETTINGS_REFUSAL_HEADER = 'x-minshop-refusal';
+
 // Runtime mutations (POST). On success set a one-time flash cookie and redirect to a
 // CLEAN url (no ?msg lingering) — the GET below reads + clears it (Post/Redirect/Get).
 let validationError = '';
@@ -66,12 +118,26 @@ if (Astro.request.method === 'POST') {
   const action = form.get('_action');
   // Each section submits its keys as `secret:<name>` inputs (blank = keep) plus an
   // optional `clear:<name>` checkbox (remove). Process them with the section's save.
+  // A key field holding the admin password was filled by the browser: it is
+  // dropped, the stored key kept, and the save says so (`submittedSecret`).
+  let autofilled = false;
+  const submitted = new Map<SecretName, string>();
+  const secretValue = async (n: SecretName): Promise<string> => {
+    if (!submitted.has(n)) {
+      const result = await submittedSecret(form, n, async (typed) =>
+        (await adminCredential(env.DB)).verify(typed),
+      );
+      autofilled ||= result.autofilled;
+      submitted.set(n, result.value);
+    }
+    return submitted.get(n) ?? '';
+  };
   const applySecrets = async (names: SecretName[]) => {
     for (const n of names) {
       try {
         if (String(form.get(`clear:${n}`)) === '1') await setSecret(env.DB, n, null);
         else {
-          const v = String(form.get(`secret:${n}`) ?? '').trim();
+          const v = await secretValue(n);
           if (v) await setSecret(env.DB, n, v);
         }
       } catch {
@@ -101,10 +167,13 @@ if (Astro.request.method === 'POST') {
       feature === 'tax_enabled' ||
       feature === 'accounts_enabled' ||
       feature === 'image_optimize' ||
-      feature === 'shipping_enabled'
+      feature === 'shipping_enabled' ||
+      feature === 'order_comment_enabled'
     ) {
       let prerequisiteError = '';
-      if (on && (feature === 'discounts_enabled' || feature === 'tax_enabled')) {
+      // Codes are the shop's own (ADR 0033) and work on every rail: only
+      // Stripe Tax still needs Stripe.
+      if (on && feature === 'tax_enabled') {
         const stripeSecret = await getSecret(env.DB, 'stripe_secret_key');
         const stripeWebhook = await getSecret(env.DB, 'stripe_webhook_secret');
         if (!stripeSecret || !stripeWebhook) {
@@ -177,6 +246,31 @@ if (Astro.request.method === 'POST') {
       // the storefront resolves by, so the setting cannot point somewhere that
       // would silently fall back.
       validationError = t('admin.settings.error.homeTarget');
+    }
+  } else if (action === 'save_home_seo') {
+    // What a search engine shows of the catalog home (ticket #216). Empty
+    // deletes the row: the derived title and description by absence.
+    const seo = parseSeoFields(form);
+    if ('error' in seo) {
+      validationError = seo.error;
+    } else {
+      await setSetting(env.DB, 'home_seo_title', seo.data.seo_title);
+      await setSetting(env.DB, 'home_seo_description', seo.data.seo_description);
+    }
+  } else if (action === 'save_featured') {
+    // The selector submits a prod_ public ID; the setting keeps the row id,
+    // like the home page, so a renamed product keeps it (ticket #164).
+    const choice = String(form.get('featured_product') ?? '').trim();
+    if (choice === '') {
+      // '' deletes the row: the automatic choice is the default by absence.
+      await setSetting(env.DB, 'featured_product', '');
+    } else {
+      const pid = parsePublicId(choice, 'product');
+      const product = pid ? await getProductByPublicId(env.DB, pid) : null;
+      if (product?.active) await setSetting(env.DB, 'featured_product', String(product.id));
+      // An inactive product would fall back at once on the storefront; saving
+      // it would make the setting say one thing and the shop another.
+      else validationError = t('admin.settings.error.featuredProduct');
     }
   } else if (action === 'save_announcement') {
     // The message doubles as the on/off switch: empty deletes the row (setSetting
@@ -268,7 +362,21 @@ if (Astro.request.method === 'POST') {
       );
     }
   } else if (action === 'save_stripe') {
-    await applySecrets(['stripe_secret_key', 'stripe_webhook_secret']);
+    // Checked before anything is written, and as a pair: a refused key leaves
+    // the stored pair as it was, never a new webhook secret beside an old key.
+    // The mode is the environment's (MINSHOP_ENV): a test key in production
+    // would let a test card place an order (certification, étape 10).
+    const kept = (n: SecretName) => String(form.get(`clear:${n}`)) === '1' ? '' : secretValue(n);
+    const key = await kept('stripe_secret_key');
+    const signing = await kept('stripe_webhook_secret');
+    const refusal = key ? stripeKeyRefusal(key, env.MINSHOP_ENV) : null;
+    if (refusal) {
+      validationError = t(`admin.settings.payments.stripe.refused.${refusal}` as const);
+    } else if (signing && !isWebhookSecret(signing)) {
+      validationError = t('admin.settings.payments.stripe.refused.not_a_webhook_secret');
+    } else {
+      await applySecrets(['stripe_secret_key', 'stripe_webhook_secret']);
+    }
   } else if (action === 'save_lightning') {
     const requestedBackend = String(form.get('lightning_backend') ?? '');
     if (requestedBackend !== 'lnbits' && requestedBackend !== 'phoenixd') {
@@ -279,7 +387,7 @@ if (Astro.request.method === 'POST') {
       const secretName: SecretName =
         backend === 'lnbits' ? 'lnbits_api_key' : 'phoenixd_password';
       const url = String(form.get(urlField) ?? '').trim();
-      const suppliedSecret = String(form.get(`secret:${secretName}`) ?? '').trim();
+      const suppliedSecret = await secretValue(secretName);
       const clearSecret = form.get(`clear:${secretName}`) === '1';
       const existingSecret = clearSecret ? null : await getSecret(env.DB, secretName);
       validationError =
@@ -295,20 +403,167 @@ if (Astro.request.method === 'POST') {
         await applySecrets([secretName]);
       }
     }
-  } else if (action === 'save_shippo') {
-    await applySecrets(['shippo_api_key']);
+  } else if (action === 'save_boxtal') {
+    // The environment, the offers and the content are plain settings; the two
+    // key pairs go to the vault. Production is an explicit choice: absent means
+    // the sandbox, where nothing is billed.
+    const environment = String(form.get('boxtal_environment') ?? '');
+    const offers = parseRetainedOffers(JSON.stringify(form.getAll('boxtal_offers').map(String)));
+    const content = boxtalContent(String(form.get('boxtal_content') ?? ''));
+    await setSetting(env.DB, 'boxtal_environment', environment === 'live' ? 'live' : null);
+    await setSetting(env.DB, 'boxtal_offers', offers.length > 0 ? JSON.stringify(offers) : null);
+    await setSetting(env.DB, 'boxtal_content', content?.id ?? null);
+    await applySecrets(['boxtal_access_key', 'boxtal_secret_key', 'boxtal_quote_access_key', 'boxtal_quote_secret_key']);
+    // Shippo left the offer (ADR 0020): its key can only be removed now.
+    if (String(form.get('clear:shippo_api_key')) === '1') {
+      try {
+        await setSecret(env.DB, 'shippo_api_key', null);
+      } catch {}
+    }
+    // A key without its pair opens nothing; say so rather than look configured.
+    const pairs: [SecretName, SecretName][] = [
+      ['boxtal_access_key', 'boxtal_secret_key'],
+      ['boxtal_quote_access_key', 'boxtal_quote_secret_key'],
+    ];
+    for (const [access, secret] of pairs) {
+      if (!!(await getSecret(env.DB, access)) !== !!(await getSecret(env.DB, secret))) {
+        validationError = t('admin.settings.boxtal.error.halfPair');
+      }
+    }
+  } else if (action === 'save_bank_transfer') {
+    // The merchant's own account (ADR 0023): checked before anything is saved,
+    // because a wrong IBAN sends every buyer's money to a bank that returns it.
+    // An empty IBAN closes the rail; the holder and the delay stay as typed.
+    const iban = normalizeIban(String(form.get('bank_transfer_iban') ?? ''));
+    const bic = normalizeBic(String(form.get('bank_transfer_bic') ?? ''));
+    const holder = String(form.get('bank_transfer_holder') ?? '').trim();
+    const daysRaw = String(form.get('bank_transfer_days') ?? '').trim();
+    const days = Number(daysRaw);
+    if (iban && !isValidIban(iban)) {
+      validationError = t('admin.settings.payments.bankTransfer.error.iban');
+    } else if (bic && !isValidBic(bic)) {
+      validationError = t('admin.settings.payments.bankTransfer.error.bic');
+    } else if (iban && !holder) {
+      validationError = t('admin.settings.payments.bankTransfer.error.holder');
+    } else if (
+      daysRaw &&
+      (!Number.isInteger(days) || days < BANK_TRANSFER_MIN_DAYS || days > BANK_TRANSFER_MAX_DAYS)
+    ) {
+      validationError = t('admin.settings.payments.bankTransfer.error.days', {
+        min: BANK_TRANSFER_MIN_DAYS,
+        max: BANK_TRANSFER_MAX_DAYS,
+      });
+    } else {
+      await setSetting(env.DB, 'bank_transfer_iban', iban || null);
+      await setSetting(env.DB, 'bank_transfer_bic', bic || null);
+      await setSetting(env.DB, 'bank_transfer_holder', holder || null);
+      await setSetting(
+        env.DB,
+        'bank_transfer_days',
+        daysRaw && days !== BANK_TRANSFER_DEFAULT_DAYS ? String(days) : null,
+      );
+    }
+  } else if (action === 'save_contact') {
+    // The contact form (ADR 0025): the page it sits under, its recipient and its
+    // reasons. Each is checked before anything is saved, and the page is
+    // refused while nobody would receive what the form sends.
+    const choice = String(form.get('contact_page') ?? '').trim();
+    const to = String(form.get('contact_to') ?? '').trim();
+    const reasons = parseReasonsInput(String(form.get('contact_reasons') ?? ''));
+    const pid = choice ? parsePublicId(choice, 'page') : null;
+    const page = pid ? await getPageByPublicId(env.DB, pid) : null;
+    if (choice && (!page || page.published !== 1)) {
+      validationError = t('admin.settings.contact.error.page');
+    } else if (to && !isContactAddress(to)) {
+      validationError = t('admin.settings.contact.error.recipient');
+    } else if (!reasons.ok) {
+      validationError = t(reasons.error, { max: CONTACT_LIMITS.reasons, longueur: CONTACT_LIMITS.reason });
+    } else {
+      await setSetting(env.DB, 'contact_to', to || null);
+      await setSetting(env.DB, 'contact_reasons', reasons.reasons?.join('\n') ?? null);
+      const current = await getStoreSettings(env.DB);
+      if (!page) {
+        await setSetting(env.DB, 'contact_page', null);
+      } else if (!emailConfigured(current, capabilities)) {
+        validationError = t('admin.settings.contact.error.email');
+      } else if (!contactRecipient(current, getConfig().email.notifyTo)) {
+        validationError = t('admin.settings.contact.error.noRecipient');
+      } else {
+        await setSetting(env.DB, 'contact_page', String(page.id));
+      }
+    }
+  } else if (action === 'save_audience') {
+    // Umami (ADR 0034): both values or neither. The pasted « Tracking code »
+    // is read for its two values and never stored as markup.
+    const parsed = parseUmamiForm(
+      String(form.get('umami_script_url') ?? ''),
+      String(form.get('umami_website_id') ?? ''),
+    );
+    if (!parsed.ok) {
+      validationError = t(parsed.error);
+    } else {
+      await setSetting(env.DB, 'umami_script_url', parsed.value?.scriptUrl ?? null);
+      await setSetting(env.DB, 'umami_website_id', parsed.value?.websiteId ?? null);
+    }
+  } else if (action === 'save_invoicing' && getConfig().invoicing.enabled) {
+    // The seller as every invoice will name it (ADR 0036). The prefixes are
+    // fixed once a real invoice exists: a series renamed mid-year would leave
+    // two sequences where the law asks for one.
+    const field = (name: string) => String(form.get(name) ?? '');
+    const parsed = parseSellerForm({
+      name: field('seller_name'),
+      legalForm: field('seller_legal_form'),
+      capital: field('seller_capital'),
+      line1: field('seller_line1'),
+      line2: field('seller_line2'),
+      postal: field('seller_postal'),
+      city: field('seller_city'),
+      siren: field('seller_siren'),
+      registration: field('seller_registration'),
+      vatNumber: field('seller_vat_number'),
+    });
+    const frozen = await hasIssuedDocuments(env.DB);
+    const invoicePrefix = normalizePrefix(field('invoice_prefix'));
+    const creditNotePrefix = normalizePrefix(field('credit_note_prefix'));
+    if (!parsed.ok) {
+      validationError = t(parsed.error);
+    } else if (
+      !frozen &&
+      (!isValidPrefix(invoicePrefix) || !isValidPrefix(creditNotePrefix) || invoicePrefix === creditNotePrefix)
+    ) {
+      validationError = t('admin.settings.invoicing.error.prefix');
+    } else {
+      await setSetting(env.DB, 'invoice_seller', serializeSeller(parsed.value));
+      if (!frozen) {
+        await setSetting(env.DB, 'invoice_prefix', invoicePrefix);
+        await setSetting(env.DB, 'credit_note_prefix', creditNotePrefix);
+      }
+    }
   } else if (action === 'save_opennode') {
     await setSetting(env.DB, 'opennode_api_url', String(form.get('opennode_api_url') ?? '').trim() || null);
     await applySecrets(['opennode_api_key']);
+  }
+  if (autofilled) {
+    validationError = [validationError, t('admin.settings.error.secretAutofilled')]
+      .filter(Boolean)
+      .join(' ');
   }
   // Admin saves are deliberately coarse and infrequent. Purge both public
   // dependency roots after the write rather than risk a newly added setting
   // silently missing its invalidation edge.
   await purgeCacheTags([CACHE_TAG.shell, CACHE_TAG.catalog]);
   // Background (JS) submit → no redirect; the client re-fetches + swaps the section.
+  // A refusal is marked as one: the client shows its text to the merchant, and
+  // the generic failure for any other non-2xx (Astro's CSRF 403 is English, a
+  // 500 is not written for a merchant). Unmarked, the script threw the reason
+  // away and said « réessayez » to a production refusing a test key, which
+  // retrying cannot fix (certification, step 10).
   if (Astro.request.headers.get('x-requested-with') === 'fetch') {
     return validationError
-      ? new Response(validationError, { status: 400 })
+      ? new Response(validationError, {
+          status: 400,
+          headers: { 'content-type': 'text/plain; charset=utf-8', [SETTINGS_REFUSAL_HEADER]: '1' },
+        })
       : new Response(null, { status: 204 });
   }
   // Invalid timezone: render the form with the error and retain the saved zone.
@@ -335,6 +590,7 @@ if (flash) Astro.cookies.delete('flash', { path: '/admin/settings' });
 const msg = validationError || flash || Astro.url.searchParams.get('msg');
 
 const settings = await getStoreSettings(env.DB);
+// What the boxes show before the merchant ever chose: what the shop does then.
 const disabledSet = new Set(settings.disabledPaymentMethods);
 // Store name is a runtime overlay (this field / the setup wizard) over STORE_NAME.
 const storeName = settings.storeName ?? cfg.storeName;
@@ -363,6 +619,18 @@ if (chosenProductId && !homeProducts.some((p) => p.id === chosenProductId)) {
 // deleted page. The select falls back to showing "Liste des produits (par défaut)", which
 // is what the storefront renders too, so say why rather than letting the setting
 // look like it vanished on its own.
+// The product put forward (ticket #164): the same bounded list, the current
+// choice pulled in when it is active but beyond it, and a note when it no
+// longer resolves — the select would otherwise show "Automatique" as if the
+// setting had vanished, which is what the storefront does, without saying why.
+const featuredProducts = [...homeProducts];
+const featuredChoiceId = settings.featuredProductId;
+if (featuredChoiceId && !featuredProducts.some((p) => p.id === featuredChoiceId)) {
+  const [chosen] = await getProductsByIds(env.DB, [featuredChoiceId]);
+  if (chosen) featuredProducts.unshift(chosen);
+}
+const featuredChoiceMissing =
+  featuredChoiceId !== null && !featuredProducts.some((p) => p.id === featuredChoiceId);
 const homeChoiceMissing =
   homeChoice !== '' &&
   !homePages.some((page) => `page:${page.id}` === homeChoice) &&
@@ -381,6 +649,9 @@ const effectiveShipping = shippingFor(settings).config;
 const announcement = settings.announcement ?? '';
 const announcementHref = settings.announcementHref ?? '';
 const timeZones = allTimeZones();
+// The last time a one-time token opened the admin (ticket #227, ADR 0032): the
+// merchant sees when the agency came in, never who else could.
+const lastAgencyAccess = await lastAdminTokenUse(env.DB);
 
 // Search backend: runtime overlay (toggle below) over the build-time default.
 // Semantic search needs the AI + VECTORIZE bindings; without them the toggle is
@@ -410,6 +681,12 @@ const baseFeatureRows: { key: string; label: string; desc: string; on: boolean }
     label: t('admin.settings.feature.buyNow.label'),
     desc: t('admin.settings.feature.buyNow.desc'),
     on: settings.buyNowEnabled,
+  },
+  {
+    key: 'order_comment_enabled',
+    label: t('admin.settings.feature.orderComment.label'),
+    desc: t('admin.settings.feature.orderComment.desc', { max: ORDER_COMMENT_MAX_LENGTH }),
+    on: settings.orderCommentEnabled,
   },
   {
     key: 'discounts_enabled',
@@ -445,6 +722,7 @@ const paymentMethods: { m: PaymentMethod; label: string }[] = [
   { m: 'stripe', label: t('admin.settings.payments.method.stripe') },
   { m: 'lightning', label: t('admin.settings.payments.method.lightning') },
   { m: 'opennode', label: t('admin.settings.payments.method.opennode') },
+  { m: 'bank_transfer', label: t('admin.settings.payments.method.bankTransfer') },
   { m: 'demo', label: t('admin.settings.payments.method.demo') },
 ];
 const pmRows = paymentMethods.map((r) => {
@@ -460,18 +738,39 @@ const payments = {
   lnbitsUrl: settings.lnbitsUrl ?? '',
   phoenixdUrl: settings.phoenixdUrl ?? '',
   opennodeApiUrl: settings.opennodeApiUrl ?? '',
+  bankTransferHolder: settings.bankTransferHolder ?? '',
+  bankTransferIban: settings.bankTransferIban ? formatIban(settings.bankTransferIban) : '',
+  bankTransferBic: settings.bankTransferBic ?? '',
+  bankTransferDays: settings.bankTransferDays,
 };
 
 // Encrypted key vault (features/secrets). Keys are write-only — stored AES-GCM in
 // D1 under SECRETS_KEK, never echoed back. Needs a KEK; without it the vault is
 // dormant (the store runs demo-only).
 const vault = capabilities.vault;
+
+// Boxtal (ADR 0020, 0021): the environment, the retained home offers and the
+// declared content; its keys are in the vault with the others.
+const boxtal = await getBoxtalSettings(env.DB);
+const COLLECTION_LABELS: Record<BoxtalCollection, MessageKey> = {
+  POST_OFFICE: 'admin.settings.boxtal.collection.POST_OFFICE',
+  DROPOFF_POINT: 'admin.settings.boxtal.collection.DROPOFF_POINT',
+  COMPANY: 'admin.settings.boxtal.collection.COMPANY',
+};
 const inD1 = (name: string) => settings.configuredSecrets.includes(name);
 // Per-method toggle/installed state, keyed by method for the cards below.
 const pmMap = Object.fromEntries(pmRows.map((r) => [r.m, r])) as Record<
   string,
   (typeof pmRows)[number]
 >;
+// The mode of the stored Stripe key, never the key: the one thing the vault's
+// chip cannot say, and the whole difference between a payment and a test card.
+// A key from the other mode, stored before the save refused it, is out of
+// service (getPaymentProvider fails closed on it), and the card says so.
+const stripeStoredKey = vault && pmMap.stripe.installed ? await getSecret(env.DB, 'stripe_secret_key') : null;
+const stripeMode = stripeStoredKey ? stripeKeyMode(stripeStoredKey) : null;
+const stripeRequiredMode = environmentStripeMode(env.MINSHOP_ENV);
+const stripeModeRefused = !!stripeMode && !!stripeRequiredMode && stripeMode !== stripeRequiredMode;
 
 // Email integration — config lives in D1 (overlaid on the build-time defaults), the
 // Resend API key in the vault. `from` defaults to the build-time config when blank.
@@ -504,14 +803,56 @@ const turnstileSecretReady = !!(await getSecret(env.DB, 'turnstile_secret_key'))
 const turnstileReady =
   turnstileConfigured(settings, capabilities) && turnstileSecretReady;
 
+// Contact form (ADR 0025): the page it sits under, from the published pages
+// already listed for the home selector. A chosen page that is no longer
+// published leaves the form off, and the section says why.
+const contactPage = settings.contactPageId
+  ? homePages.find((p) => p.id === settings.contactPageId) ?? null
+  : null;
+const contact = {
+  pageChoice: contactPage?.public_id ?? '',
+  pageMissing: settings.contactPageId !== null && !contactPage,
+  emailReady: emailConfigured(settings, capabilities),
+  live: !!contactPage && contactSettings(settings, cfg.email.notifyTo, capabilities) !== null,
+  to: settings.contactTo ?? '',
+  toPlaceholder:
+    ownerAlertRecipient(settings.emailNotifyTo, cfg.email.notifyTo) ||
+    t('admin.settings.contact.toPlaceholder'),
+  reasons: (settings.contactReasons ?? []).join('\n'),
+  reasonsPlaceholder: defaultContactReasons().join('\n'),
+  maxReasons: CONTACT_LIMITS.reasons,
+};
+
+// The numbered invoice (ADR 0036): shown only to a shop whose build
+// switched the module on.
+const invoiceYear = issueYear(calendarDate(new Date(), timeZone));
+const invoicing = getConfig().invoicing.enabled
+  ? {
+      state: invoicingState(settings),
+      seller: settings.invoiceSeller,
+      prefix: settings.invoicePrefix,
+      creditNotePrefix: settings.creditNotePrefix,
+      frozen: await hasIssuedDocuments(env.DB),
+      specimenSeries: issuesSpecimens()
+        ? seriesFor(settings.invoicePrefix, invoiceYear, true)
+        : null,
+      example: formatNumber(seriesFor(settings.invoicePrefix, invoiceYear, false), 1),
+    }
+  : null;
+
 // Jump sub-nav targets.
 const sections = [
   { id: 'general', label: t('admin.settings.section.general') },
   { id: 'images', label: t('admin.settings.section.images') },
   { id: 'payments', label: t('admin.settings.section.payments') },
   { id: 'email', label: t('admin.settings.section.email') },
+  { id: 'contact', label: t('admin.settings.section.contact') },
   { id: 'turnstile', label: t('admin.settings.section.turnstile') },
   { id: 'search', label: t('admin.settings.section.search') },
+  { id: 'audience', label: t('admin.settings.section.audience') },
+  { id: 'seo', label: t('admin.settings.section.seo') },
+  ...(invoicing ? [{ id: 'invoicing', label: t('admin.settings.section.invoicing') }] : []),
+  { id: 'agency-access', label: t('admin.settings.section.agencyAccess') },
   { id: 'build-time', label: t('admin.settings.section.buildTime') },
 ];
 ---
@@ -519,9 +860,12 @@ const sections = [
 <AdminLayout title={t('admin.settings.title')} active="settings">
   <h1 class="mb-4 font-serif text-3xl tracking-tight">{t('admin.settings.title')}</h1>
 
-  {/* Sticky jump sub-nav — scales the single page without splitting into routes. */}
+  {/* Sticky jump sub-nav — scales the single page without splitting into routes.
+      Its entries wrap: scrolled sideways with the scrollbar hidden, those past
+      the width could not be reached with a mouse (ticket #222). */}
   <nav
-    class="no-scrollbar sticky top-0 z-10 -mx-6 mb-6 flex gap-1 overflow-x-auto border-b border-line bg-paper/90 px-6 py-2 text-xs uppercase tracking-widest backdrop-blur sm:mx-0 sm:px-0"
+    data-settings-nav
+    class="sticky top-0 z-10 -mx-6 mb-6 flex flex-wrap gap-1 border-b border-line bg-paper/90 px-6 py-2 text-xs uppercase tracking-widest backdrop-blur sm:mx-0 sm:px-0"
   >
     {
       sections.map((s) => (
@@ -583,8 +927,7 @@ const sections = [
         </label>
       </div>
       <p class="mt-3 text-xs text-gray-400">
-        {t('admin.settings.general.timeZoneHint')} <code>UTC</code>
-        {t('admin.settings.general.timeZoneHintOr')} <code>Europe/Paris</code>.
+        <Rich message="admin.settings.general.timeZoneHint" />
       </p>
       <button
         type="submit"
@@ -693,6 +1036,66 @@ const sections = [
     </form>
 
     <form method="POST" class="mb-4 rounded-lg border border-gray-200 bg-white p-4">
+      <input type="hidden" name="_action" value="save_home_seo" />
+      <p class="mb-3 text-xs uppercase tracking-widest text-gray-400">{t('admin.seo.home.heading')}</p>
+      {/* Empty, the home carries the store's name and the shell's sentence, as
+          Layout.astro derives them. */}
+      <div class="max-w-lg">
+        <SeoFields
+          title={settings.homeSeoTitle}
+          description={settings.homeSeoDescription}
+          fallbackTitle={storeName}
+          fallbackDescription={t('shell.meta.description', { boutique: storeName })}
+          intro={t('admin.seo.home.intro')}
+        />
+      </div>
+      <p class="mt-3 text-xs text-gray-400">{t('admin.settings.purgeNote')}</p>
+      <button
+        type="submit"
+        class="mt-4 rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+      >
+        {t('admin.common.save')}
+      </button>
+    </form>
+
+    <form method="POST" class="mb-4 rounded-lg border border-gray-200 bg-white p-4">
+      <input type="hidden" name="_action" value="save_featured" />
+      <p class="mb-3 text-xs uppercase tracking-widest text-gray-400">{t('admin.settings.featured.heading')}</p>
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        <span class="sr-only">{t('admin.settings.featured.selectLabel')}</span>
+        <select
+          name="featured_product"
+          class="w-80 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+        >
+          <option value="" selected={featuredChoiceId === null || featuredChoiceMissing}>
+            {t('admin.settings.featured.default')}
+          </option>
+          {featuredProducts.map((p) => (
+            <option value={p.public_id} selected={p.id === featuredChoiceId}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {
+        featuredChoiceMissing && (
+          <p class="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            {t('admin.settings.featured.missing')}
+          </p>
+        )
+      }
+      <p class="mt-3 text-xs text-gray-400">
+        {t('admin.settings.featured.hint')} {t('admin.settings.purgeNote')}
+      </p>
+      <button
+        type="submit"
+        class="mt-4 rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+      >
+        {t('admin.common.save')}
+      </button>
+    </form>
+
+    <form method="POST" class="mb-4 rounded-lg border border-gray-200 bg-white p-4">
       <input type="hidden" name="_action" value="save_announcement" />
       <div class="flex flex-wrap items-end gap-3">
         <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
@@ -771,18 +1174,75 @@ const sections = [
       </form>
     </div>
 
-    {/* Shipping labels are optional infrastructure like the payment rails: the
-        card is one token field, and nothing label-related renders anywhere else
-        until the token exists. */}
-    <div class="mb-4 rounded-lg border border-gray-200 bg-white px-4 py-4">
-      <p class="font-medium">{t('admin.settings.shippo.title')}</p>
+    {/* Shipping labels are optional infrastructure like the payment rails: nothing
+        label-related renders on an order until the v3 keys, an offer and a
+        content are here (ADR 0020). */}
+    <div id="boxtal" class="mb-4 scroll-mt-16 rounded-lg border border-gray-200 bg-white px-4 py-4">
+      <p class="font-medium">{t('admin.settings.boxtal.title')}</p>
       <p class="mt-1 text-xs text-gray-500">
-        {t('admin.settings.shippo.intro')}
-        <code class="text-[11px]">shippo_test_…</code> {t('admin.settings.shippo.introAfter')}
+        {t('admin.settings.boxtal.intro')}
       </p>
-      <form method="POST" class="mt-3 space-y-3">
-        <input type="hidden" name="_action" value="save_shippo" />
-        <SecretField name="shippo_api_key" label={t('admin.settings.shippo.token')} hint={t('admin.settings.shippo.tokenHint')} storedInD1={inD1('shippo_api_key')} vault={vault} />
+      <form method="POST" class="mt-3 space-y-4">
+        <input type="hidden" name="_action" value="save_boxtal" />
+        <fieldset class="space-y-1">
+          <legend class="mb-1 text-xs uppercase tracking-widest text-gray-400">{t('admin.settings.boxtal.environment')}</legend>
+          <label class="flex items-center gap-2 text-sm">
+            <input type="radio" name="boxtal_environment" value="sandbox" checked={boxtal.sandbox} class="size-4" />
+            {t('admin.settings.boxtal.sandbox')}
+          </label>
+          <label class="flex items-center gap-2 text-sm">
+            <input type="radio" name="boxtal_environment" value="live" checked={!boxtal.sandbox} class="size-4" />
+            {t('admin.settings.boxtal.live')}
+          </label>
+          <p class="text-xs text-gray-400">{t('admin.settings.boxtal.environmentHint')}</p>
+        </fieldset>
+        <div class="space-y-3">
+          <SecretField name="boxtal_access_key" label={t('admin.settings.boxtal.accessKey')} storedInD1={inD1('boxtal_access_key')} vault={vault} />
+          <SecretField name="boxtal_secret_key" label={t('admin.settings.boxtal.secretKey')} storedInD1={inD1('boxtal_secret_key')} vault={vault} />
+          <p class="text-xs text-gray-400">{t('admin.settings.boxtal.keysHint')}</p>
+        </div>
+        <div class="space-y-3">
+          <SecretField name="boxtal_quote_access_key" label={t('admin.settings.boxtal.quoteAccessKey')} storedInD1={inD1('boxtal_quote_access_key')} vault={vault} />
+          <SecretField name="boxtal_quote_secret_key" label={t('admin.settings.boxtal.quoteSecretKey')} storedInD1={inD1('boxtal_quote_secret_key')} vault={vault} />
+          <p class="text-xs text-gray-400">{t('admin.settings.boxtal.quoteKeysHint')}</p>
+        </div>
+        <fieldset class="space-y-1">
+          <legend class="mb-1 text-xs uppercase tracking-widest text-gray-400">{t('admin.settings.boxtal.offers')}</legend>
+          {BOXTAL_HOME_OFFERS.map((offer) => (
+            <label class="flex items-baseline gap-2 text-sm">
+              <input type="checkbox" name="boxtal_offers" value={offer.code} checked={boxtal.offers.includes(offer.code)} class="size-4 self-center" />
+              <span>
+                {offer.carrier} · {offer.service}
+                <span class="text-xs text-gray-400"> · {t(COLLECTION_LABELS[offer.collection])}</span>
+              </span>
+            </label>
+          ))}
+          <p class="text-xs text-gray-400">{t('admin.settings.boxtal.offersHint')}</p>
+        </fieldset>
+        <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+          {t('admin.settings.boxtal.content')}
+          <select
+            name="boxtal_content"
+            class="w-80 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+          >
+            <option value="">{t('admin.settings.boxtal.contentNone')}</option>
+            {BOXTAL_CONTENTS.map((content) => (
+              <option value={content.id} selected={content.id === boxtal.contentId}>
+                {content.label}
+              </option>
+            ))}
+          </select>
+          <span class="text-xs normal-case tracking-normal text-gray-400">{t('admin.settings.boxtal.contentHint')}</span>
+        </label>
+        {inD1('shippo_api_key') && (
+          <div class="rounded-md border border-gray-100 bg-gray-50 p-3 text-xs text-gray-600">
+            <p>{t('admin.settings.boxtal.shippoLeft')}</p>
+            <label class="mt-2 flex items-center gap-2">
+              <input type="checkbox" name="clear:shippo_api_key" value="1" class="size-4" />
+              {t('admin.settings.boxtal.shippoRemove')}
+            </label>
+          </div>
+        )}
         {vault && (
           <button type="submit" class="mt-1 rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover">
             {t('admin.common.save')}
@@ -911,9 +1371,11 @@ const sections = [
         </p>
       </div>
       <p class="mt-3 text-xs text-gray-400">
-        {t('admin.settings.images.note.before')}
-        <strong class="font-medium text-gray-500">{t('admin.settings.feature.imageOptimize.label')}</strong>
-        {t('admin.settings.images.note.after')}
+        <Rich
+          message="admin.settings.images.note"
+          params={{ option: t('admin.settings.feature.imageOptimize.label') }}
+          strongClass="font-medium text-gray-500"
+        />
       </p>
     </form>
   </section>
@@ -976,8 +1438,14 @@ const sections = [
         <div class="mb-3 flex items-center justify-between gap-3">
           <div>
             <p class="font-medium">{t('admin.settings.payments.method.stripe')}</p>
-            <p class={pmMap.stripe.installed ? 'text-xs text-gray-500' : 'text-xs text-amber-700'}>
-              {pmMap.stripe.installed ? t('admin.settings.payments.live') : t('admin.settings.payments.stripe.notLive')}
+            <p class={pmMap.stripe.installed && !stripeModeRefused ? 'text-xs text-gray-500' : 'text-xs text-amber-700'} data-stripe-mode={stripeMode ?? undefined}>
+              {stripeModeRefused && stripeRequiredMode
+                ? t(`admin.settings.payments.stripe.mode.refused.${stripeRequiredMode}` as const)
+                : pmMap.stripe.installed
+                  ? stripeMode
+                    ? `${t('admin.settings.payments.live')} — ${t(`admin.settings.payments.stripe.mode.${stripeMode}` as const)}`
+                    : t('admin.settings.payments.live')
+                  : t('admin.settings.payments.stripe.notLive')}
             </p>
           </div>
           {pmMap.stripe.installed && <MethodToggle method="stripe" enabled={pmMap.stripe.enabled} label={t('admin.settings.payments.method.stripe')} />}
@@ -1064,6 +1532,45 @@ const sections = [
             <input type="url" name="opennode_api_url" value={payments.opennodeApiUrl} placeholder={t('admin.settings.payments.opennode.apiUrlPlaceholder')} class="w-64 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none" />
           </label>
           <SecretField name="opennode_api_key" label={t('admin.settings.payments.opennode.apiKey')} hint={t('admin.settings.payments.opennode.apiKeyHint')} storedInD1={inD1('opennode_api_key')} vault={vault} />
+          <button type="submit" class="mt-1 rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover">
+            {t('admin.common.save')}
+          </button>
+        </form>
+      </div>
+
+      {/* Bank transfer (ADR 0023) */}
+      <div class="rounded-lg border border-gray-200 bg-white p-4" id="bank-transfer">
+        <div class="mb-3 flex items-center justify-between gap-3">
+          <div>
+            <p class="font-medium">{t('admin.settings.payments.method.bankTransfer')}</p>
+            <p class={pmMap.bank_transfer.installed ? 'text-xs text-gray-500' : 'text-xs text-amber-700'}>
+              {pmMap.bank_transfer.installed ? t('admin.settings.payments.live') : t('admin.settings.payments.bankTransfer.notLive')}
+            </p>
+          </div>
+          {pmMap.bank_transfer.installed && <MethodToggle method="bank_transfer" enabled={pmMap.bank_transfer.enabled} label={t('admin.settings.payments.method.bankTransfer')} />}
+        </div>
+        <form method="POST" class="space-y-3 border-t border-gray-100 pt-3">
+          <input type="hidden" name="_action" value="save_bank_transfer" />
+          <p class="text-xs text-gray-500">{t('admin.settings.payments.bankTransfer.intro')}</p>
+          <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+            {t('admin.settings.payments.bankTransfer.holder')}
+            <input type="text" name="bank_transfer_holder" value={payments.bankTransferHolder} maxlength="70" autocomplete="off" class="w-80 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none" />
+          </label>
+          <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+            {t('admin.settings.payments.bankTransfer.iban')}
+            <input type="text" name="bank_transfer_iban" value={payments.bankTransferIban} maxlength="42" autocomplete="off" spellcheck="false" placeholder="FR76 …" class="w-80 max-w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none" />
+          </label>
+          <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+            {t('admin.settings.payments.bankTransfer.bic')}
+            <input type="text" name="bank_transfer_bic" value={payments.bankTransferBic} maxlength="11" autocomplete="off" spellcheck="false" class="w-40 rounded-md border border-gray-300 px-3 py-2 font-mono text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none" />
+          </label>
+          <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+            {t('admin.settings.payments.bankTransfer.days')}
+            <input type="number" name="bank_transfer_days" value={payments.bankTransferDays} min={BANK_TRANSFER_MIN_DAYS} max={BANK_TRANSFER_MAX_DAYS} step="1" class="w-24 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none" />
+          </label>
+          <p class="text-xs text-gray-400">
+            {t('admin.settings.payments.bankTransfer.daysHint', { min: BANK_TRANSFER_MIN_DAYS, max: BANK_TRANSFER_MAX_DAYS })}
+          </p>
           <button type="submit" class="mt-1 rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover">
             {t('admin.common.save')}
           </button>
@@ -1220,13 +1727,82 @@ const sections = [
     </form>
   </section>
 
+  {/* ── Contact form (ADR 0025) ──────────────────────────────────────────── */}
+  <section id="contact" class="mt-10 scroll-mt-16">
+    <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.contact')}</h2>
+    <p class="mb-4 text-sm text-gray-500">{t('admin.settings.contact.intro')}</p>
+
+    <form method="POST" class="mb-10 space-y-4 rounded-lg border border-gray-200 bg-white p-4">
+      <input type="hidden" name="_action" value="save_contact" />
+      <p class={`text-sm font-medium ${contact.live ? 'text-green-700' : 'text-gray-500'}`} data-contact-status>
+        {
+          contact.live
+            ? t('admin.settings.contact.status.live', { page: contactPage?.title ?? '' })
+            : contact.pageMissing
+              ? t('admin.settings.contact.status.pageMissing')
+              : !contactPage
+                ? t('admin.settings.contact.status.off')
+                : !contact.emailReady
+                  ? t('admin.settings.contact.status.noEmail')
+                  : t('admin.settings.contact.status.noRecipient')
+        }
+      </p>
+      <div class="flex flex-wrap gap-4">
+        <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+          {t('admin.settings.contact.page')}
+          <select
+            name="contact_page"
+            class="w-80 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+          >
+            <option value="" selected={contact.pageChoice === ''}>{t('admin.settings.contact.pageNone')}</option>
+            {homePages.map((p) => (
+              <option value={p.public_id ?? ''} selected={contact.pageChoice !== '' && contact.pageChoice === p.public_id}>
+                {p.title}
+              </option>
+            ))}
+          </select>
+          <span class="normal-case tracking-normal text-gray-400">{t('admin.settings.contact.pageHint')}</span>
+        </label>
+        <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+          {t('admin.settings.contact.to')}
+          <input
+            type="email"
+            name="contact_to"
+            value={contact.to}
+            placeholder={contact.toPlaceholder}
+            class="w-64 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+          />
+          <span class="normal-case tracking-normal text-gray-400">{t('admin.settings.contact.toHint')}</span>
+        </label>
+      </div>
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.contact.reasons')}
+        <textarea
+          name="contact_reasons"
+          rows="6"
+          placeholder={contact.reasonsPlaceholder}
+          class="w-80 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+        >{contact.reasons}</textarea>
+        <span class="normal-case tracking-normal text-gray-400">{t('admin.settings.contact.reasonsHint', { max: contact.maxReasons })}</span>
+      </label>
+      <button
+        type="submit"
+        class="rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+      >
+        {t('admin.common.save')}
+      </button>
+    </form>
+  </section>
+
   {/* ── Bot protection (Turnstile) ───────────────────────────────────────── */}
   <section id="turnstile" class="mt-10 scroll-mt-16">
     <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.turnstile')}</h2>
     <p class="mb-4 text-sm text-gray-500">
-      {t('admin.settings.turnstile.intro.before')}{' '}
-      <a href="https://dash.cloudflare.com/?to=/:account/turnstile" class="text-accent underline">{t('admin.settings.turnstile.intro.link')}</a>
-      {t('admin.settings.turnstile.intro.after')}
+      <Rich
+        message="admin.settings.turnstile.intro"
+        href="https://dash.cloudflare.com/?to=/:account/turnstile"
+        linkClass="text-accent underline"
+      />
     </p>
 
     <form method="POST" class="mb-10 space-y-4 rounded-lg border border-gray-200 bg-white p-4">
@@ -1351,6 +1927,334 @@ const sections = [
         )
       }
     </div>
+  </section>
+
+  {/* ── Audience measurement: Umami (ADR 0034) ───────────────────────────── */}
+  <section id="audience" class="mt-10 scroll-mt-16">
+    <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.audience')}</h2>
+    <p class="mb-4 text-sm text-gray-500">
+      <Rich message="admin.settings.audience.intro" href="https://umami.is" linkClass="text-accent underline" />
+    </p>
+
+    <form method="POST" class="mb-10 space-y-4 rounded-lg border border-gray-200 bg-white p-4">
+      <input type="hidden" name="_action" value="save_audience" />
+      <p class="text-sm" data-audience-state>
+        {settings.umami
+          ? t('admin.settings.audience.on', { hote: new URL(settings.umami.scriptUrl).host })
+          : t('admin.settings.audience.off')}
+      </p>
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.audience.scriptUrl')}
+        <input
+          type="text"
+          name="umami_script_url"
+          value={settings.umami?.scriptUrl ?? ''}
+          placeholder={UMAMI_CLOUD_SCRIPT}
+          autocomplete="off"
+          spellcheck="false"
+          class="w-full max-w-xl rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+        />
+      </label>
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.audience.websiteId')}
+        <input
+          type="text"
+          name="umami_website_id"
+          value={settings.umami?.websiteId ?? ''}
+          placeholder="94db1cb1-74f4-4a40-ad6c-962362670409"
+          autocomplete="off"
+          spellcheck="false"
+          class="w-96 max-w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none"
+        />
+      </label>
+      <p class="text-xs text-gray-500">{t('admin.settings.audience.excluded')}</p>
+      <p class="text-xs text-amber-700">{t('admin.settings.audience.privacy')}</p>
+      <button
+        type="submit"
+        class="rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+      >
+        {t('admin.common.save')}
+      </button>
+    </form>
+  </section>
+
+  {/* ── Référencement: what the shop tells search engines and AI robots ─────── */}
+  <section id="seo" class="mt-10 scroll-mt-16">
+    <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.seo')}</h2>
+    <p class="mb-4 text-sm text-gray-500">{t('admin.settings.seo.intro')}</p>
+
+    {/* What every page's structured data says of the shop (ticket #279). */}
+    <form method="POST" class="mb-10 space-y-4 rounded-lg border border-gray-200 bg-white p-4" data-merchant-info>
+      <input type="hidden" name="_action" value="save_merchant_info" />
+      <h3 class="text-sm font-semibold">{t('admin.settings.seo.merchant.heading')}</h3>
+      <p class="text-sm text-gray-500">{t('admin.settings.seo.merchant.intro')}</p>
+      <label class="block text-sm">
+        <span class="font-medium">{t('admin.settings.seo.merchant.sameAs')}</span>
+        <textarea
+          name="same_as"
+          rows="3"
+          class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-xs"
+          placeholder="https://www.instagram.com/…">{settings.sameAs.join('\n')}</textarea>
+        <span class="mt-1 block text-xs text-gray-500">{t('admin.settings.seo.merchant.sameAsHelp')}</span>
+      </label>
+      <fieldset class="text-sm">
+        <legend class="font-medium">{t('admin.settings.seo.merchant.handling')}</legend>
+        <div class="mt-1 flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-2">
+            {t('admin.settings.seo.merchant.handlingFrom')}
+            <input
+              type="number"
+              name="handling_min"
+              min="0"
+              max={MAX_HANDLING_DAYS}
+              value={settings.handlingDays?.min ?? ''}
+              class="w-20 rounded-md border border-gray-300 px-2 py-1"
+            />
+          </label>
+          <label class="flex items-center gap-2">
+            {t('admin.settings.seo.merchant.handlingTo')}
+            <input
+              type="number"
+              name="handling_max"
+              min="0"
+              max={MAX_HANDLING_DAYS}
+              value={settings.handlingDays?.max ?? ''}
+              class="w-20 rounded-md border border-gray-300 px-2 py-1"
+            />
+          </label>
+          <span>{t('admin.settings.seo.merchant.handlingUnit')}</span>
+        </div>
+        <span class="mt-1 block text-xs text-gray-500">{t('admin.settings.seo.merchant.handlingHelp')}</span>
+      </fieldset>
+      <div class="text-sm">
+        <label class="flex flex-wrap items-center gap-2">
+          <span class="font-medium">{t('admin.settings.seo.merchant.returns')}</span>
+          <input
+            type="number"
+            name="return_days"
+            min={MIN_RETURN_DAYS}
+            max={MAX_RETURN_DAYS}
+            value={settings.returnPolicy?.days ?? ''}
+            class="w-20 rounded-md border border-gray-300 px-2 py-1"
+          />
+          <span>{t('admin.settings.seo.merchant.returnsUnit')}</span>
+        </label>
+        <label class="mt-2 flex flex-wrap items-center gap-2">
+          <span>{t('admin.settings.seo.merchant.fees')}</span>
+          <select name="return_fees" class="rounded-md border border-gray-300 px-2 py-1">
+            <option value="customer" selected={settings.returnPolicy?.fees !== 'free'}>
+              {t('admin.settings.seo.merchant.feesCustomer')}
+            </option>
+            <option value="free" selected={settings.returnPolicy?.fees === 'free'}>
+              {t('admin.settings.seo.merchant.feesFree')}
+            </option>
+          </select>
+        </label>
+        <span class="mt-1 block text-xs text-gray-500">{t('admin.settings.seo.merchant.returnsHelp')}</span>
+      </div>
+      <button
+        type="submit"
+        class="rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+      >
+        {t('admin.common.save')}
+      </button>
+    </form>
+  </section>
+
+  {/* ── Facturation: the seller every invoice names (ADR 0036) ─────────────── */}
+  {
+    invoicing && (
+      <section id="invoicing" class="mt-10 scroll-mt-16">
+        <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.invoicing')}</h2>
+        <p class="mb-4 text-sm text-gray-500">{t('admin.settings.invoicing.intro')}</p>
+
+        <form method="POST" class="mb-10 space-y-4 rounded-lg border border-gray-200 bg-white p-4">
+          <input type="hidden" name="_action" value="save_invoicing" />
+          <p
+            class={`text-sm ${invoicing.state === 'in_service' ? 'text-green-700' : 'text-amber-700'}`}
+            data-invoicing-state={invoicing.state}
+          >
+            {invoicing.state === 'in_service'
+              ? t('admin.settings.invoicing.inService')
+              : t('admin.settings.invoicing.incomplete')}
+          </p>
+          {invoicing.specimenSeries && (
+            <p class="text-xs text-amber-700">{t('admin.settings.invoicing.specimen', { serie: invoicing.specimenSeries })}</p>
+          )}
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.name')}
+        <input
+          type="text"
+          name="seller_name"
+          value={invoicing.seller?.name ?? ''}
+          autocomplete="off"
+          class="w-full max-w-xl rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.nameHelp')}</span>
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.legalForm')}
+        <input
+          type="text"
+          name="seller_legal_form"
+          value={invoicing.seller?.legalForm ?? ''}
+          list="legal-forms"
+          autocomplete="off"
+          class="w-48 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.legalFormHelp')}</span>
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.capital')}
+        <input
+          type="text"
+          name="seller_capital"
+          value={invoicing.seller?.capital ?? ''}
+          autocomplete="off"
+          class="w-48 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.capitalHelp')}</span>
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.line1')}
+        <input
+          type="text"
+          name="seller_line1"
+          value={invoicing.seller?.address.line1 ?? ''}
+          autocomplete="off"
+          class="w-full max-w-xl rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.line2')}
+        <input
+          type="text"
+          name="seller_line2"
+          value={invoicing.seller?.address.line2 ?? ''}
+          autocomplete="off"
+          class="w-full max-w-xl rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.postal')}
+        <input
+          type="text"
+          name="seller_postal"
+          value={invoicing.seller?.address.postal ?? ''}
+          inputmode="numeric"
+          autocomplete="off"
+          class="w-32 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.city')}
+        <input
+          type="text"
+          name="seller_city"
+          value={invoicing.seller?.address.city ?? ''}
+          autocomplete="off"
+          class="w-72 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.siren')}
+        <input
+          type="text"
+          name="seller_siren"
+          value={invoicing.seller?.siren ?? ''}
+          inputmode="numeric"
+          autocomplete="off"
+          class="w-48 rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.sirenHelp')}</span>
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.registration')}
+        <input
+          type="text"
+          name="seller_registration"
+          value={invoicing.seller?.registration ?? ''}
+          autocomplete="off"
+          class="w-72 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.registrationHelp')}</span>
+      </label>
+
+      <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+        {t('admin.settings.invoicing.vatNumber')}
+        <input
+          type="text"
+          name="seller_vat_number"
+          value={invoicing.seller?.vatNumber ?? ''}
+          autocomplete="off"
+          class="w-72 max-w-full rounded-md border border-gray-300 px-3 py-2 text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+        />
+        <span class="text-xs normal-case tracking-normal text-gray-500">{t('admin.settings.invoicing.vatNumberHelp')}</span>
+      </label>
+          <datalist id="legal-forms">
+            {LEGAL_FORMS.map((form) => <option value={form} />)}
+          </datalist>
+          <div class="flex flex-wrap gap-4">
+            <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+              {t('admin.settings.invoicing.prefix')}
+              <input
+                type="text"
+                name="invoice_prefix"
+                value={invoicing.prefix}
+                disabled={invoicing.frozen}
+                autocomplete="off"
+                class="w-32 rounded-md border border-gray-300 px-3 py-2 font-mono text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-xs uppercase tracking-widest text-gray-400">
+              {t('admin.settings.invoicing.creditNotePrefix')}
+              <input
+                type="text"
+                name="credit_note_prefix"
+                value={invoicing.creditNotePrefix}
+                disabled={invoicing.frozen}
+                autocomplete="off"
+                class="w-32 rounded-md border border-gray-300 px-3 py-2 font-mono text-sm normal-case tracking-normal text-gray-900 focus:border-brand focus:outline-none disabled:bg-gray-100"
+              />
+            </label>
+          </div>
+          <p class="text-xs text-gray-500">
+            {invoicing.frozen
+              ? t('admin.settings.invoicing.prefixFrozen')
+              : t('admin.settings.invoicing.prefixHelp', { exemple: invoicing.example })}
+          </p>
+          <button
+            type="submit"
+            class="rounded-md bg-brand px-4 py-2 text-xs font-medium uppercase tracking-wider text-white hover:bg-brand-hover"
+          >
+            {t('admin.common.save')}
+          </button>
+        </form>
+      </section>
+    )
+  }
+
+  {/* ── Agency access: one-time tokens (ticket #227, ADR 0032) ─────────────── */}
+  <section id="agency-access" class="mt-10 scroll-mt-16">
+    <h2 class="mb-2 text-lg font-bold">{t('admin.settings.section.agencyAccess')}</h2>
+    <p class="mb-4 text-sm text-gray-500">{t('admin.settings.agencyAccess.intro')}</p>
+    <p class="mb-10 rounded-lg border border-gray-200 bg-white px-4 py-4 text-sm" data-agency-access>
+      {
+        lastAgencyAccess === null
+          ? t('admin.settings.agencyAccess.never')
+          : t('admin.settings.agencyAccess.last', {
+              date: formatDateTime(new Date(lastAgencyAccess * 1000), { dateStyle: 'long', timeStyle: 'short' }, timeZone),
+            })
+      }
+    </p>
   </section>
 
   {/* ── Build-time config (needs a redeploy) ─────────────────────────────── */}
@@ -1522,6 +2426,7 @@ const sections = [
     define:vars={{
       savedText: t('admin.settings.inlineSave.saved'),
       saveFailedText: t('admin.settings.inlineSave.failed'),
+      refusalHeader: SETTINGS_REFUSAL_HEADER,
     }}
   >
     // Inline saves (progressive enhancement). Without JS each section form POSTs
@@ -1531,6 +2436,28 @@ const sections = [
     (function () {
       if (!window.fetch || !window.DOMParser) return;
       var path = location.pathname;
+
+      // A refusal stays until its form is saved again: it is a sentence to read
+      // (« Clé de test refusée : … »), not a confirmation to glance at. A toggle
+      // sits in a flex row, so its refusal goes under the row, not inside it.
+      function refuse(form, text) {
+        clearRefusal(form);
+        var row = form.querySelector('[role="switch"]') ? form.parentNode : null;
+        var inList = row && /^(UL|OL)$/.test(row.parentNode.nodeName);
+        var n = document.createElement(inList ? 'li' : 'p');
+        n.setAttribute('data-refusal', '');
+        n.setAttribute('role', 'alert');
+        n.textContent = text;
+        n.className = 'mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700';
+        if (row) row.parentNode.insertBefore(n, row.nextSibling);
+        else form.appendChild(n);
+        form._refusal = n;
+      }
+
+      function clearRefusal(form) {
+        if (form._refusal) form._refusal.remove();
+        form._refusal = null;
+      }
 
       function toast(scope, text, isErr) {
         var prev = scope.querySelector('[data-toast]');
@@ -1565,14 +2492,20 @@ const sections = [
             var isToggle = !!form.querySelector('[role="switch"]');
             var btn = form.querySelector('button[type="submit"]');
             if (btn) btn.disabled = true;
+            clearRefusal(form);
             fetch(path, {
               method: 'POST',
               body: new FormData(form),
               headers: { 'X-Requested-With': 'fetch' },
             })
               .then(function (r) {
-                if (!r.ok) throw new Error('save');
-                return fetch(path, { headers: { 'X-Requested-With': 'fetch' } });
+                if (r.ok) return fetch(path, { headers: { 'X-Requested-With': 'fetch' } });
+                // Only the page's own refusals are shown as sent; any other
+                // failure keeps the generic line.
+                if (r.status === 400 && r.headers.get(refusalHeader) === '1') {
+                  return r.text().then(function (text) { throw { refusal: text }; });
+                }
+                throw new Error('save');
               })
               .then(function (r) { return r.text(); })
               .then(function (html) {
@@ -1584,9 +2517,10 @@ const sections = [
                 bind(fresh);
                 if (!isToggle) toast(fresh, savedText, false);
               })
-              .catch(function () {
+              .catch(function (err) {
                 if (btn) btn.disabled = false;
-                toast(form, saveFailedText, true);
+                if (err && err.refusal) refuse(form, err.refusal);
+                else toast(form, saveFailedText, true);
               });
           });
         });

@@ -3,14 +3,15 @@ import { describe, expect, it, vi } from 'vitest';
 // .mjs like its neighbours: tsconfig pins `types` to the Cloudflare types, so
 // node builtins have no declarations in a .ts file here.
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { EXIT_CODES } from '../../shopctl/src/errors.mjs';
 import { compareVersions, isBreakingStep, latestVersion, versionsBetween } from '../../shopctl/src/version.mjs';
 import { readRegistry, selectShops } from '../../shopctl/src/fleet.mjs';
 import { CORE_TAG, CORE_VERSION, GIT_ENV, cloneCoreTemplate, git, nextMinor, publishVersion } from '../helpers/core-repository.mjs';
+import { DEPENDABOT_FILE, renderDependabot } from '../../scripts/dependabot.mjs';
+import { scratchDir } from '../helpers/scratch.mjs';
 
 const CORE = new URL('../../', import.meta.url).pathname;
 const BIN = resolve(CORE, 'shopctl/bin/shopctl.mjs');
@@ -65,7 +66,7 @@ const NOTES_NEXT = [
  * nothing about the upgrade an agency actually runs.
  */
 function workspace({ shops = ['boutique-un'], forge = false, registry = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'shopctl-fleet-'));
+  const root = scratchDir('shopctl-fleet-');
   const core = cloneCoreTemplate(root);
   const bin = join(root, '.bin');
   const ghState = join(root, 'gh-state.json');
@@ -92,7 +93,7 @@ function workspace({ shops = ['boutique-un'], forge = false, registry = true } =
       // A LOCAL bare repository reached through `url.<path>.insteadOf`, so the
       // URL shopctl parses and hands to `gh` is a genuine github.com one while
       // the push never leaves the machine.
-      const remote = mkdtempSync(join(tmpdir(), 'shopctl-remote-'));
+      const remote = scratchDir('shopctl-remote-');
       const nameWithOwner = `agence/shop-${slug}`;
       const originUrl = `git@github.com:${nameWithOwner}.git`;
       spawnSync('git', ['init', '--bare', '--quiet', remote], { encoding: 'utf8' });
@@ -182,12 +183,15 @@ function migrate(shopRoot) {
   chmodSync(shim, 0o755);
   const statePath = join(shopRoot, 'cf-state.json');
   // The database the shop's own wrangler.jsonc binds — rendered from its
-  // manifest by the upgrade itself, so the name comes from the shop rather than
-  // from this test.
-  const database = read(shopRoot, 'wrangler.jsonc').match(/"database_name"\s*:\s*"([^"]+)"/)[1];
+  // manifest by the upgrade itself, so the name and the id come from the shop
+  // rather than from this test. The id too: wrangler takes the one the
+  // configuration carries at its word.
+  const config = read(shopRoot, 'wrangler.jsonc');
+  const database = config.match(/"database_name"\s*:\s*"([^"]+)"/)[1];
+  const uuid = config.match(/"database_id"\s*:\s*"([^"]+)"/)[1];
   writeFileSync(
     statePath,
-    JSON.stringify({ authenticated: true, accounts: [], d1: [{ name: database, uuid: '00000000-0000-4000-8000-000000000000' }], r2: [], workers: [], calls: [] }, null, 2),
+    JSON.stringify({ authenticated: true, accounts: [], d1: [{ name: database, uuid }], r2: [], workers: [], calls: [] }, null, 2),
   );
   const wrangler = (args) =>
     spawnSync(shim, args, { cwd: shopRoot, encoding: 'utf8', env: { ...GIT_ENV, WRANGLER_DOUBLE_STATE: statePath } });
@@ -205,6 +209,31 @@ function migrate(shopRoot) {
 }
 
 const read = (root, file) => readFileSync(join(root, file), 'utf8');
+
+/** The version after TO, which a stale clone is upgraded to. */
+const NEXT = nextMinor(TO);
+const NEXT_TAG = `v${NEXT}`;
+
+/**
+ * A shop on TO whose clone never had TO's tag — certification, step 10.
+ *
+ * The pilot's clone had last fetched the core's tags at v0.3.5. Every upgrade
+ * since was merged on the forge and pulled from the shop's own origin, which
+ * brings the merge commits and none of the core's tags, so the newest tag its
+ * history could show was v0.3.5 for a shop on v0.3.20. Upgraded here, merged
+ * into main, and the tag deleted: the same history, missing the same tag.
+ */
+function staleClone() {
+  const agency = workspace();
+  const shop = agency.shop();
+  agency.publish();
+  const upgraded = agency.run(['core', 'upgrade', '--to', TO_TAG], { cwd: shop });
+  if (upgraded.status !== 0) throw new Error(`core upgrade ${TO_TAG}: ${upgraded.stderr}`);
+  git(['switch', '--quiet', 'main'], shop);
+  git(['merge', '--quiet', '--ff-only', UPGRADE_BRANCH], shop);
+  git(['tag', '--delete', TO_TAG], shop);
+  return { agency, shop };
+}
 
 // ---------------------------------------------------------------------------
 // The ordering. Pure, and load-bearing: everything else decides what to merge
@@ -265,6 +294,23 @@ describe('shopctl core status', () => {
     expect(report.findings.some((finding) => finding.status === 'fail')).toBe(true);
   });
 
+  // The same disagreement with the opposite cause: the manifest is right and
+  // the clone is short of a tag. Saying only "the manifest declares X" invites
+  // the operator to write the stale version back into it.
+  it('names the missing tag, not the manifest, in a clone that never fetched it', () => {
+    const { agency, shop } = staleClone();
+    const { report } = agency.json(['core', 'status', '--offline'], { cwd: shop });
+    expect(report.core).toMatchObject({ declared: TO, merged: FROM, declaresMerged: false, declaredUnfetched: true });
+    const failure = report.findings.find((finding) => finding.status === 'fail');
+    expect(failure.message).toContain(`ce clone n'a pas le tag ${TO_TAG}`);
+    expect(failure.message).toContain('git fetch --tags core');
+
+    // Fetched, the history reads what the manifest says.
+    git(['fetch', '--quiet', '--tags', 'core'], shop);
+    const fetched = agency.json(['core', 'status', '--offline'], { cwd: shop }).report;
+    expect(fetched.core).toMatchObject({ merged: TO, declaresMerged: true, declaredUnfetched: false });
+  });
+
   it('counts how many versions the shop is behind', () => {
     const agency = workspace();
     agency.publish();
@@ -280,7 +326,7 @@ describe('shopctl core status', () => {
   // legitimately describes it. What the command refuses is a tree that is
   // neither, and that is what this builds.
   it('refuses to run outside a shop', () => {
-    const elsewhere = mkdtempSync(join(tmpdir(), 'shopctl-not-a-shop-'));
+    const elsewhere = scratchDir('shopctl-not-a-shop-');
     git(['init', '--quiet', '--initial-branch=main'], elsewhere);
     const result = spawnSync('node', [BIN, 'core', 'status'], { cwd: elsewhere, encoding: 'utf8', env: GIT_ENV });
     expect(result.status).toBe(EXIT_CODES.precondition);
@@ -317,6 +363,89 @@ describe('shopctl core upgrade', () => {
     // And the shop still passes its own gates, with the NEW core's copy of them.
     const gates = agency.run(['config', 'validate'], { cwd: shop });
     expect(gates.status, gates.stdout).toBe(EXIT_CODES.ok);
+
+    // Every file the step changed is the release's, the manifest's or a render:
+    // the pull request's core-change gate has nothing to ask (ticket #86).
+    expect(report.coreChange).toEqual({ evaluated: true, paths: [], approved: null });
+    expect(stderr).toContain('porte core-change : aucun fichier du cœur à approuver');
+  });
+
+  // Ticket #86. A core file both sides edited merges cleanly and comes out as
+  // neither's copy: the File ownership job of the pull request then fails on
+  // it. The upgrade said ✓ throughout, on two demonstration shops. It now
+  // names the file and the way to approve it, in its report and in the pull
+  // request.
+  it('names the core files the pull request will ask an approval for', () => {
+    const agency = workspace({ forge: true });
+    const shop = agency.shop();
+    const original = read(shop, 'scripts/check-toolchain.mjs');
+    writeFileSync(join(shop, 'scripts/check-toolchain.mjs'), `${original}// note de la boutique\n`);
+    git(['add', '-A'], shop);
+    git(['commit', '--quiet', '-m', 'Annoter un fichier du cœur', '-m', 'Approves-core-change: une note'], shop);
+    agency.publish({ files: { 'scripts/check-toolchain.mjs': `// correctif du socle\n${original}` } });
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', TO_TAG, '--open-pr'], { cwd: shop });
+    // Not a refusal: the merge is sound, and an approval settles it.
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(read(shop, 'scripts/check-toolchain.mjs')).toBe(`// correctif du socle\n${original}// note de la boutique\n`);
+    // The shop's earlier approval is outside the step's range: it approved the
+    // edit, not what a merge made of it.
+    expect(report.coreChange).toEqual({ evaluated: true, paths: ['scripts/check-toolchain.mjs'], approved: null });
+    expect(stderr).toContain('le job « File ownership » de la pull request échouera');
+    expect(stderr).toContain('  scripts/check-toolchain.mjs');
+    expect(stderr).toContain('Approves-core-change: <raison>');
+    const [pull] = agency.github().repos['agence/shop-boutique-un'].pulls;
+    expect(pull.body).toContain('## Écarts du cœur à approuver (1)');
+    expect(pull.body).toContain('- `scripts/check-toolchain.mjs`');
+    expect(pull.body).toContain('- [ ] écarts du cœur relus et approuvés');
+
+    // Approved on the branch, the way the demo shops did it: the re-run says so.
+    git(['commit', '--quiet', '--allow-empty', '-m', 'Approuver la fusion', '-m', 'Approves-core-change: note gardée'], shop);
+    const again = agency.json(['core', 'upgrade', '--to', TO_TAG], { cwd: shop });
+    expect(again.status, again.stderr).toBe(EXIT_CODES.ok);
+    expect(again.report.coreChange).toEqual({
+      evaluated: true,
+      paths: ['scripts/check-toolchain.mjs'],
+      approved: 'Approves-core-change: note gardée',
+    });
+    expect(again.stderr).toContain('approuvé par Approves-core-change: note gardée');
+  });
+
+  // The label is set on the pull request, in CI: an operator's shell that
+  // carries the variable is not an approval anyone gave.
+  it('judges the core-change gate without the operator’s MINSHOP_CORE_CHANGE', () => {
+    const agency = workspace();
+    const shop = agency.shop();
+    const original = read(shop, 'scripts/check-toolchain.mjs');
+    writeFileSync(join(shop, 'scripts/check-toolchain.mjs'), `${original}// note de la boutique\n`);
+    git(['add', '-A'], shop);
+    git(['commit', '--quiet', '-m', 'Annoter un fichier du cœur'], shop);
+    agency.publish({ files: { 'scripts/check-toolchain.mjs': `// correctif du socle\n${original}` } });
+
+    const { status, report } = agency.json(['core', 'upgrade', '--to', TO_TAG], { cwd: shop, env: { MINSHOP_CORE_CHANGE: 'approved' } });
+    expect(status).toBe(EXIT_CODES.ok);
+    expect(report.coreChange).toMatchObject({ paths: ['scripts/check-toolchain.mjs'], approved: null });
+  });
+
+  // Read before the fetch, the stale clone's starting point was the last tag
+  // it happened to have: the report, and the pull request built from it,
+  // carried every note and migration since, and every file changed since as
+  // drift.
+  it('starts from the version the shop is on, in a clone that never fetched its tag', () => {
+    const { agency, shop } = staleClone();
+    publishVersion(agency.core, {
+      version: NEXT,
+      notes: `# Socle ${NEXT_TAG}\n\n## Migrations\n\n- \`migrations/0046_gift_wrap.sql\`, additive.\n`,
+      files: { 'migrations/0046_gift_wrap.sql': 'ALTER TABLE orders ADD COLUMN gift_wrap INTEGER;\n' },
+    });
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', NEXT_TAG], { cwd: shop });
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(report).toMatchObject({ from: TO, to: NEXT, changed: true });
+    expect(report.notes.map((note) => note.version)).toEqual([NEXT]);
+    expect(report.migrations).toEqual(['migrations/0046_gift_wrap.sql']);
+    expect(report.drift).toEqual([]);
+    expect(stderr).toContain(`socle ${TO_TAG} → ${NEXT_TAG}`);
   });
 
   // "L'ancien Worker reste compatible avec le nouveau schéma" (jalon 9, ADR
@@ -445,6 +574,99 @@ describe('shopctl core upgrade', () => {
     expect(agency.github().repos['agence/shop-boutique-un'].pulls).toHaveLength(1);
   });
 
+  // The shop's `wrangler.jsonc` is rendered from its manifest and differs from
+  // the core's own from the first line, so every core version that edits the
+  // core's copy conflicts there. v0.3.26 stopped the pilot's upgrade on it, for
+  // a file the next step re-renders anyway (certification, step 11).
+  it('resolves a conflict on a generated file by itself, and renders it again', () => {
+    const agency = workspace();
+    const shop = agency.shop();
+    const rendered = read(shop, 'wrangler.jsonc');
+    // The Worker's name: the one line every rendering rewrites, whatever the
+    // core's copy is — the committed default here, a template rendering in CI,
+    // whose `run-verify` renders it before the suite.
+    const coreConfig = read(agency.core, 'wrangler.jsonc');
+    const edited = coreConfig.replace(/^(\s*)"name": "[^"]+",$/m, '$1"name": "minshop-next-core",');
+    expect(edited).not.toBe(coreConfig);
+    agency.publish({ files: { 'wrangler.jsonc': edited } });
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', TO_TAG], { cwd: shop });
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(report).toMatchObject({ from: FROM, to: TO, changed: true });
+    expect(stderr).toContain('repris du socle : wrangler.jsonc');
+    // Rendered from the shop's manifest again, not the core's copy, and no marker.
+    expect(read(shop, 'wrangler.jsonc')).toBe(rendered);
+    expect(git(['log', '-2', '--format=%s'], shop).split('\n')).toEqual([
+      `Passer la boutique boutique-un au socle ${TO_TAG}`,
+      `Fusionner le socle ${TO_TAG}`,
+    ]);
+  });
+
+  // Ticket #81. A shop renders .github/dependabot.yml for itself, so a release
+  // that edits the core's conflicts there exactly like wrangler.jsonc: taken
+  // from the core, rendered again for the shop, and nothing to approve.
+  it('renders a shop’s Dependabot configuration again after a release that edits the core’s', () => {
+    const agency = workspace();
+    const shop = agency.shop();
+    expect(read(shop, DEPENDABOT_FILE)).toBe(renderDependabot({ shop: true }));
+    const daily = (text) => text.replace('interval: "weekly"\n    open-pull-requests-limit: 5', 'interval: "daily"\n    open-pull-requests-limit: 5');
+    const generator = read(agency.core, 'scripts/dependabot.mjs');
+    expect(daily(generator)).not.toBe(generator);
+    agency.publish({ files: { 'scripts/dependabot.mjs': daily(generator), [DEPENDABOT_FILE]: daily(read(agency.core, DEPENDABOT_FILE)) } });
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', TO_TAG], { cwd: shop });
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(stderr).toContain(`repris du socle : ${DEPENDABOT_FILE}`);
+    expect(read(shop, DEPENDABOT_FILE)).toBe(renderDependabot({ shop: true }));
+    expect(report.coreChange).toEqual({ evaluated: true, paths: [], approved: null });
+  });
+
+  // A shop created before ticket #81 carries the core's copy: its first upgrade
+  // renders the shop's, and the pull request's gate takes it for a render.
+  it('gives a shop created before ticket #81 its own Dependabot configuration', () => {
+    const agency = workspace();
+    const shop = agency.shop();
+    writeFileSync(join(shop, DEPENDABOT_FILE), renderDependabot({ shop: false }));
+    git(['add', '-A'], shop);
+    git(['commit', '--quiet', '-m', 'La boutique d’avant le ticket #81'], shop);
+    agency.publish();
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', TO_TAG], { cwd: shop });
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(read(shop, DEPENDABOT_FILE)).toBe(renderDependabot({ shop: true }));
+    expect(git(['show', '--name-only', '--format=', 'HEAD'], shop).split('\n')).toContain(DEPENDABOT_FILE);
+    expect(report.coreChange).toEqual({ evaluated: true, paths: [], approved: null });
+  });
+
+  // Resumed, the step used to start from the newest LOCAL tag below the target.
+  // A shop that skips a version the clone has fetched would then lose that
+  // version's notes and migrations from its pull request.
+  it('resumes a step that skips a version from where the shop was', () => {
+    const agency = workspace();
+    const shop = agency.shop();
+    writeFileSync(join(shop, 'scripts/check-toolchain.mjs'), '// correctif urgent de la boutique\n');
+    git(['add', '-A'], shop);
+    git(['commit', '--quiet', '-m', 'Corriger un fichier du cœur en urgence'], shop);
+    agency.publish();
+    publishVersion(agency.core, {
+      version: NEXT,
+      notes: `# Socle ${NEXT_TAG}\n\n## Migrations\n\n- aucune.\n`,
+      files: { 'scripts/check-toolchain.mjs': '// correctif du socle\n' },
+    });
+    expect(agency.run(['core', 'upgrade', '--to', NEXT_TAG], { cwd: shop }).status).toBe(EXIT_CODES.verification);
+
+    writeFileSync(join(shop, 'scripts/check-toolchain.mjs'), '// correctif urgent de la boutique\n// correctif du socle\n');
+    git(['add', '-A'], shop);
+    git(['commit', '--quiet', '--no-edit'], shop);
+
+    const { status, report, stderr } = agency.json(['core', 'upgrade', '--to', NEXT_TAG], { cwd: shop });
+    expect(status, stderr).toBe(EXIT_CODES.ok);
+    expect(report).toMatchObject({ from: FROM, to: NEXT, changed: true });
+    expect(report.notes.map((note) => note.version)).toEqual([TO, NEXT]);
+    expect(report.migrations).toEqual(['migrations/0044_gift_message.sql']);
+    expect(stderr).toContain(`socle ${FROM_TAG} → ${NEXT_TAG}`);
+  });
+
   it('backs the merge out when asked, leaving the branch clean', () => {
     const agency = workspace();
     const shop = agency.shop();
@@ -509,7 +731,7 @@ describe('the fleet registry', () => {
   };
 
   it('reads shops relative to its own directory', () => {
-    const root = mkdtempSync(join(tmpdir(), 'registry-'));
+    const root = scratchDir('registry-');
     mkdirSync(join(root, 'shop-a/client'), { recursive: true });
     writeFileSync(join(root, 'shop-a/client/client.yaml'), 'schemaVersion: 1\n');
     const fleet = readRegistry(
@@ -519,21 +741,21 @@ describe('the fleet registry', () => {
   });
 
   it('refuses a schema version it does not read', () => {
-    const root = mkdtempSync(join(tmpdir(), 'registry-'));
+    const root = scratchDir('registry-');
     expect(() => readRegistry(registryAt(root, { schemaVersion: 2, shops: [{ slug: 'a', path: 'shop-a' }] }))).toThrow(/schemaVersion/);
   });
 
   // Two entries for one shop would upgrade it twice and report it twice, and
   // the second report would describe a tree the first had already moved.
   it('refuses the same shop declared twice', () => {
-    const root = mkdtempSync(join(tmpdir(), 'registry-'));
+    const root = scratchDir('registry-');
     expect(() =>
       readRegistry(registryAt(root, { schemaVersion: 1, shops: [{ slug: 'a', path: 'x' }, { slug: 'a', path: 'y' }] })),
     ).toThrow(/deux fois/);
   });
 
   it('refuses --only naming a shop it has never heard of', () => {
-    const root = mkdtempSync(join(tmpdir(), 'registry-'));
+    const root = scratchDir('registry-');
     const fleet = readRegistry(registryAt(root, { schemaVersion: 1, shops: [{ slug: 'a', path: 'x' }] }));
     expect(selectShops(fleet, 'a').map((shop) => shop.slug)).toEqual(['a']);
     expect(() => selectShops(fleet, 'b')).toThrow(/inconnue/);

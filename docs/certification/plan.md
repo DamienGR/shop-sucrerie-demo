@@ -6,9 +6,14 @@ quel ordre, et qui fait quoi. Les critères eux-mêmes restent ceux du
 [plan d'implémentation](../implementation-plan.md) (§8, §9, jalon 10) ; ce
 document ne les redéfinit pas, il les ordonne.
 
-Il est écrit pour être rejoué : la même campagne certifie le pilote, puis
-chaque nouvelle boutique (plan §1, « une campagne de certification réutilisable
-pour chaque nouvelle boutique »).
+Il était écrit pour être rejoué par chaque nouvelle boutique (plan §1, « une
+campagne de certification réutilisable pour chaque nouvelle boutique »). La
+campagne a certifié le socle, et c'est ce coût-là qui ne se rejoue pas :
+depuis le 2026-10-27, une boutique après le pilote suit le
+[parcours court](par-boutique.md) — hériter d'un socle certifié,
+`shopctl certify`, et les attestations de sa recette. La campagne complète ne
+revient que pour une boutique qui modifie le paiement, le stock,
+l'authentification ou le schéma du socle.
 
 ## 1. Point de départ
 
@@ -98,11 +103,12 @@ argument de commande. La colonne « où » dit où chacun est posé.
 | `stripe_webhook_secret` test puis live | secret | Stripe, à la création de l'endpoint | coffre chiffré |
 | `resend_api_key` | secret | Damien | coffre chiffré |
 | Clé de sauvegarde | secret | `shopctl backup keygen` | `.shopctl/backup.key` (0600) chez l'opérateur, et secret d'environnement GitHub `SHOPCTL_BACKUP_KEY` posé par `shopctl repo` (conservé s'il existe déjà) |
-| Mot de passe admin | secret | l'assistant `/admin/setup` | haché en D1 ; celui de staging aussi en secret d'environnement GitHub `MINSHOP_ADMIN_PASSWORD`, pour l'e-mail de test du nocturne |
+| Mot de passe admin | secret | l'assistant `/admin/setup` ; en production `shopctl admin password`, lu sur l'entrée standard, avant le premier déploiement | haché en D1 ; celui de staging aussi en secret d'environnement GitHub `MINSHOP_ADMIN_PASSWORD`, pour l'e-mail de test du nocturne |
 | Jeton de service Access de staging | secret | Damien (Zero Trust → Service Auth) | secrets d'environnement GitHub `CF_ACCESS_CLIENT_ID` et `CF_ACCESS_CLIENT_SECRET`, pour le nocturne et les portes distantes |
 | Clé Stripe test du nocturne | secret | Damien, clé restreinte « Checkout Sessions : écriture » | secret d'environnement GitHub `STRIPE_TEST_SECRET_KEY` ; une clé live est refusée |
 | Destinataire de l'e-mail de test, origine de staging | configuration | Damien | secret d'environnement GitHub `NIGHTLY_EMAIL_TO` (une variable s'afficherait en clair dans les journaux, publics sur un dépôt public) et, sans `stagingDomain`, variable `STAGING_URL` |
-| Jeton de lecture de l'analytique de production | secret, lecture seule (« Account Analytics : Read », « D1 : Read ») | Damien, sur le compte de la production | secrets du dépôt `MONITOR_CLOUDFLARE_API_TOKEN` et `MONITOR_CLOUDFLARE_ACCOUNT_ID` — hors de l'environnement `production`, dont les relecteurs bloqueraient chaque nuit |
+| Jeton de la sauvegarde nocturne de production | secret : « D1 » en lecture, « Workers R2 Storage » en écriture, « Account Settings » en lecture, et côté utilisateur « Memberships » et « User Details » en lecture ; rien qui déploie | Damien, sur le compte de la production | secret `CLOUDFLARE_API_TOKEN` de l'environnement GitHub `backup`, limité à la branche par défaut, sans relecteur, posé par `shopctl repo` depuis `CLOUDFLARE_API_TOKEN_BACKUP` (avec `CLOUDFLARE_ACCOUNT_ID` de B et `SHOPCTL_BACKUP_KEY`) |
+| Jeton de lecture de l'analytique de production | secret, lecture seule (« Account Analytics », « D1 », « Account Settings », et côté utilisateur « Memberships » et « User Details », tous en lecture : `monitor` le passe aussi à `wrangler whoami`) | Damien, sur le compte de la production | secrets du dépôt `MONITOR_CLOUDFLARE_API_TOKEN` et `MONITOR_CLOUDFLARE_ACCOUNT_ID` — hors de l'environnement `production`, dont les relecteurs bloqueraient chaque nuit |
 
 L'endpoint de webhook Stripe pointe sur `https://<hôte>/api/webhook` et
 s'abonne à cinq événements, ceux que l'adaptateur lit :
@@ -111,6 +117,16 @@ s'abonne à cinq événements, ceux que l'adaptateur lit :
 `charge.refunded`. Derrière la preview privée, ce chemin est le seul qui
 contourne Access ([guide, §5](comptes-et-acces.md#5-zero-trust-et-access-compte-a)) :
 la signature que le Worker vérifie est ce qui le protège.
+
+L'endpoint émet dans la version d'API qu'épingle le SDK du socle (`ApiVersion`
+dans `node_modules/stripe/cjs/apiVersion.js`, `2026-10-28.endive` au socle
+v0.13.0), choisie à sa création. Pas dans la version par défaut du compte, qui
+date de son ouverture : avant `2022-08-01`, l'événement porte le tarif choisi
+sous `shipping_rate`, et l'adaptateur ne lit que `shipping_cost.shipping_rate`.
+Chaque commande par carte s'enregistre alors sans mode de livraison ni libellé
+de tarif : pas de point relais sur sa fiche, pas d'étiquette à acheter, et
+aucune erreur nulle part. Le JSON d'un événement donne sa version en tête
+(`api_version`).
 
 ### 2.4 Où tournent les commandes
 
@@ -584,18 +600,25 @@ portes de sécurité sur un déploiement réel).
 
 ### Étape 6 — Accessibilité, navigateurs, performance
 
-- [ ] porte navigateur contre l'URL de staging — §8.5 (`BASE_URL=… npm run
-  test:browser:remote`) ;
-- [ ] parcours d'achat à la main sur Chrome et Firefox desktop, Safari sur
-  iPhone, Chrome sur Android ;
-- [ ] Lighthouse mobile sur l'accueil, une catégorie, une fiche produit, le
-  panier : ≥ 90 en performance, accessibilité et SEO ; LCP, CLS, INP relevés ;
-- [ ] charge de quinze minutes : aucune erreur Worker, consommation du plan
+- [x] porte navigateur contre l'URL de staging — §8.5 (`BASE_URL=… npm run
+  test:browser:remote`). Rouge en `v0.3.8` sur le contraste de la page CGV,
+  verte en `v0.3.9` : 85 passés, 5 sautés avec leur raison ;
+- [x] parcours d'achat à la main sur Chrome et Firefox desktop, Safari sur
+  iPhone, Chrome sur Android. Trois sur quatre : Chrome (#6), puis Firefox et
+  Chrome Android repassés à l'étape 9, qui ont trouvé trois défauts corrigés
+  dans `v0.3.17` ; Chrome Android refait ensuite, sans défaut. Safari sur
+  iPhone, faute d'appareil, sous dérogation datée du 2026-10-23 (§6) ;
+- [x] Lighthouse mobile sur l'accueil, une catégorie, une fiche produit, le
+  panier : ≥ 90 en performance, accessibilité et SEO ; LCP, CLS, INP relevés.
+  100 / 100 / 92 partout (le SEO plafonne derrière Access), LCP 1,0 à 1,6 s,
+  CLS 0, INP 24 ms ;
+- [x] charge de quinze minutes : aucune erreur Worker, consommation du plan
   Workers Free relevée (`npm run test:load:remote -- --json charge.json`,
-  puis `shopctl monitor --env staging --hours 1`) ;
-- [ ] cinq checkouts concurrents sur la dernière unité : une seule commande
+  puis `shopctl monitor --env staging --hours 1`). 6 528 requêtes, 0 erreur ;
+  monitor vert, aucune invocation arrêtée ;
+- [x] cinq checkouts concurrents sur la dernière unité : une seule commande
   (`npm run test:last-unit:remote -- --product <slug>`, stock mis à 1 dans
-  l'administration avant).
+  l'administration avant). Une session, quatre `409`, aucune survente.
 
 Le CPU, constaté à l'étape 3 : sur le staging, l'administration prend 13 à
 43 ms de CPU par requête, la connexion 35 ms, `GET /` 26 ms à froid, le cron
@@ -610,7 +633,8 @@ invocations `exceededCpu`, qu'il regroupe déjà par statut, est le signal qui
 compte.
 
 Répétée en doublure le 2026-10-15 ; ce qu'elle a trouvé est corrigé dans
-`v0.3.6`, et la fiche de passage est [etape-6-commandes.md](etape-6-commandes.md).
+`v0.3.6`, et la fiche de passage, qui monte la boutique en `v0.3.8`, est
+[etape-6-commandes.md](etape-6-commandes.md).
 Le monitor y juge les invocations arrêtées et relève le p99 sans le juger ; la
 vitrine lit sa base en un appel par page (à chaud, la fiche produit passe de
 13 à 16 ms à 8 ms sur le Worker construit) ; `npm run test:cpu:remote` relève
@@ -622,18 +646,123 @@ La charge déclenche les limiteurs de débit si elle vient d'une seule adresse :
 le scénario doit les contourner explicitement ou les compter comme attendus,
 pas les désactiver.
 
-Produit : le **rapport de performance**.
+Passée en réel le 2026-10-19, en `v0.3.8` montée depuis `v0.3.5` (pull request
+#15 de la boutique, migration 0045), puis en `v0.3.9` pour la porte
+navigateur (#17). La boutique a tenu sous la charge et sur la dernière unité ;
+sept défauts : quatre corrigés dans le socle ou la fiche, un dit dans la
+fiche, un réglé sur le jeton du monitor, un laissé ouvert (le `trap` de
+l'intégration D1 laisse un `wrangler dev` en vie), corrigé depuis dans
+`v0.3.19`.
+
+- **La prose des pages de contenu tombait sous AA.** Le bandeau « Brouillon »
+  des pages légales (migration 0040) est une citation avec du gras et du code,
+  et le socle figeait la citation en `#6b7280` et le code sur `#f5f5f4` :
+  4,37:1 sur le papier d'atelier. Le `Nightly` de l'étape 5 l'avait vu ; la
+  porte du socle ne le pouvait pas, sa page de contenu n'ayant pas de citation.
+  Le jeu d'essai porte désormais le bandeau, la porte échouait alors sur les
+  quatre thèmes ; la prose prend ses couleurs du thème en `v0.3.9`.
+- **Lighthouse recopie le jeton de service dans ses rapports**, JSON et HTML.
+  La fiche les masque, et `check:secrets` refuse le secret depuis `v0.3.9`.
+  Sous WSL, il laissait aussi ses profils Chrome, cookies d'Access compris,
+  dans la boutique : il tourne désormais depuis un dossier jetable.
+- **`wrangler tail` perd des événements sans le dire** : 37 sur 46 à froid,
+  42 % sous la charge. Observability complète ce qui manque.
+- **Le jeton du monitor manquait « Account Settings : Read »**, dont
+  `wrangler whoami` a besoin. Le jeton de lecture de la production, documenté
+  sans ce droit, est à vérifier à l'étape 9.
+
+Le CPU : à chaud, la vitrine tient sous 10 ms en médiane (3 à 6 ms) ; à froid,
+la première requête d'une route coûte 35 à 53 ms ; aucune invocation arrêtée.
+Les trois issues, plan gratuit sous dérogation, Workers Paid ou cache de
+Workers, sont posées dans le rapport ; le choix reste à faire.
+
+Preuves dans `client/certification/etape-6/` de `pilote-certif` (pull request
+#18).
+
+Produit : le **rapport de performance**,
+[`rapport-performance.md`](rapport-performance.md) : les cinq lignes tenues,
+celle des parcours d'achat sous dérogation pour Safari sur iPhone (fermée le
+2026-10-23, après l'étape 9), et la décision sur le CPU posée.
 
 ### Étape 7 — Isolation de deux boutiques déployées
 
 Crée : la boutique `canari-certif` en staging sur A.
 
-- [ ] deux Workers répondant sur deux origines, deux bases, six buckets ;
-- [ ] un produit créé dans l'une n'apparaît pas dans l'autre ;
-- [ ] `catalog import` lancé depuis l'arbre de l'une vers l'autre : refus ;
-- [ ] `shopctl destroy --env staging --confirm canari-certif` : tout part,
+- [x] deux Workers répondant sur deux origines, deux bases, six buckets. La
+  canari en 200 sur workers.dev, le pilote en 200 avec le jeton et 302 sans ;
+  deux bases, six buckets, deux namespaces de sessions, et les liaisons de
+  chaque version déployée ne nomment que les siens ;
+- [x] un produit créé dans l'une n'apparaît pas dans l'autre : chaque croix en
+  200 chez elle et 404 chez l'autre, dans les deux sens, et chaque base ne
+  connaît que la sienne ;
+- [x] `catalog import` lancé depuis l'arbre de l'une vers l'autre : refus, code
+  4, avant toute lecture du compte ; la canari inchangée ;
+- [x] `shopctl destroy --env staging --confirm canari-certif` : tout part,
   et rien de `pilote-certif` ; si le bucket `-backups` porte des archives, R2 le
-  refuse et la base reste — c'est le comportement attendu, à constater.
+  refuse et la base reste — c'est le comportement attendu, à constater. Premier
+  passage en code 6, les buckets d'images et de sauvegardes refusés, la base
+  gardée ; second passage en 0 une fois vidés ; le pilote sous les mêmes
+  identifiants, ses liaisons inchangées.
+
+Répétée en doublure le 2026-10-19 : une canari montée de `v0.3.2` en `v0.3.9`
+d'un seul saut, sans conflit, à côté d'un pilote en `v0.3.9`, sur un
+`wrangler` de doublure qui voit deux comptes. Quatre défauts de `shopctl`,
+que le passage en réel aurait tous rencontrés, corrigés dans `v0.3.10` ; la
+fiche de passage, qui monte la canari en `v0.3.10`, est
+[etape-7-commandes.md](etape-7-commandes.md).
+
+- **Le premier déploiement d'une boutique sans Access finissait en code 6.**
+  Tant que `/admin/setup` n'a pas tourné, la vitrine renvoie chaque page vers
+  lui, et le test de fumée lisait ces redirections comme une vitrine absente.
+  La canari sur workers.dev l'aurait vu, et la première production de chaque
+  boutique à l'étape 9 aussi.
+- **`destroy` laissait le namespace KV des sessions**, que wrangler crée au
+  premier déploiement sous `<worker>-session` et qu'aucun fichier de la
+  boutique ne nomme : « tout part » était faux.
+- **La commande proposée pour vider un bucket refusé ne vidait rien** : sans
+  `--remote`, wrangler 4 vide son simulateur local et répond « Delete
+  complete ».
+- **Le refus de l'import croisé conseillait `prepare-client.mjs --env`**, qui
+  rend un identifiant de base factice ; il renvoie vers `shopctl provision`.
+
+La porte d'isolation supprime désormais le staging de la canari à côté du
+pilote et vérifie que seules ses six ressources quittent le compte. Non
+répétés, faute de doublure : Access, la lecture des liaisons déployées, les
+limiteurs de Cloudflare ; la fiche les constate en réel.
+
+Passée en réel dans la nuit du 19 au 20 octobre 2026 : la canari montée en
+`v0.3.10` (pull request #8 de la boutique, CI 20/20, fusion sans conflit),
+provisionnée, déployée, puis supprimée à côté d'un pilote resté en `v0.3.9`.
+Les quatre lignes tenues ; les trois correctifs de `v0.3.10` que le passage
+pouvait voir, vus : le déploiement d'avant l'assistant vert avec ses
+avertissements, le namespace des sessions supprimé, la commande de vidage
+avec `--remote`. Access et la lecture des liaisons déployées ont fonctionné
+tels que la fiche les écrit.
+
+- **Le premier déploiement est sorti en code 6**, comme la fiche le prévoyait :
+  le test de fumée a couru avant que workers.dev ne serve le nouveau nom
+  partout (`/` et `/products` en 404, dont le message accuse la liaison D1,
+  `/robots.txt` déjà en 200). Relancé une minute plus tard, il était vert avec
+  ses avertissements. C'était Cloudflare qui répondait : un `404` sur chaque
+  chemin (« There is nothing here yet », ou `error code: 1042` à `curl`), et
+  son propre robots.txt, fait de commentaires, en 200 ; `/admin` et `/robots.txt` passaient donc sur des
+  réponses que la boutique n'avait pas données. Corrigé dans `v0.3.11` : le
+  test de fumée reconnaît cette réponse, attend la propagation deux minutes au
+  plus, et n'en fait jamais un succès ni un rollback.
+- **La mesure des limiteurs ne tranche pas seule** : 40 réponses 429 sur 600
+  recherches de la canari, le pilote en 200 juste après, mais la canari
+  elle-même rouverte quand on l'a relue ensuite. La clé de chaque compteur
+  porte le nom d'hôte ; la mesure est compatible avec elle sans la prouver,
+  et la fiche relit désormais la canari avant le pilote.
+- **Le refus de R2 n'était pas relayé.** Dans `destroy-1.json`, la raison
+  donnée pour les deux buckets refusés est la ligne par laquelle wrangler
+  annonce la suppression (« Deleting bucket … (eu). »), pas le refus : la
+  doublure ne l'imprimait pas. `destroy` lit désormais la phrase de l'API,
+  avec son code ; corrigé après `v0.3.11`, livré avec la version suivante,
+  avant que l'étape 9 ne supprime le staging du pilote.
+
+Preuves dans `client/certification/etape-7/` de `canari-certif` (pull request
+#10).
 
 Fait avancer : §8.3 (lignes déployées), jalon 6 (`destroy` réel).
 
@@ -641,17 +770,28 @@ Fait avancer : §8.3 (lignes déployées), jalon 6 (`destroy` réel).
 
 Crée : des archives de sauvegarde ; une restauration sur le compte B.
 
-- [ ] `backup keygen`, `backup --env staging --upload`, puis `backup pull`
-  depuis un autre poste et `backup verify` ;
-- [ ] **restauration chronométrée** dans un environnement neuf du compte B :
+- [x] `backup keygen`, `backup --env staging --upload`, puis `backup pull`
+  depuis un autre poste et `backup verify`. `keygen` en 4, la clé gardée ;
+  l'archive rapatriée dans un clone neuf avec la clé du coffre, « Archive
+  complète et cohérente », 26 tables ;
+- [x] **restauration chronométrée** dans un environnement neuf du compte B :
   du premier `provision` à la boutique servie, < 60 minutes (RTO) ; la
-  restauration se prouve elle-même table par table — critère du jalon 8 ;
-- [ ] RPO ≤ 24 heures : le nocturne de l'étape 0 tourne trois nuits de suite ;
-- [ ] `shopctl monitor --env staging` contre la vraie API Analytics : les
+  restauration se prouve elle-même table par table — critère du jalon 8.
+  **29 min 21 s**, deux arrêts du `deploy` compris ; 26 tables identiques à
+  l'archive, empreinte pour empreinte ; images dans le bucket de B ; B détruit
+  ensuite ;
+- [x] RPO ≤ 24 heures : le nocturne de l'étape 0 tourne trois nuits de suite.
+  Cinq nuits consécutives, du 16 au 20 octobre, sauvegarde et restauration en
+  `success` ;
+- [x] `shopctl monitor --env staging` contre la vraie API Analytics : les
   champs que la doublure suppose existent, et un seuil abaissé à la main fait
-  bien échouer le run ;
-- [ ] média R2 supprimé à la main : la page dégrade sans erreur ;
-- [ ] rollback Worker vers la version précédente, puis retour — jalon 9 ;
+  bien échouer le run. `0` sur 24 heures, puis `6` avec les trois quotas en ✗,
+  une fois le jeton complété (ci-dessous) ;
+- [x] média R2 supprimé à la main : la page dégrade sans erreur. Fiche,
+  catalogue et API en 200, l'image en `404`, aucune exception ;
+- [x] rollback Worker vers la version précédente, puis retour — jalon 9.
+  `rollbackTo` désigne la version qui servait ; elle à 100 %, puis `v0.3.12`
+  à 100 %, la vitrine en 200 ;
 - [x] montée de version réelle : un tag `v0.3.4` proposé par
   `shopctl core upgrade --open-pr`, fusionné, déployé en staging. `v0.3.2` est
   déjà passée par ce chemin à l'étape 2, mais avant tout déploiement : la
@@ -660,13 +800,92 @@ Crée : des archives de sauvegarde ; une restauration sur le compte B.
   fusionnée, déployée en staging avec la migration 0043. Les deux premiers
   `deploy` se sont arrêtés à leur `npm run verify`, sans rien téléverser
   (étape 5) ;
-- [ ] rotation de `AUTH_SECRET` : les sessions tombent, rien d'autre ;
-- [ ] mot de passe admin perdu : procédure exécutée telle que le runbook la
-  décrit ;
-- [ ] `privacy export` puis `anonymize` d'un acheteur de test.
+- [x] rotation de `AUTH_SECRET` : les sessions tombent, rien d'autre. L'admin
+  en 303 après la rotation, vitrine, catalogue et panier en 200, reconnexion ;
+- [x] mot de passe admin perdu : procédure exécutée telle que le runbook la
+  décrit. Assistant refermé en une minute, ancienne session tombée, secret du
+  nocturne remplacé ;
+- [x] `privacy export` puis `anonymize` d'un acheteur de test. Six lignes, puis
+  plus rien sous l'adresse ; la commande garde montants et TVA.
 
 Les runbooks de l'étape 0 sont corrigés d'après ce qui s'est réellement
 passé. Produit : la **preuve de restauration**.
+
+Répétée en doublure le 2026-10-20 : le pilote en `v0.3.11` servi en local
+avec des commandes, un coffre rempli et Turnstile actif, puis un `wrangler` de
+doublure qui voit A et B. Sauvegarde, rapatriement et contrôle depuis un
+second arbre ; restauration en production sur B puis déploiement ;
+destruction ; rotation de `AUTH_SECRET` ; mot de passe perdu ; export et
+anonymisation ; seuil du monitor abaissé ; une image supprimée à la main. Trois
+défauts du socle, corrigés dans `v0.3.12` avec celui de `destroy` trouvé à
+l'étape 7 ; la fiche de passage, qui monte le pilote en `v0.3.12`, est
+[etape-8-commandes.md](etape-8-commandes.md).
+
+- **`deploy` désignait la mauvaise version pour revenir en arrière.** Chaque
+  rapport du staging du pilote depuis l'étape 3 nomme la même `rollbackTo`, la
+  plus ancienne des dix que liste `wrangler versions list`. `deploy` lit
+  désormais la version qui sert avant de téléverser.
+- **La restauration chronométrée aurait échoué sur B.** `restore` reversait les
+  images dans les buckets que l'archive nomme, ceux du staging, qui n'existent
+  pas sur B ; restaurée sur le même compte, une production aurait rempli le
+  bucket du staging. Les objets suivent désormais leur liaison.
+- **Le coffre ne voyage pas, et rien ne le disait.** Restaurées sur B, les
+  quatre clés des fournisseurs sont chiffrées avec la `SECRETS_KEK` du staging :
+  illisibles, et Turnstile, actif, refuse alors toute connexion à
+  l'administration, là où elles se ressaisissent. `restore` les nomme et donne
+  la commande qui désactive Turnstile ; la connexion qui refuse reste, la porte
+  de sécurité l'exige.
+
+Quatre runbooks et la page d'exploitation corrigés : une commande `wrangler` brute nomme son compte (une
+session qui en voit deux refuse de choisir hors d'un terminal) ; un retour
+arrière ramène les secrets de la version visée, et wrangler passe outre tout
+seul hors d'un terminal ; une rotation de `SECRETS_KEK` désactive Turnstile
+d'abord ; une rotation de `AUTH_SECRET` remet aussi à zéro les compteurs de
+connexion ; la restauration vers un autre compte, et les effacements RGPD à
+rejouer après elle ; le mot de passe de staging à remplacer aussi dans le
+secret du nocturne. Une image supprimée à la main : la fiche reste en 200,
+l'image en `404` sans erreur, mais servie depuis le cache de Cloudflare
+jusqu'à un an là où elle y est ; et le nocturne refuse ensuite de restaurer
+l'archive qui ne la porte plus, ce qui est voulu. Non répétés, faute de
+doublure : le retour arrière réel (lu dans le source de wrangler), le domaine
+personnalisé sur B, Access, les trois nuits.
+
+Passée en réel le 2026-10-20 : le pilote monté en `v0.3.12` (pull request #19
+de la boutique, CI 20/20), une production neuve sur B restaurée puis
+détruite. Les neuf lignes tenues ; les trois correctifs de `v0.3.12` vus en
+réel (`rollbackTo`, les images dans les buckets de B, la section Coffre et sa
+commande). Les commandes qui écrivent sur un compte ont été lancées par
+Damien, depuis des scripts reprenant la fiche. Preuves dans
+`client/certification/etape-8/` de `pilote-certif` (pull request #20). Six
+défauts ou écarts, corrigés dans `v0.3.13` ou dans la documentation :
+
+- **Une clé de sauvegarde exportée faisait échouer `deploy`.** La fiche
+  l'exporte dans le second arbre ; les tests que `deploy` relance par
+  `npm run verify` la recevaient, huit rougissaient. Les harnais vident
+  désormais chaque variable du shell de l'opérateur que lit `shopctl`.
+- **Un compte neuf n'a pas de sous-domaine workers.dev**, et Cloudflare refuse
+  alors le cron après avoir téléversé le Worker (code 10063) : la boutique de
+  B a été servie cinq minutes sans ses secrets internes. Ouvrir une fois
+  Workers & Pages sur chaque compte (guide des comptes, §4) ; l'étape 9 en a
+  besoin sur B.
+- **`shopctl` ne relayait que la première ligne d'une erreur de wrangler**,
+  « was only partially updated: » ; la cause et son remède n'étaient que dans
+  le journal de wrangler. Il relaie la phrase de l'API et son code.
+- **Le jeton du monitor demande plus que ce que son aide disait.** Il sert aussi
+  à `wrangler whoami` et `d1 list` : « D1 », « Account Settings », et côté
+  utilisateur « Memberships » et « User Details », en lecture. Un jeton refusé
+  nomme désormais ces droits ; le jeton de lecture de la production (§2.3) les
+  porte.
+- **L'anonymisation laissait en attente les notifications** de la personne :
+  un reçu refusé était retenté vers le pseudonyme. Elles sont closes avec
+  l'effacement.
+- **R2 refuse un bucket non vide avec le code 10008**, pas 10014 ; la doublure
+  et la fiche disent le vrai.
+
+Hors socle : le staging envoyait ses e-mails depuis `onboarding@resend.dev`,
+le domaine de test de Resend, qui ne livre qu'au titulaire du compte. Les
+reçus des étapes 4 et 6 n'ont donc été prouvés que vers cette adresse ;
+l'étape 9 règle l'expéditeur de la production sur le domaine vérifié.
 
 Fait avancer : jalon 8 (critère de sortie, supervision, runbooks), jalon 9
 (rollback applicatif), §7.3, §8.7.
@@ -675,17 +894,128 @@ Fait avancer : jalon 8 (critère de sortie, supervision, runbooks), jalon 9
 
 Crée : la production de `pilote-certif` sur B. Détruit : le staging sur A.
 
-- [ ] `provision --env production` sur B, que le manifeste nomme
-  (`cloudflare.productionAccountId`) ;
-- [ ] contenus saisis sur B, pas recopiés depuis A (ADR 0015) ;
-- [ ] `deploy --env production` par le workflow `Deploy`, sauvegarde préalable
-  verte, approbation GitHub ;
-- [ ] domaine de production, domaine d'images, smoke test public vert ;
-- [ ] la porte distante contre la production,
+D'après le passage réel de l'étape 8, avant de commencer : Workers & Pages
+déjà ouvert sur B (le sous-domaine workers.dev existe depuis l'étape 8) ; le
+jeton de lecture de la production avec ses cinq droits (§2.3) ; dans Admin →
+Réglages → E-mail de la production, l'expéditeur sur le domaine vérifié, pas
+`onboarding@resend.dev`.
+
+- [x] `provision --env production` sur B, que le manifeste nomme
+  (`cloudflare.productionAccountId`). Miijot, base et trois buckets en `eu`,
+  46 migrations, démonstration coupée ;
+- [x] contenus saisis sur B, pas recopiés depuis A (ADR 0015). Catalogue
+  importé sur B (20 produits, 4 catégories, 8 médias), réglages et pages
+  légales saisis dans son administration ;
+- [x] `deploy --env production` par le workflow `Deploy`, sauvegarde préalable
+  verte, approbation GitHub. Quatre runs approuvés, une archive envoyée avant
+  chacun ;
+- [x] domaine de production, domaine d'images, smoke test public vert. 5/5
+  sans avertissement une fois la boutique installée, l'image servie par le
+  domaine d'images ;
+- [x] la porte distante contre la production,
   `npm run test:security:remote -- --limiteurs` : sans Access devant
   l'administration, la connexion refuse au plus tard la sixième tentative
-  ([rapport de sécurité](rapport-securite.md)) ;
-- [ ] `shopctl destroy --env staging` sur A.
+  ([rapport de sécurité](rapport-securite.md)). 17 contrôles sur 17 ;
+- [x] `shopctl destroy --env staging` sur A. En deux passages, les buckets
+  vidés entre les deux ; le nocturne suivant saute le staging et sauvegarde la
+  production.
+
+Répétée en doublure le 2026-10-20 : le pilote en `v0.3.13`, son staging sur A
+et sa production sur B dans un `wrangler` de doublure, le chemin du workflow
+`Deploy` rejoué hors de GitHub, la production construite servie en local pour
+la saisie et la porte distante, puis la destruction du staging. Six défauts du
+socle, corrigés dans `v0.3.14` ; la fiche de passage, qui monte le pilote en
+`v0.3.18` (la même, plus l'alerte `markdown-it` levée le matin du passage, le
+mot de passe que le navigateur versait dans les champs de clé, les trois
+défauts de la vitrine vus pendant les achats, et les textes anglais de la
+vitrine vus sur la production), est [etape-9-commandes.md](etape-9-commandes.md), et le livrable de
+l'étape, la checklist de lancement rejouable pour chaque boutique, est
+[mise-en-ligne.md](../operations/mise-en-ligne.md).
+
+- **Le premier déploiement ouvrait l'assistant au public.** Sans mot de passe,
+  `/admin/setup` répond à quiconque : sur la production, à qui arrive le
+  premier sur un domaine dont le certificat vient d'être publié. Le test de
+  fumée le signalait sans rien y pouvoir. `shopctl admin password` pose le
+  haché avant le premier déploiement, lu sur l'entrée standard ; il remplace
+  aussi la fenêtre que le runbook du mot de passe perdu rouvrait.
+- **La production prenait des commandes sans paiement.** Sans Stripe, le
+  paiement de démonstration est offert : n'importe qui commande, réserve du
+  stock et déclenche des e-mails. `provision` le coupe dans une production
+  jamais installée ; le commerçant le rallume d'un clic.
+- **Le domaine d'images était rendu partout.** Déclaré, il passait dans le
+  staging et les builds locaux, qui auraient servi les objets de la
+  production ; non attaché, la production aurait ouvert sur des images
+  cassées. Seule la production le rend, et `deploy` refuse un domaine qui
+  n'est pas attaché au bucket.
+- **La porte distante échouait sur une boutique sans moyen de paiement** :
+  `/express` y renvoie vers la fiche. Elle l'accepte et le dit, à rejouer une
+  fois Stripe configuré.
+- **Le nocturne aurait été rouge chaque nuit après la destruction du
+  staging, et la production n'y était pas sauvegardée** : le RPO de 24 heures
+  n'était plus tenu (trou noté le 2026-10-15). La variable de dépôt
+  `STAGING_RETIRED` éteint la partie staging ; un job sauvegarde la production
+  chaque nuit dans l'environnement `backup`, limité à la branche par défaut,
+  avec son propre jeton de B, qui ne déploie pas.
+- **`destroy` renvoyait vers `r2 object delete` pour des clés que personne ne
+  connaît**, celles des archives du nocturne ; il nomme le vidage du tableau
+  de bord.
+
+Non répétés, faute de doublure : le domaine de production et son certificat
+sur B, le domaine d'images, l'approbation GitHub, Access.
+
+Passée en réel du 2026-10-21 au 2026-10-23. Le pilote est monté de `v0.3.12`
+en `v0.3.18` en quatre versions du socle, chacune publiée avant la section
+qu'elle protégeait (pull requests #21, #23, #25 et #26 de la boutique, CI
+verte) : l'alerte `markdown-it` du nocturne (`v0.3.15`), le mot de passe que le
+navigateur versait dans les champs de clé (`v0.3.16`), les trois défauts de la
+vitrine vus pendant les achats (`v0.3.17`), les textes anglais de la vitrine
+vus sur la production (`v0.3.18`). Les six lignes tenues. Les déploiements de
+production ont été approuvés par Damien, qui a aussi déclenché les deux
+derniers : le mode automatique a refusé à l'agent de lire ces runs, puis de
+lancer les deux derniers. Preuves dans `client/certification/etape-9/` de `pilote-certif`
+(pull request #27), avec les achats de l'étape 6. Le premier certificat, celui
+du domaine d'images, a pris moins de sept minutes.
+
+Six défauts ou écarts : quatre corrigés dans `v0.3.19`, les achats sous
+dérogation, la fiche corrigée :
+
+- **Le nom de la boutique ne vient pas du manifeste.**
+  `wrangler.template.jsonc` porte `STORE_NAME: "Ma boutique"` en dur et
+  `client.displayName` n'y arrive jamais : l'assistant de B a proposé « Ma
+  boutique », et le staging portait le même nom. Le rendu y écrit
+  `client.displayName` depuis `v0.3.19`.
+- **Le nocturne nomme mal le job sauté** (`Staging
+  (${{ needs.detect.outputs.shop }})`), et GitHub signale que
+  `actions/upload-artifact@v4` tourne sur Node 20, déprécié.
+- **La copie du dépôt de test casse sous git 2.47 et suivants.** Depuis cette
+  version, chaque `git commit` lance une maintenance détachée qui crée puis
+  retire un verrou dans `.git/objects` ; la copie du modèle dans
+  `test/helpers/core-repository.mjs` le perd en route (`ENOENT`). Vu une fois
+  sur la CI de la pull request #27, passée à la relance ; la CI tourne sur
+  git 2.55, le poste sur 2.43, qui ne détache pas. Remède :
+  `maintenance.auto=false` dans l'environnement git des tests.
+- **Les scripts d'intégration laissent un `wrangler dev` en vie** (le défaut
+  laissé ouvert à l'étape 6) : sept serveurs orphelins tenaient le port des
+  références de la vitrine pendant `v0.3.18`. Et le test « scans every set »
+  de `test/storefront/boundary.test.mjs` prend 4,5 s pour un budget de 5 sous
+  charge.
+- **Les achats de l'étape 6 restent à trois sur quatre** : Safari sur iPhone
+  n'a pas été fait, faute d'appareil (dérogation, §6), et les versions et
+  numéros des premiers achats n'ont pas été relevés avant la destruction du
+  staging.
+- **La fiche ne demandait pas de révoquer la clé Resend du staging** ; elle et
+  la checklist le demandent.
+
+La montée du pilote en `v0.3.19` (pull request #28) en a trouvé un septième :
+la porte de propriété refusait le `wrangler.jsonc` que la montée re-rend. Elle
+n'exemptait que les fichiers identiques à ceux de la release, et ce fichier,
+rendu pour une seule boutique, ne l'est jamais. `v0.3.19` est la première
+version depuis `v0.3.3` à changer son gabarit. Corrigé dans `v0.3.20` : la
+porte refait le rendu depuis l'arbre et laisse passer un fichier identique.
+
+Hors socle : avant `v0.3.16`, le mot de passe d'administration du staging est
+parti chez Resend comme jeton. Il ne protégeait que le staging, détruit depuis ;
+la production a le sien, posé avant son premier déploiement.
 
 Fait avancer : jalon 6 (production), §7.4, §9.
 
@@ -694,40 +1024,204 @@ Fait avancer : jalon 6 (production), §7.4, §9.
 Crée : une commande payée avec une vraie carte, puis son remboursement. Coût :
 les frais Stripe de la transaction, que le remboursement ne rend pas.
 
-- [ ] clés Stripe live et secret du webhook live dans le coffre de la
-  production ;
-- [ ] un produit à 1 € ; commande réelle ;
-- [ ] cohérence relevée entre Stripe, D1, stock, administration et e-mail ;
-- [ ] remboursement total ; la commande, le stock et l'e-mail suivent ;
-- [ ] e-mails lus dans Gmail, Outlook et Apple Mail ;
-- [ ] clés live retirées, ou boutique laissée fermée, selon la décision de
-  l'étape 11.
+- [x] clés Stripe live et secret du webhook live dans le coffre de la
+  production. Une clé `rk_test_…` refusée d'abord, rien d'enregistré ; puis
+  « En service — mode live », et la porte distante 14/14 avec Stripe
+  configuré ;
+- [x] un produit à 1 € ; commande réelle. `tspzkyxggc`, 6,90 € avec Colissimo,
+  une carte Visa standard de l'EEE ;
+- [x] cohérence relevée entre Stripe, D1, stock, administration et e-mail. Le
+  même `pi_…` partout, 115 centimes de TVA à 20 %, le stock à 0 et la fiche
+  « Épuisé », la confirmation envoyée. L'alerte du commerçant sautée, faute
+  de destinataire (défaut ci-dessous) ;
+- [x] remboursement total ; la commande, le stock et l'e-mail suivent. Par le
+  bouton de l'administration : `refunded`, un `charge.refunded` traité, le
+  stock laissé à 0 comme voulu, un e-mail de remboursement ;
+- [x] e-mails lus dans Gmail, Outlook et Apple Mail. Gmail seul : la
+  confirmation et le remboursement, relevés sans capture. Outlook et Apple
+  Mail sous dérogation datée du 2026-10-25 (§6) ;
+- [x] le reçu de Stripe décidé avec le commerçant : la boutique envoie déjà le
+  sien, avec la TVA (ADR 0010), et Stripe en ajoute un second si « Paiements
+  réussis » est activé (Paramètres → Entreprise → E-mails aux clients). S'il
+  l'est, le reçu vu dans l'historique des reçus du paiement, `receipt_number`
+  renseigné sur la charge. Coupé : le client ne reçoit que celui de la
+  boutique ;
+- [x] clés live retirées, ou boutique laissée fermée, selon la décision de
+  l'étape 11. Retirées après 24 minutes de fenêtre, le produit désactivé : le
+  panier dit la commande « momentanément indisponible ».
+
+Répétée en doublure le 2026-10-23 : le Worker construit de `v0.3.21` dans
+l'état de la production de B à la fin de l'étape 9, Stripe en mode live et
+Resend simulés. Les clés saisies dans Réglages, le produit à 1 € créé dans
+l'administration, l'achat par le panier, le webhook signé, la commande et sa
+TVA, le stock, les deux e-mails, le remboursement par le bouton de
+l'administration et son e-mail, les clés supprimées : le chemin tient. Deux
+défauts du socle, corrigés dans `v0.3.22` ; la fiche de passage est
+[etape-10-commandes.md](etape-10-commandes.md).
+
+- **Une clé de test passait commande en production.** Le Worker ne savait pas
+  qu'il était la production : une clé `rk_test_…` collée dans son coffre
+  ouvrait des sessions que la carte de test payait, et le webhook signé
+  écrivait la commande, prévenait le commerçant et sortait le stock. Le rendu
+  écrit `MINSHOP_ENV` ; la production refuse une clé et un événement du mode
+  test, le staging ceux du mode live, et Réglages dit le mode de la clé.
+- **L'alerte du commerçant numérotait la commande autrement** que le client,
+  l'administration et l'export : « n°1 », l'identifiant de ligne, pour la
+  commande « n°2vgje1r0cb ». Elle prend le numéro du client.
+
+Non répétés, faute de doublure : l'activation du mode live, la page de Stripe
+et 3-D Secure, les frais et le solde réels, le reçu de Stripe, le rendu dans
+les messageries.
+
+Passée en réel dans la nuit du 24 au 25 octobre 2026. Le pilote est monté de
+`v0.3.20` en `v0.3.22` (pull request #30 de la boutique, CI verte) et la
+production de B redéployée par le workflow `Deploy`, archive préalable et
+fumée 5/5. Les clés ont été enregistrées à 23 h 56, l'achat payé à 0 h 02, le
+remboursement fait par l'administration, les clés retirées à 0 h 20 : aucune
+autre commande pendant la fenêtre. 0,27 € de frais, que le remboursement ne
+rend pas. Stripe a appliqué l'exemption d'authentification forte au petit
+montant : 3-D Secure n'a pas été exercé. Damien a fusionné la montée,
+déclenché et approuvé le déploiement, et fait ce qui passe par un tableau de
+bord ou un navigateur ; le mode automatique a refusé à l'agent la fusion et
+le lancement du déploiement. Preuves dans `client/certification/etape-10/` de
+`pilote-certif` (pull request #32).
+
+Six défauts ou écarts : deux corrigés dans `v0.3.23`, trois dans `v0.3.24`
+(l'un aussi dans la checklist de lancement), un d'infrastructure :
+
+- **`core upgrade` lisait la version de la boutique avant d'en récupérer les
+  tags.** Le clone du pilote s'était arrêté aux tags de `v0.3.5` : la pull
+  request annonçait « v0.3.5 → v0.3.22 », 283 fichiers divergents et une
+  migration déjà appliquée. La fusion était juste, le compte rendu faux, et
+  son corps a été réécrit à la main. Les tags sont récupérés d'abord depuis
+  `v0.3.23`, et `core status` nomme le tag qui manque au clone.
+- **Réglages cachait la raison d'un refus.** Avec JavaScript, la clé de test
+  refusée affichait « Échec de l'enregistrement — réessayez » ; la répétition
+  n'avait regardé que sans. Vrai de tous les refus de Réglages depuis la
+  première version. La raison s'affiche et reste depuis `v0.3.23`.
+- **La production n'avait pas de destinataire d'alertes.** Ni la fiche de
+  l'étape 9 ni la checklist ne le demandaient, et le socle n'a pas d'adresse
+  par défaut : l'alerte de la commande réelle est sautée, et rien ne la
+  renvoie. La checklist le demande depuis `v0.3.23` ; depuis `v0.3.24`,
+  l'administration le signale sur toutes ses pages dès qu'un vrai moyen de
+  paiement est ouvert.
+- **Le bandeau « Aucun moyen de paiement réel n'est configuré »** disait que la
+  commande de démonstration permettait de commander, alors que la production
+  l'avait coupée : il ne lisait que l'absence d'un moyen réel. Depuis
+  `v0.3.24`, il lit les moyens ouverts, et une boutique qui n'en a aucun dit
+  qu'elle ne prend aucune commande.
+- **La fiche d'un produit désactivé restait servie** en 200 par son URL
+  directe, « Épuisé », quand le panier le refusait. Décision de Damien : un
+  404, depuis `v0.3.24`.
+- **Une lecture D1 distante a échoué une fois en 7403** (« The given account
+  is not valid »), comme à l'étape 9 ; relancée, elle est passée.
+
+Hors du passage : pendant `v0.3.23`, le test d'intégration des étiquettes
+d'expédition (`test/integration/shipping.mjs`) a échoué une fois sur l'ordre
+de deux tentatives réglées dans la même seconde, et passé à la relance.
 
 Fait avancer : jalon 7 (critère de sortie), §8.8.
 
 ### Étape 11 — Validations humaines et décision
 
-- [ ] relecture des pages légales et du consentement aux CGV ;
-- [ ] validation TVA et facturation par un expert-comptable — le manifeste
-  porte encore `invoiceStrategy: pending-validation` ;
-- [ ] recette par une personne extérieure au développement, sur le modèle de
-  procès-verbal du §12 ;
-- [ ] documentation du §12 complète ;
-- [ ] rapports assemblés, dérogations signées ;
-- [ ] décision go/no-go (point de décision F, §11).
+- [x] relecture des pages légales et du consentement aux CGV : les quatre
+  pages écrites en entier, sans marqueur, les CGV en version 2 ; leur
+  relecture par un conseil sous dérogation datée du 2026-10-26 (§6) ;
+- [x] validation TVA et facturation par un expert-comptable — le manifeste
+  porte encore `invoiceStrategy: pending-validation` ; sous dérogation datée
+  du 2026-10-26 (§6), le courrier prêt pour la première boutique réelle ;
+- [x] recette par une personne extérieure au développement, sur le modèle de
+  procès-verbal du §12 : chaque scénario tenu par les preuves des étapes 4 à
+  11 ; la personne extérieure sous dérogation datée du 2026-10-26 (§6) ;
+- [x] documentation du §12 complète — relue par Damien le 2026-10-26 ;
+- [x] rapports assemblés, dérogations acceptées — les dix de la section 3 du
+  dossier, par écrit et datées par Damien le 2026-10-27, sans signature ;
+- [x] décision go/no-go (point de décision F, §11) : **go sous conditions**,
+  le 2026-10-27, les trois conditions tenues par la première boutique réelle
+  avant sa première vente.
+
+Préparée le 2026-10-25, sans compte réel. La fiche de passage est
+[etape-11-commandes.md](etape-11-commandes.md) : ce qu'il faut remettre au
+conseil qui relit les pages légales, à l'expert-comptable et à la personne de
+la recette, ce qu'il faut obtenir d'eux, et où la preuve se range, jamais un
+document signé dans un dépôt public. Le
+[dossier de décision](dossier-de-decision.md) assemble les livrables, l'état
+de chaque critère du §8 avec sa preuve, les dérogations à signer et la fiche
+de décision. Quatre documents du §12 manquaient, écrits dans
+`docs/operations/` : le modèle de [recette](../operations/recette.md) et de
+procès-verbal, le [remboursement](../operations/remboursement.md), la
+[matrice des responsabilités](../operations/responsabilites.md) et les
+[sous-traitants](../operations/sous-traitants.md).
+
+Trois écarts, corrigés dans `v0.3.25` :
+
+- **Les pages légales de la production sont publiées en squelette.** Les
+  quatre pages de la migration 0040, « [À COMPLÉTER] » et bandeau
+  « Brouillon » compris : la commande réelle de l'étape 10 a accepté des CGV
+  qui ne nomment pas le vendeur. La production refuse désormais de publier
+  une page qui porte un marqueur, et le dit pour celle qui est déjà en ligne.
+- **Le nocturne du pilote est rouge depuis le 2026-10-24** sur l'audit des
+  dépendances, deux alertes élevées publiées après `v0.3.24` (`undici`,
+  `zod`) : le §8.4 ne tient plus sans la montée.
+- **Les traces étaient gardées à 100 %**, et Cloudflare les compte avec les
+  journaux dans une même allocation à partir du 2026-12-01 : une requête sur
+  dix.
+
+Trois questions hors des lignes, posées dans le dossier : le CPU, que
+l'étape 6 a laissé à décider ; le RPO, tenu « une archive par nuit » mais
+dépassé de 18 à 54 minutes selon l'heure à laquelle GitHub lance le
+cron ; la ligne « échec réseau temporaire » du §8.7, qu'aucune étape
+n'a rejouée.
+
+Fait avancer : jalon 10 (critère de sortie, livrables), §8.8, §11 (point F),
+§12.
+
+Passage commencé le 2026-10-25 au soir. La production du pilote est en
+`v0.3.26` (montée #37, `Deploy` 40236611288) et son nocturne est vert, audit
+des dépendances compris (40237706569). Damien a tranché les trois questions
+du dossier comme il les recommandait : le CPU au plan gratuit sous dérogation
+(§6), le RPO par une seconde sauvegarde quotidienne de la production
+(`v0.3.27`), l'échec réseau temporaire tenu par les preuves. Le pilote est
+une boutique de démonstration : ses pages légales portent une identité
+fictive, signalée en tête de chacune. La montée a trouvé deux défauts de
+`core upgrade`, corrigés en `v0.3.27` : un conflit sur `wrangler.jsonc`,
+fichier généré, arrêtait la fusion, et une montée reprise lisait son point
+de départ dans le dernier tag local plutôt que dans la boutique. Les pages en
+ligne ont montré deux défauts du socle, corrigés en `v0.3.28` : la meta
+description collait les mots de part et d'autre d'un saut de ligne
+(« parcours decertification »), et chaque page légale affichait son titre deux
+fois, les squelettes de 0040 le répétant en tête du texte.
+
+Le 2026-10-26, `v0.3.27` publiée et la montée du pilote ouverte (#40), les
+quatre pages légales saisies, sans marqueur. Damien a reporté la relecture
+juridique et la validation comptable à la première boutique réelle, sous
+deux dérogations (§6) : le vendeur du pilote n'existe pas, et ce qu'un
+conseil ou un expert-comptable dirait de lui ne vaudrait pour personne. La
+recette, d'abord voulue réelle, est tenue par les preuves des étapes 4 à 11,
+qui ont joué chacun de ses scénarios ; la personne extérieure attend la
+recette de livraison de la première boutique réelle, sous dérogation (§6).
+
+Le 2026-10-27, la ligne RPO tenue : le premier run de l'après-midi
+(40574601169), lancé par GitHub à 20:03 au lieu de 15:17, n'a pris que la
+sauvegarde de la production, à 10 h 56 de celle du matin. Le même soir,
+Damien a accepté les dix dérogations par écrit, sans exemplaire signé, et
+décidé un **go sous conditions** : la relecture juridique, la validation
+comptable et la recette par une personne extérieure sont tenues par la
+première boutique réelle avant sa première vente. L'étape 11 est close, et
+avec elle le jalon 10.
 
 ## 5. Livrables du jalon 10
 
 | Livrable | Produit par |
 |---|---|
-| rapport de tests | étapes 3, 4, 6, 7 |
+| rapport de tests | étapes 3, 4, 6, 7 ; assemblé dans le [dossier de décision](dossier-de-decision.md), section 2 |
 | [rapport de sécurité](rapport-securite.md) | étape 5 |
-| rapport de performance | étape 6 |
+| [rapport de performance](rapport-performance.md) | étape 6 |
 | preuve de restauration | étape 8 |
 | validation TVA/facturation | étape 11 |
 | checklist de lancement | étape 9, rejouable pour chaque boutique |
-| documentation de support | étapes 0 et 8 (runbooks), §12 |
-| décision go/no-go | étape 11 |
+| documentation de support | étapes 0 et 8 (runbooks), étape 11 (§12) |
+| décision go/no-go | étape 11, [dossier de décision](dossier-de-decision.md), section 6 |
 
 ## 6. Dérogations prévisibles
 
@@ -753,4 +1247,79 @@ Fait avancer : jalon 7 (critère de sortie), §8.8.
   valeur rendue, `nosniff` partout, aucun fichier téléversé servi pour ce qu'il
   n'est pas (invariant 13). À rouvrir quand l'inventaire des scripts en ligne
   est fait — un passage à part entière, pas un en-tête de plus ;
-- **critère 320 px de WCAG 1.4.10** — mesuré, non gaté (jalon 5).
+- **critère 320 px de WCAG 1.4.10** — mesuré, non gaté (jalon 5) ;
+- **achat sur Safari, iPhone** (étape 6, écrite le 2026-10-23) : aucun iPhone
+  à disposition pendant le passage. Trois achats de bout en bout sur quatre :
+  Chrome et Firefox sur le poste, Chrome sur Android ; aucun sur WebKit.
+  Mesures compensatoires : la vitrine est rendue côté serveur et marche sans
+  JavaScript (invariant 1), ce qui retire au navigateur la part où les moteurs
+  divergent le plus ; le paiement se fait sur la page hébergée de Stripe, que
+  Stripe maintient pour Safari ; la porte navigateur rejoue la vitrine sur un
+  téléphone émulé (`isMobile`, tactile) à chaque version, et les défauts de
+  mise en page vus sur Chrome Android y sont devenus des tests (`v0.3.17`).
+  Risque restant : un défaut propre à WebKit, de rendu ou de formulaire,
+  qu'aucun passage n'a vu. À rouvrir dès qu'un iPhone est disponible, ou si
+  la porte navigateur gagne un projet WebKit.
+- **e-mails dans Outlook et Apple Mail** (étape 10, écrite le 2026-10-25) :
+  aucun appareil Apple, et aucun e-mail de la boutique arrivé dans Outlook,
+  l'alerte du commerçant ayant été sautée. Un second achat aurait fermé la
+  ligne Outlook pour quelques centimes de frais ; Damien a préféré ne pas le
+  faire. Mesures compensatoires : la confirmation et le remboursement lus
+  dans Gmail, accents et liens corrects ; le numéro que porte l'alerte
+  depuis `v0.3.22` est vérifié par la répétition et les tests du socle.
+  Risque restant : un rendu propre à Outlook ou à Apple Mail. À rouvrir à la
+  première commande réelle d'une boutique dont le commerçant lit ses alertes
+  dans Outlook.
+- **CPU au plan gratuit de Workers** (étape 6, décidée et écrite le
+  2026-10-25, étape 11) : la vitrine tient ses 10 ms de CPU à chaud (p50 de 3
+  à 6 ms, p90 de 5 à 11 ms), mais un démarrage à froid ou un rare pic les
+  dépasse, jusqu'à 53 ms sur `GET /` ([rapport de
+  performance](rapport-performance.md)). Damien a choisi de rester au plan
+  gratuit plutôt que de passer au plan Workers Paid ou d'activer le cache.
+  Mesures compensatoires : Cloudflare tolère un dépassement occasionnel ; la
+  surveillance nocturne de la production (`shopctl monitor`) échoue dès
+  qu'une invocation est arrêtée (erreur 1102), et elle est verte chaque nuit
+  depuis l'étape 9 ; le remède est écrit, le passage au plan payant dans le
+  runbook [worker-en-erreur](../operations/runbooks/worker-en-erreur.md).
+  Risque restant : une boutique dont le trafic rend les dépassements
+  réguliers, ce que la charge de vingt acheteurs n'a pas produit. À rouvrir
+  à la première nuit où la surveillance relève une invocation arrêtée.
+- **relecture des pages légales et du consentement aux CGV** (étape 11,
+  écrite le 2026-10-26) : le pilote est une boutique de démonstration, au
+  vendeur fictif ; ses quatre pages sont écrites en entier et l'annoncent en
+  tête. Mesures compensatoires : les textes d'une boutique sont ceux du
+  commerçant ([matrice des responsabilités](../operations/responsabilites.md)),
+  et la [mise en ligne](../operations/mise-en-ligne.md) les demande relus par
+  un conseil ; une page légale naît en brouillon (migration 0040), et la
+  production refuse d'en publier une qui porte un marqueur (`v0.3.25`) ; le
+  consentement tient (étape 4) : la case, le refus du serveur sans elle, la
+  version et l'heure sur chaque commande et dans l'export. Risque restant :
+  un point du parcours (la case, le bouton de paiement, le récapitulatif)
+  qu'un conseil jugerait insuffisant, à reprendre dans le socle. À rouvrir à
+  la première boutique réelle, dont les textes et le parcours sont relus
+  avant la mise en ligne, avec la section 2 de la
+  [fiche de l'étape 11](etape-11-commandes.md).
+- **validation TVA et facturation** (étape 11, écrite le 2026-10-26) : le
+  pilote ne vend pas, ses commandes sont des tests remboursés. Mesures
+  compensatoires : `invoiceStrategy` reste `pending-validation`, que l'ADR
+  0010 interdit de mettre en production pour vendre ; la mise en ligne
+  demande la réponse écrite de l'expert-comptable ; la ventilation de la TVA
+  est tirée une fois du total payé (`vatIncludedCents()`), et l'export porte
+  le taux, la TVA incluse et le net. Risque restant : une réponse qui demande
+  ce que le socle n'a pas — une facture numérotée, la franchise en base, ou
+  le reçu de la boutique comme valeur de `invoiceStrategy` —, un
+  développement avant la première vente. À rouvrir à la première boutique
+  réelle, avec les questions de la section 3 de la fiche.
+- **recette par une personne extérieure** (étape 11, écrite le 2026-10-26) :
+  le procès-verbal ferait confirmer au vendeur fictif du pilote des textes
+  qui ne sont pas les siens, et chaque scénario du
+  [modèle](../operations/recette.md) a déjà été joué, en test et en réel, par
+  les étapes 4 à 11 ([dossier](dossier-de-decision.md), section 5). Mesures
+  compensatoires : ces preuves, scénario par scénario ; la porte navigateur
+  et la porte distante à chaque version ; la
+  [mise en ligne](../operations/mise-en-ligne.md) demande la recette et son
+  procès-verbal signé avant que la boutique s'annonce. Risque restant : ce
+  que seule une personne extérieure voit, un libellé ou un chemin qu'elle ne
+  suit pas sans explication orale ; et l'alerte du commerçant, jamais lue en
+  production. À rouvrir à la recette de livraison de la première boutique
+  réelle.

@@ -20,11 +20,14 @@ npm run shopctl -- new <slug> --account <id> --create-repo   # les trois d'un co
 npm run shopctl -- provision --env staging --dry-run
 npm run shopctl -- provision --env staging
 npm run shopctl -- deploy --env staging
+npm run shopctl -- admin password --env production < fichier   # avant le 1er deploy
+npm run shopctl -- admin token --env production   # jeton d'accès à usage unique (15 min)
 npm run shopctl -- deploy --env production --yes
 npm run shopctl -- destroy --env staging --confirm <slug>
 npm run shopctl -- privacy export --env production --email <adresse>
 npm run shopctl -- privacy anonymize --env production --email <adresse> --confirm <slug>
 npm run shopctl -- monitor --env production   # taux d'erreur, quotas du plan gratuit
+npm run shopctl -- certify --env production --write   # certification de la boutique, lecture seule
 npm run shopctl -- core status          # quelle version cette boutique porte
 npm run shopctl -- core upgrade --to v1.1.0 --open-pr
 npm run shopctl -- fleet status         # depuis l'espace de travail de l'agence
@@ -44,7 +47,9 @@ Four rules hold for every command, present and future:
 - **no secret on the command line.** A credential-shaped argument is refused —
   it is already in the shell history and the CI log — and every relayed line
   goes through `redact()` using the manifest's own patterns. Secrets the CLI
-  generates go to wrangler on STDIN and are never returned, logged or written.
+  generates go to wrangler on STDIN and are never returned, logged or written —
+  with ONE exception (ADR 0032): the one-time admin token `admin token` shows
+  once, through `Reporter.reveal()`, because the operator has to paste it.
 - **nothing that touches an account is defaulted.** `provision` and `deploy`
   refuse to run without `--env`; `deploy --env production` refuses without
   `--yes`; neither will guess the Cloudflare account (the manifest — `accountId`,
@@ -72,6 +77,150 @@ account (`d1 list`, `r2 bucket list`, `secret list`) and then decides. A second
 run creates nothing; a killed run resumes by asking the same questions. An
 existing secret is KEPT, never rotated — `SECRETS_KEK` decrypts the payment keys
 already in D1, and a new one would break payments with no error anyone can read.
+In PRODUCTION, and only while the shop has never been installed (no
+`setup_complete`), it also switches the demo checkout off — the
+`payment_methods_disabled` row the admin's Payments card writes. Demo is the
+rail a shop falls back to while no real one is configured; behind staging's
+Access that is how a fresh shop is tried, on a public production it is an order
+form that takes no payment, from the first deploy until Stripe is configured.
+Once installed, the setting is the merchant's and a re-run leaves it alone.
+
+In PRODUCTION of a shop whose manifest says `commerce.invoiceStrategy:
+invoice` (ADR 0036), it also locks `invoices/` in the files bucket for 3 653
+days: an R2 bucket lock rule named `shopctl-invoices` (`r2 bucket lock list`,
+then `add`). A rule of that name that says something else is reported and left
+as it is: the CLI never removes, shortens or rewrites a lock, because a lock
+the agency can loosen protects nothing. The JSON report carries it as
+`invoiceLock`. Staging never gets one — its documents are specimens.
+
+On the shared account of ADR 0019 a resource's name no longer proves whose it
+is: two shops that derive the same names find each other's database, and
+`provision` adopts a database by its name. So the database carries a MARKER
+(`shopctl/src/owner.mjs`): one row in `_minshop_owner`, the repository —
+`origin` as configured, `owner/repo` lowercased — and the slug. `provision`
+writes it as soon as the database exists, completes it once the tree has an
+`origin`, and claims an unmarked database (every one provisioned before the
+ADR, on its merchant's own account). Every other command that finds the
+database by name — `deploy`, `destroy`, `restore`, and through
+`openEnvironment()` `backup`, `privacy`, `admin` and `certify` — reads the
+marker before anything else and refuses one naming another repository or
+another slug, or naming a repository a tree with no `origin` cannot prove it
+is (exit 4); an unmarked database is a warning. The way out is `provision
+--claim <slug>`, the slug typed: a repository renamed or transferred is the
+case it exists for. The marker is never backed up, never restored and never
+exported, so an archive of one shop restored into another leaves the target's
+own. It is read and written by the database's ID, the one the account listing
+gave, never by its name — and so are `provision`'s jurisdiction check and
+`destroy`'s deletion, which also run before the configuration is rendered for
+the environment: wrangler resolves a name through the tree's `wrangler.jsonc`
+first and takes the id there at its word, and a render left by the same
+environment on another account sent them to that account's id (lot 8, code
+7404). `fleet status` / `fleet verify` add the other half: two shops of the
+registry whose manifests claim one name — a `workerName`, a database, a
+hostname — fail both, since the registry's slug check cannot see two slugs
+deriving the same resources. `shopctl new` asks the same question before it
+clones, of the `fleet.json` found walking up from where it runs: a slug the
+registry lists (cloned here or not), or a name a registered manifest already
+derives, is refused (exit 3); an unreadable registry is a warning, left to
+`fleet verify`.
+
+No Cloudflare token can be limited to one shop's database, so on the shared
+account the tokens live in ONE repository, the fleet's — the directory of
+`fleet.json` — and no shop's repository holds any
+(`shopctl/src/commands/fleet-repository.mjs`). `fleet init` renders its
+workflows from `shopctl/templates/fleet/`: a Deploy that checks out the shop a
+registry entry's `repository` names and runs that shop's own `provision` and
+`deploy`, and a Nightly matrix (backups one shop at a time, for the account's
+API limit) of `backup`, `backup verify` and `monitor` at the account's plan. Both refuse a
+shop below `FLEET_MINIMUM_CORE` (`shopctl/src/fleet.mjs`), the first core that
+marks its database. `fleet repo` is `repo` for that repository: public by
+default (GitHub Free has environment secrets on a public repository only), the
+account read from the managed shops' manifests, which must agree. Its monitor
+token goes to a `monitor` environment limited to the default branch, like
+`backup` (its D1 Read reads every shop); left as a repository secret by an
+older core, it is named with its `gh secret delete`, never deleted. Public
+means anyone reads the runs: each shopctl report stays on the runner, and the
+log and artifact get what `.github/fleet/shops.mjs report` keeps of it, field
+by field (outcome, failed checks, archive, bookmark, `rollbackTo`; on failure
+the error and the non-✓ lines) — a backup's report counts every table's rows.
+Secrets go to the steps that run shopctl only, `npm ci --ignore-scripts`, and
+every checkout has `persist-credentials: false`. Its backup
+key comes from `SHOPCTL_BACKUP_KEY` or the fleet's own `.shopctl/backup.key`,
+which `fleet init` writes into the fleet's `.gitignore`; a key in the fleet's
+git index is refused (exit 4) before anything is created or pushed. `repo --fleet
+<owner/repo>` is the shop's half: the variable `MINSHOP_FLEET`, no environment,
+leftover Cloudflare secrets named with the `gh secret delete` that removes them
+— never deleted. The core's own `deploy.yml` refuses to run, and `nightly.yml`
+skips every step that needs a token, once that variable is set; `certify`
+judges such a shop from the fleet repository (its environments, its secrets,
+the shop's `fleet.json` line and matrix jobs) plus the absence of any token in
+the shop's own.
+
+`fleet usage` (`shopctl/src/commands/fleet-usage.mjs`) is the account's
+`monitor`: on Workers Paid every included volume is the ACCOUNT's, so no shop
+can be judged against one. One GraphQL request (`shopctl/src/analytics.mjs`,
+shared with `monitor`) reads the month so far — Workers requests and CPU, D1
+rows and storage, R2 operations by class and storage, KV operations — and
+`projectBill()` projects flows linearly and takes stocks as they stand, priced
+from `PAID_PLAN` (relevé du 2026-10-28; a price change is an edit there and in
+its test). SaaS hostnames have no dataset: one per production Worker invoked,
+an estimate on the safe side. It fails (6) past `--budget`, or when the
+account carries `ACCOUNT_LIMITS.target` (200) Workers — the day to open the
+next account, before the ceiling of 250 crons. A volume past what is included
+is reported, never failed: it is billed, not blocked. The fleet Nightly runs it
+once a night with the first shop's shopctl and `vars.MINSHOP_MONTHLY_BUDGET`.
+`--plan free` is an account starting with one or two very small shops: no bill,
+but the free plan's DAILY quotas are the account's, so it sums the shops of the
+busiest UTC day (`summariseFreeUsage`) and judges them at `monitor`'s 70 %
+(`FREE_PLAN`, `THRESHOLDS`), plus stopped invocations, D1 sizes and the five
+crons (`ACCOUNT_LIMITS.free`). The fleet Nightly takes the plan from
+`vars.MINSHOP_ACCOUNT_PLAN`, `paid` when unset, and passes it to `monitor` too.
+
+A production served through a Cloudflare for SaaS zone (`cloudflare.saasZone`,
+ADR 0019) has one resource wrangler does not cover: the merchant's domain as a
+custom hostname of that zone. `shopctl/src/saas.mjs` speaks to the Cloudflare
+API for it, with `CLOUDFLARE_API_TOKEN` (« Zone : Read » and « SSL and
+Certificates : Edit » on the zone) and never a `wrangler login` session.
+`provision` creates it — HTTP validation, TLS 1.2 at least — before the
+merchant's CNAME exists, and prints the one line to send them (`CNAME <domain>
+→ <fallback origin>`); `deploy` refuses a hostname that is missing, or still
+pending unless `--skip-smoke` (or `--url`) says the smoke test is not aimed at
+it — the first deploy of a shop whose domain switches at launch; `destroy`
+deletes it after the Worker, and refuses to start without the token rather than
+leave a hostname behind. The zone's fallback origin is set once, by hand: a
+proxied `AAAA 100::` record named in SSL/TLS → Custom Hostnames, which
+`provision` reads and warns about. Routing several hostnames of one zone to
+several Workers is what the real trial of the plan's lot 3 proved on
+2026-10-28, on the shared account; had it failed, the fallback was the
+merchant's zone on the shared account, with no `saasZone`. The trial is
+`scripts/saas-trial.mjs`, run by an operator against the real account (its sheet:
+`docs/certification/compte-mutualise-essai-saas.md`): it calls `saas.mjs` and
+the clone's wrangler with the route the manifest renders, so a change to
+either reaches it, and `test/scripts/saas-trial.test.mjs` rehearses it on the
+API double.
+
+`admin password` writes the administration's password hash into an
+environment's database: read from STDIN (typed twice without echo, or a file),
+hashed by the shop's own `src/features/auth/password.ts` in a child Node with
+type stripping, written through `applyScript` and read back. It exists for the
+window the first-run wizard opens: until a password exists, `/admin/setup`
+answers anyone (bootstrap), and on a production that is whoever reaches the
+new domain first. Run after `provision`, before the first `deploy`, the wizard
+then opens only after a login. It is also the lost-password reset, without the
+public window `scripts/admin-reset.sh` opened
+(`docs/operations/runbooks/mot-de-passe-admin.md`).
+
+`admin token` is the agency's way in once the merchant holds the password
+(ticket #227, ADR 0032): it draws a token with the shop's own
+`src/features/auth/adminToken.ts` (child Node, like the hash), writes its
+SHA-256 to `admin_access_tokens` (migration 0058) with a fifteen-minute expiry
+timed by D1's clock, reads it back, and shows the token once — at the
+terminal, or as `token` in the `--json` report. Pasted at `/admin/token`, it
+opens an eight-hour session bound to the current password, which it does not
+touch. It refuses (4) a tree without the module, a database without the table,
+and an admin without a password, where the token would open nothing. Unused
+expired tokens are purged when the next one is written; used ones stay, as the
+record Réglages shows the merchant.
 
 A shop's LIFECYCLE has four steps, and the account boundary falls between the
 second and the third (ADR 0015): build on the agency account, private preview
@@ -94,7 +243,19 @@ own `CLOUDFLARE_ACCOUNT_ID`.
 `destroy` is irreversible and shaped by it: the shop's slug typed out (not
 `--yes`, which becomes a reflex), `--yes` on top in production, read-before-
 write, the database deleted LAST and only once everything else is gone, and a
-non-empty bucket's refusal relayed rather than worked around.
+non-empty bucket's refusal relayed rather than worked around — with an
+`r2 object delete` that says `--remote`, because wrangler 4 otherwise empties
+its local simulator, and the dashboard's Empty Bucket for the keys nobody
+printed (wrangler 4 lists no object: a nightly archive, an image uploaded
+through the admin). Destroying staging tells the operator to set the repository
+variable `STAGING_RETIRED`, which turns the Nightly's staging half off rather
+than leaving it red every night. A shop built straight on its production (the
+default since ADR 0015's amendment of 2026-10-27) never had one: the Nightly
+runs its staging half only for a DECLARED staging — `stagingDomain`, or the
+repository variable `STAGING_URL`. It also removes the sessions KV namespace, which nothing
+in the tree names: the Astro adapter binds `SESSION` in the built
+configuration and wrangler provisions it at the first deploy as
+`<worker>-session`, so `destroy` looks it up on the account by that title.
 
 `repo` wraps `gh`, and that is forced rather than preferred (ADR 0014): a GitHub
 environment secret is a libsodium sealed box (X25519 + Blake2b +
@@ -102,14 +263,53 @@ XSalsa20-Poly1305) and Node 22 has no XSalsa20-Poly1305, so a dependency-free
 CLI cannot encrypt one at all. It creates the repository — derived as `<owner>/shop-<slug>` when neither
 `--origin` nor the tree's remote names one, and announced before it is created
 — pushes, creates both environments and sets their Cloudflare secrets;
-idempotently, asking GitHub first. Secrets are REWRITTEN rather than kept, the opposite of the Cloudflare
+idempotently, asking GitHub first. The account each secret names is resolved
+before anything is created, and its absence refuses the run then; a shop no
+account carries yet takes `--no-environments`, which stops after the push, and
+a second run without it adds the rest (ticket #82). Secrets are REWRITTEN rather than kept, the opposite of the Cloudflare
 rule, because GitHub never returns a secret's value: "already there" cannot be
-read as "already correct".
+read as "already correct". A third environment, `backup`, carries the Nightly's
+backup of production (ADR 0005's RPO once staging is gone): no reviewer,
+limited to the default branch by a deployment branch policy, created even
+before it has a token — GitHub creates a missing environment on first use,
+open to every branch. Its token comes from `CLOUDFLARE_API_TOKEN_BACKUP` alone,
+never the shared one, and a deploying token there is refused: an environment
+that asks nobody's approval would bypass production's reviewers.
 
 `deploy` follows plan §5.5 in order: resources, config, `npm run verify`,
 bookmark (production), migrations, build, upload, deferred secrets, smoke test.
+Only the production render names `cloudflare.imagesDomain` — the domain is
+attached to production's images bucket, and a staging or local build that used
+it would serve production's objects — so a production `deploy` refuses, before
+the backup, a declared domain that is not attached to that bucket: every
+product image would link to it.
+The admin footer's help address (ticket #186) is the agency's and lives in no
+file: `MINSHOP_SUPPORT_EMAIL` in the deploying environment, which `deploy`
+validates as the footer does (`supportHref()`, one corpus in the deploy suite),
+passes as `wrangler deploy --var` and reports; without it, a warning says the
+link is gone. Never through the rendered `wrangler.jsonc`, which is tracked.
+On a workstation whose shell lacks it, `deploy` reads the GitHub variable the
+Deploy workflow reads, through `gh` and the shop's `origin`
+(`githubSupportEmail()`): the repository's variable, then the organisation's
+shared with it, from `repos/…/actions/organization-variables`, which the `repo`
+scope reads where the organisation's endpoint wants `admin:org`. Never inside a
+workflow (`GITHUB_ACTIONS`), where `vars` already answered for the workflow's
+own repository, and never fatal: no origin, no gh or no session leaves the
+warning, with the reason. The report's `supportEmailFrom` says which source
+won (`environment`, `repository`, `organization`, or `null`).
 The smoke test can fail the command, and an unreachable site is a failure, never
-a pass. `.github/workflows/deploy.yml` runs the same commands behind a GitHub
+a pass. Cloudflare's own answer on a name that leads to no Worker yet — a
+`404`, "There is nothing here yet" or `error code: 1042` depending on what the
+request accepts, and a comment-only robots.txt — is never read as the shop's:
+`deploy` reruns the whole test while it lasts, `--smoke-wait` seconds at most
+(120), then fails without advising a rollback. The first deployment on
+workers.dev met it in real at certification step 7.
+The report's `rollbackTo` is the version serving BEFORE the upload, read from
+`wrangler deployments status` while it is still the active one; inferred
+afterwards from `versions list`, which is oldest first and capped at ten, it
+named a version weeks old (certification step 8). `null` means there was none
+to read: a first deployment, or an answer wrangler did not give.
+`.github/workflows/deploy.yml` runs the same commands behind a GitHub
 Environment so production waits for a reviewer.
 
 `backup` and `restore` are the operations half of jalon 8 (plan §5.6, ADR 0005),
@@ -117,14 +317,34 @@ and [backup.md](backup.md) is the whole story.
 
 `core` and `fleet` are the upgrade path (jalon 9, ADR 0016). A shop's version is
 read from its GIT HISTORY — the newest `v<semver>` tag merged into HEAD — never
-from `coreVersion`, which is a claim `core status` exists to check. An upgrade
-fetches the tag, branches `socle/<tag>`, merges, bumps the manifest, re-renders
-the generated files, runs the gates the shop now carries, and with `--open-pr`
-opens the pull request. It never deploys and never merges a pull request:
-production stays behind the GitHub Environment. It refuses a dirty tree, a
+from `coreVersion`, which is a claim `core status` exists to check. A clone only
+sees the tags it has fetched, and an upgrade merged on the forge then pulled
+from the shop's origin brings none: `core status` names a declared tag the
+clone lacks instead of blaming the manifest, and an upgrade fetches the core's
+tags BEFORE it reads where the shop is. It then branches `socle/<tag>`,
+merges, bumps the manifest, re-renders the generated files, runs the gates the
+shop now carries, and with `--open-pr` opens the pull request. Among those
+gates is the one the pull request will meet: the shop's own `check-paths.mjs
+--changed --base <the branch it started from>`, without the operator's
+`MINSHOP_CORE_CHANGE`. A core file the shop had edited and the release edited
+too merges cleanly yet is neither's copy, so File ownership fails on it
+(ticket #86): the upgrade warns, names each file and the approval (the
+`core-change` label or an `Approves-core-change:` trailer), and lists them in
+the pull request. A warning, not a refusal — the merge is sound. It never deploys
+and never merges a pull request: production stays behind the GitHub
+Environment. It refuses a dirty tree, a
 downgrade, and a version that rewrites a published migration (ADR 0006); a
 conflict is named file by file WITH its ownership and left in the tree, because
-resolving it is git work there. The fleet is DECLARED in `fleet.json` next to
+resolving it is git work there. Except on a GENERATED file: nobody chooses
+between two outputs of a generator, so the new core's copy is taken and the
+upgrade re-renders `wrangler.jsonc` and `.github/dependabot.yml` right after
+(`check-paths.mjs --write`) — the shop's rendering differs from the core's own
+copy from its first line, and conflicts with every version that edits it. The
+Dependabot file is generated for that reason (ticket #81): Dependabot has no
+condition on the repository it runs in, and a shop's dependencies are core
+files, so a shop's rendering opens no version update at all. Re-run after a hand resolution, the command resumes on the
+upgrade branch, and reads where the step started from the merge's first
+parent, never from the newest local tag below the target. The fleet is DECLARED in `fleet.json` next to
 the shops — never discovered by scanning, because the command writes — and one
 failing shop does not stop the others.
 
@@ -139,12 +359,16 @@ without tags answers "no such tag" for a tag the repository publishes, and a
 gate built on that frees a version number that is taken.
 
 Tests: `test/scripts/shopctl.test.mjs` (creation), `repo.test.mjs` (forge),
+`admin.test.mjs` (the password, never in an argument),
 `fleet.test.mjs` (core upgrade, fleet, pull requests) and `release.test.mjs`
 (the publication gate),
 `provision.test.mjs`, `deploy.test.mjs` and `destroy.test.mjs` (account,
 environment, deployment, teardown), `nightly.test.mjs` (the nightly workflow
 as text), `monitor.test.mjs` (the supervision,
-against `test/fixtures/graphql-double.mjs` in its own process), `backup.test.mjs` and `restore.test.mjs`
+against `test/fixtures/graphql-double.mjs` in its own process), `certify.test.mjs` (the
+short certification: every verdict pure, the masked settings read on the real
+migrations, the forge through the gh double, the public pages and PageSpeed
+Insights against a server in the test's own process), `backup.test.mjs` and `restore.test.mjs`
 (the archive and the round trip), `privacy.test.mjs` (the map, the erasure and
 the second buyer who must not be touched), run by `npm test` and `npm run verify`. The first builds a real core from this repository's index,
 tags it, and runs the real binary against it. The last two install
@@ -165,7 +389,9 @@ runbook in the same commit.
 `shopctl monitor --env <env>` is the supervision, and it is a command because
 Cloudflare's notification catalogue has no alert for a Worker's error rate,
 its CPU time or a D1 quota on the plans a shop runs on. It reads the GraphQL
-Analytics API (`CLOUDFLARE_API_TOKEN`, Account Analytics: Read), fails at 1 %
+Analytics API (`CLOUDFLARE_API_TOKEN`; the same token reaches wrangler's
+`whoami` and `d1 list`, so it needs Account Analytics, D1 and Account
+Settings: Read, plus the user's Memberships and User Details: Read), fails at 1 %
 errors, at 70 % of a Workers Free quota, or on one invocation Cloudflare
 stopped for its limits (error 1102) — the CPU p99 is reported, not judged,
 because a cold start runs past 10 ms by construction and the plan tolerates it
@@ -173,3 +399,64 @@ per isolate —, and treats an unreachable or
 refusing API as exit 5 — never as a quiet night. The endpoint follows
 `CLOUDFLARE_API_BASE_URL`, the variable wrangler honours, which is how the
 suite points it at its double.
+
+## The quarterly report
+
+`shopctl report --env production` (ADR 0035, `shopctl/src/commands/report.mjs`)
+is the merchant's quarterly report: four READ-ONLY sources in
+`shopctl/src/quarterly/`, each optional, none fatal. `sales.mjs` sends literal
+aggregate SELECTs to the production D1 through `query` (no bind parameters on
+`d1 execute`; the bounds are validated timestamps from `period.mjs`), so no
+address or e-mail leaves the database — distinct buyers are counted in SQL.
+`history.mjs` walks the shop's first-parent merges of the quarter and the core
+versions its `package.json` crossed, described by their `docs/migrations/`
+notes (first sentence, « Guide administrateur » bullets); a `Pour le client :`
+line in a PR's commits is the merchant's sentence, `-` leaves it out.
+`search-console.mjs` signs a service-account JWT with `node:crypto` (no
+dependency) and `umami.mjs` reads the site the shop's settings name (ADR 0034).
+A source that throws a ShopctlError becomes `{ status: 'error' }` and a warning;
+anything else is a bug and keeps its stack. The quarter is civil, in
+`client.timezone`; `--since` (fleet.json's `reportSince`) clamps it.
+`--publish` writes ONE issue per quarter in the shop's repository, found again
+by its exact title (`publish.mjs`, body on stdin), and refuses — before any
+source is read, exit 4 — a repository that is not private or has its issues
+off: `shopctl repo` creates shops without issues, and the report states sales.
+
+The fleet runs it: `fleet init` renders `report.yml` (« Quarterly report », the
+5th of January, April, July and October) with the shop's own shopctl, from a
+`report` environment limited to the default branch, which `fleet repo` fills
+with the monitor token, `REPORT_ISSUES_TOKEN` and the optional Google and
+Umami keys. Only the shops with a `reportSince` are listed (`shops.mjs matrix
+"" report`): a certification or demo shop has no merchant. Shops below
+`REPORT_MINIMUM_CORE` (`shopctl/src/fleet.mjs`) are
+refused like the Deploy refuses them below `FLEET_MINIMUM_CORE`, and the public
+fleet's log and artifact get what `shops.mjs report` keeps (quarter, issue,
+failed sources), never the figures. `docs/operations/rapport-trimestriel.md` is
+the runbook.
+
+## Certifying one shop
+
+`shopctl certify --env production` is the short certification
+(`docs/certification/par-boutique.md`): the pilot's campaign certified the
+CORE, and a shop inherits it while it carries a published core tag at or above
+`CERTIFIED_FLOOR` (`shopctl/src/certify/judge.mjs`) and diverges from no core
+file it has not declared — never from payment, stock, auth, secrets or the
+schema (`SENSITIVE_CORE`). What is proper to the shop is read in seven groups,
+READ-ONLY on every account: `core status`'s state, the tree gates and
+`check:secrets --history`, `provision --dry-run --json` run in-process with a
+silent reporter, one `SELECT` on the production settings that masks secrets,
+the password hash and the alert recipient IN SQL (`SETTINGS_SQL`), the public
+pages, the remote security and browser gates (spawned asynchronously: a
+`spawnSync` would deadlock on an origin the same process serves), Lighthouse
+through the PageSpeed Insights API (`PAGESPEED_API_URL` overrides it like
+`CLOUDFLARE_API_BASE_URL` does for `monitor`), the forge through `gh`'s read
+commands, and `client/certification/attestations.yaml`, a closed schema read
+by the manifest's own YAML reader that refuses any `@`.
+
+Every verdict is a pure function in `judge.mjs`; the command only reads. A
+group that cannot be asked (gh absent, an account refused) is a `skip` with
+its reason, and the next group runs. Certified means no `fail`, no `todo`, no
+`skip`; otherwise exit 6, after the document. `--write` puts
+`client/certification/<date>/certify.{json,md}` in the shop's tree — committed,
+so every line goes through `redact()` and an address mask on the way out — and
+the attestations template when there is none.

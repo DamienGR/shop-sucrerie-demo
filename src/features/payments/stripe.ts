@@ -8,6 +8,7 @@ import type {
 import { STRIPE_CHECKOUT_TTL_SECONDS } from './provider';
 import { stripeAllowedCountries } from './stripeCountries.ts';
 import { DEFAULT_CURRENCY, LANG } from '../i18n/locale.ts';
+import { parseDeliveryMethod, type DeliveryMethod } from '../shipping/calculator.ts';
 
 /**
  * Stripe's locale enum is language-level ('fr'), not a BCP 47 tag with a
@@ -29,16 +30,31 @@ const STRIPE_LOCALE = stripeLocale(LANG);
 
 /**
  * The delivery mode a chosen Stripe rate encodes. Session creation stamps every
- * rate's metadata with delivery: pickup|shipping; anything else (older sessions
+ * rate's metadata with delivery: pickup|shipping|relay; anything else (older sessions
  * created before that stamping, hand-made rates) is 'unknown' — which blocks
  * label purchase rather than being coalesced into a delivery order, because the
  * customer may have chosen pickup.
  */
 export function classifyRateDelivery(
   metadata: Record<string, string> | null | undefined,
-): 'pickup' | 'shipping' | 'unknown' {
-  const d = metadata?.delivery;
-  return d === 'pickup' ? 'pickup' : d === 'shipping' ? 'shipping' : 'unknown';
+): DeliveryMethod | 'unknown' {
+  return parseDeliveryMethod(metadata?.delivery) ?? 'unknown';
+}
+
+/**
+ * A rate's metadata, as session creation stamps it: its delivery mode, and
+ * the instructions it carries for the buyer (ticket #237), which reach the
+ * order only this way — the rate is chosen on Stripe's page. A metadata value
+ * holds 500 characters, the limit Admin → Livraison puts on instructions.
+ */
+export function rateMetadata(delivery: DeliveryMethod, instructions?: string | null): Record<string, string> {
+  return { delivery, ...(instructions ? { instructions } : {}) };
+}
+
+/** The instructions a chosen rate carried, or null for none (or an older session). */
+export function rateInstructions(metadata: Record<string, string> | null | undefined): string | null {
+  const value = metadata?.instructions;
+  return typeof value === 'string' && value !== '' ? value : null;
 }
 
 // Shipping details have moved across Stripe API versions (session.shipping_details
@@ -59,10 +75,14 @@ type ShippingDetails = {
  * Stripe adapter for the PaymentProvider port. createFetchHttpClient() is
  * required on Workers (no Node HTTP), and webhook verification must use the
  * async (WebCrypto) path.
+ *
+ * `livemode`, when set, is the only mode whose events this shop acts on
+ * (./stripeMode.ts): a production settles nothing a test card paid.
  */
 export function createStripeProvider(
   secretKey: string,
   webhookSecret: string,
+  options: { livemode?: boolean; collectBillingAddress?: boolean } = {},
 ): PaymentProvider {
   const stripe = new Stripe(secretKey, {
     httpClient: Stripe.createFetchHttpClient(),
@@ -70,6 +90,29 @@ export function createStripeProvider(
 
   return {
     async createCheckout(params: CreateCheckoutParams): Promise<CheckoutResult> {
+      // Set when /checkout took the address, the phone, the rate and, for a
+      // relay rate, the point (a zone with a relay rate sends the card there:
+      // api/checkout.ts). The session then charges that rate alone and asks for
+      // nothing again — the order's address rides the reservation instead.
+      const chosen = params.selectedShipping;
+      const weightGrams = chosen ? chosen.weightGrams : params.shipping?.shipmentWeightGrams;
+      const currency = params.lineItems[0]?.currency ?? DEFAULT_CURRENCY;
+      // A code the shop judged (ADR 0033) reaches Stripe as its amount, not as
+      // a code: a coupon of exactly what it takes off, good for this one
+      // session, named after the code — which is what Stripe's page and
+      // receipt print. Stripe applies a coupon to the items only, as the
+      // socle computes it; the webhook records what it actually took off.
+      const coupon =
+        params.discount && params.discount.amountCents > 0
+          ? await stripe.coupons.create({
+              amount_off: params.discount.amountCents,
+              currency,
+              duration: 'once',
+              max_redemptions: 1,
+              name: params.discount.code,
+              ...(params.metadata?.public_id && { metadata: { public_id: params.metadata.public_id } }),
+            })
+          : null;
       const session = await stripe.checkout.sessions.create({
         mode: 'payment',
         // The hosted page is the ONE screen of the purchase the store does not
@@ -91,25 +134,50 @@ export function createStripeProvider(
             product_data: {
               name: li.name,
               ...(li.imageUrl && { images: [li.imageUrl] }),
+              ...(li.description && { description: li.description }),
             },
           },
           quantity: li.quantity,
         })),
         success_url: params.successUrl,
         cancel_url: params.cancelUrl,
-        ...((params.metadata || params.shipping?.shipmentWeightGrams != null) && {
+        ...((params.metadata || weightGrams != null) && {
           metadata: {
             ...(params.metadata ?? {}),
             // Stripe picks the rate AFTER the session exists, so the weight it was
             // priced at has to travel with the session to reach the order.
-            ...(params.shipping?.shipmentWeightGrams != null && {
-              shipping_weight_grams: String(params.shipping.shipmentWeightGrams),
-            }),
+            ...(weightGrams != null && { shipping_weight_grams: String(weightGrams) }),
           },
         }),
-        ...(params.allowPromotionCodes && { allow_promotion_codes: true }),
+        // Stripe's own code field stays closed: the codes are the shop's, and
+        // `discounts` and `allow_promotion_codes` cannot go together anyway.
+        ...(coupon && { discounts: [{ coupon: coupon.id }] }),
         ...(params.automaticTax && { automatic_tax: { enabled: true } }),
-        ...(params.shipping && {
+        // A shop that invoices (ADR 0036) names its buyer by a full billing
+        // address, which Stripe otherwise asks only when the card needs it.
+        ...(options.collectBillingAddress && { billing_address_collection: 'required' as const }),
+        // Stripe keeps the phone apart from the address, in customer_details:
+        // settlement folds it back into the snapshot the order page reads.
+        ...(params.shipping?.collectPhone && { phone_number_collection: { enabled: true } }),
+        ...(chosen && {
+          // Typed at /checkout: prefilled, so the shopper is not asked twice.
+          ...(chosen.email && { customer_email: chosen.email }),
+          shipping_options: [
+            {
+              shipping_rate_data: {
+                type: 'fixed_amount' as const,
+                display_name: chosen.label,
+                fixed_amount: {
+                  amount: chosen.amountCents,
+                  currency,
+                },
+                metadata: rateMetadata(chosen.deliveryMethod, chosen.instructions),
+                ...(params.automaticTax && { tax_behavior: 'exclusive' as const }),
+              },
+            },
+          ],
+        }),
+        ...(!chosen && params.shipping && {
           shipping_address_collection: {
             allowed_countries: stripeAllowedCountries(
               params.shipping.addressCountries,
@@ -122,12 +190,12 @@ export function createStripeProvider(
               display_name: o.label,
               fixed_amount: {
                 amount: o.amountCents,
-                currency: params.lineItems[0]?.currency ?? DEFAULT_CURRENCY,
+                currency,
               },
               // The mode travels as rate metadata because the label is merchant
               // prose: settlement reads this back to record delivery_method
               // without parsing "Local pickup" out of display text.
-              metadata: { delivery: o.pickup ? 'pickup' : 'shipping' },
+              metadata: rateMetadata(o.pickup ? 'pickup' : 'shipping', o.instructions),
               ...(params.automaticTax && { tax_behavior: 'exclusive' as const }),
             },
           })),
@@ -149,6 +217,14 @@ export function createStripeProvider(
         signature,
         webhookSecret,
       );
+      // Signed is not enough: a test endpoint pointed at a production signs
+      // its events too. Refused before anything is read, so a test-mode
+      // session can neither write an order nor release a live hold.
+      if (options.livemode !== undefined && event.livemode !== options.livemode) {
+        throw new Error(
+          `${event.livemode ? 'Live' : 'Test'}-mode event refused: this shop takes ${options.livemode ? 'live' : 'test'} payments only.`,
+        );
+      }
 
       if (
         event.type === 'checkout.session.expired' ||
@@ -219,12 +295,14 @@ export function createStripeProvider(
         // rate is chosen on Stripe's page. `display_name` is the label we sent as
         // `shipping_rate_data.display_name`, so no duplicate metadata is needed.
         let shippingLabel: string | null = null;
-        let deliveryMethod: 'pickup' | 'shipping' | 'unknown' | null = null;
+        let shippingInstructions: string | null = null;
+        let deliveryMethod: DeliveryMethod | 'unknown' | null = null;
         const rateRef = session.shipping_cost?.shipping_rate;
         if (typeof rateRef === 'string') {
           try {
             const rate = await stripe.shippingRates.retrieve(rateRef);
             shippingLabel = rate.display_name ?? null;
+            shippingInstructions = rateInstructions(rate.metadata);
             deliveryMethod = classifyRateDelivery(rate.metadata);
           } catch {
             // A missing rate must not fail an otherwise valid paid order — but
@@ -235,6 +313,7 @@ export function createStripeProvider(
           }
         } else if (rateRef && typeof rateRef === 'object') {
           shippingLabel = rateRef.display_name ?? null;
+          shippingInstructions = rateInstructions(rateRef.metadata);
           deliveryMethod = classifyRateDelivery(rateRef.metadata);
         }
         const weightRaw = session.metadata?.shipping_weight_grams;
@@ -242,7 +321,7 @@ export function createStripeProvider(
           weightRaw != null && weightRaw !== '' && Number.isSafeInteger(Number(weightRaw))
             ? Number(weightRaw)
             : null;
-        // Discount applied via a promotion code (0 when none).
+        // What the shop's code took off, as Stripe applied it (0 when none).
         const discountCents = session.total_details?.amount_discount ?? 0;
         // Sales tax / VAT computed by Stripe Tax (0 when off/none).
         const taxCents = session.total_details?.amount_tax ?? 0;
@@ -264,8 +343,25 @@ export function createStripeProvider(
               state: a.state ?? null,
               postal: a.postal_code ?? null,
               country: a.country ?? null,
+              ...(session.customer_details?.phone && { phone: session.customer_details.phone }),
             }
           : null;
+
+        // The billing address, collected when the shop invoices: the
+        // cardholder's name and address, which the invoice names the buyer by.
+        const billing = session.customer_details?.address;
+        const billingAddress =
+          billing && (billing.line1 || billing.city)
+            ? {
+                name: session.customer_details?.name ?? null,
+                line1: billing.line1 ?? null,
+                line2: billing.line2 ?? null,
+                city: billing.city ?? null,
+                state: billing.state ?? null,
+                postal: billing.postal_code ?? null,
+                country: billing.country ?? null,
+              }
+            : null;
 
         const paymentIntentId =
           typeof session.payment_intent === 'string'
@@ -283,11 +379,13 @@ export function createStripeProvider(
             amountTotalCents: session.amount_total ?? 0,
             shippingCents,
             shippingLabel,
+            shippingInstructions,
             shippingWeightGrams,
             deliveryMethod,
             discountCents,
             taxCents,
             shippingAddress,
+            billingAddress,
             currency: session.currency ?? 'usd',
             items,
           },

@@ -53,21 +53,25 @@ import {
   whoami,
   wrangler,
 } from '../cloudflare.mjs';
-import { ShopctlError, preconditionError, verificationError } from '../errors.mjs';
+import { ShopctlError, inputError, preconditionError, usageError, verificationError } from '../errors.mjs';
 import { run } from '../process.mjs';
 import { requireEnvironment, resolveShop } from '../shop.mjs';
 import { INTERNAL_SECRETS, generateSecret, renderEnvironmentConfig } from './provision.mjs';
-import { captureBackup, uploadArchive } from './backup.mjs';
+import { captureBackup, openPool, uploadArchive } from './backup.mjs';
 import { repositoryPath } from '../backup/archive.mjs';
 import { keyId, loadKey } from '../backup/crypto.mjs';
-import { originFromDeployOutput, runSmoke } from '../smoke.mjs';
+import { SMOKE_WAIT_SECONDS, originFromDeployOutput, runSmoke } from '../smoke.mjs';
 import { environmentHost, resourceNames } from '../../../scripts/manifest.mjs';
+import { guardOwner } from '../owner.mjs';
+import { organizationVariable, originUrl, parseGithubRemote, repositoryVariable } from '../forge.mjs';
+import { cnameInstruction, fallbackOrigin, findCustomHostname, hostnameState, locateHostname } from '../saas.mjs';
 
 export const DEPLOY_OPTIONS = {
   '--env': 'environnement',
   '--shop': 'slug',
   '--account': 'id',
   '--url': 'origine',
+  '--smoke-wait': 'secondes',
   '--key-file': 'chemin',
   '--backup-dir': 'répertoire',
 };
@@ -80,8 +84,12 @@ export const deployUsage = `Usage: shopctl deploy --env <staging|production> [op
   --skip-verify               Ne pas relancer \`npm run verify\` (la CI l'a déjà fait).
   --skip-build                Réutiliser le build présent dans dist/.
   --skip-smoke                Ne pas interroger l'URL déployée. À n'utiliser que
-                              lorsque le réseau du runner ne peut pas l'atteindre.
+                              lorsque le réseau du runner ne peut pas l'atteindre,
+                              ou avant que le DNS du commerçant ne pointe sur la
+                              zone SaaS (cloudflare.saasZone).
   --url <origine>             Origine à interroger, si wrangler n'en annonce pas.
+  --smoke-wait <secondes>     Attente au plus, tant que Cloudflare répond à la place
+                              du Worker (propagation d'un nouveau nom). Défaut : ${SMOKE_WAIT_SECONDS}.
   --key-file <chemin>         Clé de la sauvegarde prise avant une mise en production.
                               Défaut : .shopctl/backup.key, sinon SHOPCTL_BACKUP_KEY.
   --backup-dir <répertoire>   Où écrire cette sauvegarde. Défaut : backups/.
@@ -91,7 +99,13 @@ export const deployUsage = `Usage: shopctl deploy --env <staging|production> [op
 
 Les ressources doivent exister : \`shopctl provision --env <env>\` d'abord.
 En production, une sauvegarde chiffrée est prise avant les migrations ; si elle
-échoue, rien n'est déployé.
+échoue, rien n'est déployé. Quand cloudflare.saasZone sert le domaine du
+commerçant, son nom d'hôte personnalisé doit exister et être actif sur la zone
+(CLOUDFLARE_API_TOKEN pour le vérifier). Le lien d'aide du pied de page de
+l'administration écrit à l'adresse de MINSHOP_SUPPORT_EMAIL, que le déploiement
+passe au Worker ; absente du shell, gh la lit dans les variables GitHub du dépôt
+de la boutique, puis de son organisation (hors workflow) ; sans elle, il
+n'apparaît pas.
 `;
 
 /**
@@ -104,6 +118,100 @@ En production, une sauvegarde chiffrée est prise avant les migrations ; si elle
  */
 export function runVerification(root, { stdio = 'inherit' } = {}) {
   run('npm', ['run', 'verify'], { cwd: root, stdio });
+}
+
+/**
+ * The address the admin's footer offers for help (ticket #186), from the
+ * environment that deploys.
+ *
+ * The agency's, the same for its whole fleet, and written in no file: not the
+ * core's src/config.ts, because a core that knows one agency cannot be sold to
+ * a second (why `shopctl new` takes MINSHOP_DOMAIN_SUFFIX from the environment
+ * too), and not each shop's, because one address copied into every repository
+ * is one address to change in every repository. The Worker reads it as a var,
+ * the default of `admin.supportEmail`; a shop someone else supports sets its
+ * own in src/store.config.ts, which wins.
+ *
+ * Its weakness is why the deployment REPORTS it: a shell or a workflow without
+ * the variable deploys a footer with no help link, and the report says so
+ * rather than leaving a merchant to find out on the day they need help.
+ *
+ * Checked as the footer checks it (`supportHref()`,
+ * src/features/adminShell/footer.ts; the deploy suite holds the two to one
+ * corpus): an address the footer refuses would deploy a link nobody sees.
+ */
+export const SUPPORT_EMAIL_VARIABLE = 'MINSHOP_SUPPORT_EMAIL';
+const SUPPORT_ADDRESS = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>".]+$/;
+
+function checkSupportAddress(address, source, remedy) {
+  if (!SUPPORT_ADDRESS.test(address)) {
+    throw inputError(`${source} = « ${address} » n'est pas une adresse e-mail.`, `Attendu : une seule adresse, comme support@agence.example. ${remedy}`);
+  }
+  return address;
+}
+
+export function resolveSupportEmail(env = process.env) {
+  const address = String(env[SUPPORT_EMAIL_VARIABLE] ?? '').trim();
+  if (!address) return null;
+  return checkSupportAddress(address, SUPPORT_EMAIL_VARIABLE, 'Retirez la variable pour déployer sans lien d\'aide.');
+}
+
+/**
+ * The same address, when the shell has none: the GitHub variable the Deploy
+ * workflow reads, asked through `gh` of the shop's own repository.
+ *
+ * So that a workstation deploys what the workflow deploys without the operator
+ * copying into every shell an address GitHub already holds — the copy is the
+ * one that goes stale. Two places, in the order a workflow resolves them: the
+ * repository's variable, then the organisation's shared with it (the one the
+ * agency sets once for its fleet).
+ *
+ * Never inside a workflow. There, GitHub has already resolved
+ * `vars.MINSHOP_SUPPORT_EMAIL` for the workflow's own repository, and the
+ * fleet's Deploy checks out a shop that is not that repository: a second
+ * reading could answer differently. The workflow's answer stays the only one,
+ * and its absence the warning.
+ *
+ * Never fatal either: no GitHub origin, no gh, gh not signed in, and the
+ * deployment goes on without the link, as before, with `reason` saying why.
+ * Only an answer that is not one address stops it, as it would in a workflow.
+ */
+export function githubSupportEmail(root, { env = process.env } = {}) {
+  const none = { address: null, from: null, label: null, asked: null, reason: null };
+  if (env.GITHUB_ACTIONS === 'true') return none;
+  let asked;
+  try {
+    const url = originUrl(root);
+    asked = url ? parseGithubRemote(url).nameWithOwner : null;
+  } catch {
+    asked = null;
+  }
+  if (!asked) return none;
+  let found;
+  try {
+    const fromRepository = repositoryVariable(asked, SUPPORT_EMAIL_VARIABLE, { cwd: root });
+    found = fromRepository
+      ? { value: fromRepository, from: 'repository', label: `la variable GitHub du dépôt ${asked}` }
+      : { value: organizationVariable(asked, SUPPORT_EMAIL_VARIABLE, { cwd: root }), from: 'organization', label: `la variable GitHub de l'organisation ${asked.split('/')[0]}` };
+  } catch (error) {
+    const reason = [error.message, error.hint].filter(Boolean).join(' ');
+    return { ...none, asked, reason };
+  }
+  if (!found.value) return { ...none, asked };
+  const address = checkSupportAddress(
+    found.value.trim(),
+    `${SUPPORT_EMAIL_VARIABLE} (${found.label})`,
+    `Corrigez-la sur GitHub, ou exportez ${SUPPORT_EMAIL_VARIABLE} pour la remplacer.`,
+  );
+  return { ...none, address, from: found.from, label: found.label, asked };
+}
+
+/** The address a deployment passes, and where it came from: the shell first,
+ *  then GitHub. `from` is what the JSON report carries. */
+export function locateSupportEmail(root, { env = process.env } = {}) {
+  const address = resolveSupportEmail(env);
+  if (address) return { address, from: 'environment', label: SUPPORT_EMAIL_VARIABLE, asked: null, reason: null };
+  return githubSupportEmail(root, { env });
 }
 
 /**
@@ -147,6 +255,14 @@ export async function runDeploy(args, reporter) {
   // stream to the terminal, so they write to stderr there, as `shopctl new`'s
   // installs do.
   const childStdio = json ? ['inherit', 2, 'inherit'] : 'inherit';
+  // Read before anything slow: a typo here should not cost a verification run.
+  const smokeWait = Number(args.values['--smoke-wait'] ?? SMOKE_WAIT_SECONDS);
+  if (!Number.isInteger(smokeWait) || smokeWait < 0 || smokeWait > 600) {
+    throw usageError(`--smoke-wait « ${args.values['--smoke-wait']} » n'est pas un nombre de secondes entre 0 et 600.`);
+  }
+  // Read here for the same reason: a typo in the address costs nothing yet.
+  const support = locateSupportEmail(root);
+  const supportEmail = support.address;
 
   // Production is never a default and never an accident. `--yes` is eight
   // characters and is the difference between deploying to staging and
@@ -199,6 +315,10 @@ export async function runDeploy(args, reporter) {
   }
   const databaseId = database.uuid ?? database.database_id;
   reporter.ok(`${names.database} (${databaseId}), ${names.images}, ${names.files} — juridiction ${jurisdiction}`);
+  // Before the backup, the migrations and the upload: on a shared account
+  // (ADR 0019) the database found by this name may be another shop's, and
+  // everything below would write into it.
+  guardOwner({ database: names.database, databaseId, root, manifest, env, reporter });
 
   // Re-asked at every deploy, not only at provisioning. The bucket holds the
   // merchant's paid downloads and it is one dashboard click from being public;
@@ -222,10 +342,51 @@ export async function runDeploy(args, reporter) {
     reporter.ok(`${names.files} — toujours privé`);
   }
 
+  // The images domain is rendered into production's configuration, and from
+  // then on every product image is a link to it. Declared in the manifest but
+  // not attached to the bucket, that is a catalogue of broken images on the
+  // day the shop opens — refused here, before the backup and the migrations,
+  // rather than discovered by the first visitor (certification step 9).
+  const imagesDomain = env === 'production' ? (manifest.cloudflare.imagesDomain ?? null) : null;
+  if (imagesDomain) {
+    const imagesExposure = bucketExposure(names.images, { cwd: root, jurisdiction });
+    if (!imagesExposure.known) {
+      reporter.warn(
+        `${names.images} — les domaines attachés n'ont pas pu être lus ; ${imagesDomain} n'est pas vérifié.`,
+        `Le déploiement continue ; ouvrez une image produit sur https://${imagesDomain} avant d'annoncer la boutique.`,
+      );
+    } else if (!imagesExposure.domains.includes(imagesDomain)) {
+      throw verificationError(
+        `cloudflare.imagesDomain annonce ${imagesDomain}, qui n'est pas attaché à ${names.images}${imagesExposure.domains.length > 0 ? ` (attaché : ${imagesExposure.domains.join(', ')})` : ''}.`,
+        `Chaque image du catalogue serait cassée. Attachez le domaine au bucket (tableau de bord → R2 → ${names.images} → Settings → Custom Domains), ou retirez cloudflare.imagesDomain du manifeste : les images passent alors par le Worker.`,
+      );
+    } else {
+      reporter.ok(`${names.images} — domaine d'images ${imagesDomain} attaché`);
+    }
+  }
+
+  // The route rendered below sends the merchant's domain to this Worker only
+  // if the SaaS zone knows it as a custom hostname (ADR 0019). Asked before the
+  // backup and the migrations, like the images domain: a deployment nobody can
+  // reach is found out here, not by the smoke test after the upload.
+  const hostnamePending = await checkHostname({ manifest, env, account, reporter, smokeElsewhere: args.values['--skip-smoke'] === true || args.values['--url'] !== undefined });
+
   // ── Configuration ─────────────────────────────────────────────────────────
   reporter.section('Configuration');
   renderEnvironmentConfig({ root, manifest, env, databaseId });
   reporter.ok(`wrangler.jsonc rendu pour ${names.worker}`);
+  if (supportEmail) reporter.ok(`adresse du support ${supportEmail} (depuis ${support.label})`);
+  else {
+    const asked = support.asked
+      ? support.reason
+        ? `gh n'a pas pu lire les variables GitHub de ${support.asked} : ${support.reason} `
+        : `Ni le dépôt ${support.asked} ni son organisation ne la déclarent. `
+      : '';
+    reporter.warn(
+      `${SUPPORT_EMAIL_VARIABLE} n'est pas posée : le pied de page de l'administration n'aura pas de lien d'aide.`,
+      `${asked}Sauf si src/store.config.ts déclare admin.supportEmail. Posez-la dans le shell, ou en variable GitHub de l'organisation qui porte les boutiques (le workflow Deploy la lit, et gh depuis un poste), puis redéployez.`,
+    );
+  }
   // A warning, not a refusal: the preview is still private, and an admin that
   // already has a password still opens. What breaks is the first run — behind
   // Access every request carries an assertion, the Worker has nothing to
@@ -260,8 +421,9 @@ export async function runDeploy(args, reporter) {
     const repository = repositoryPath(root, args.values['--backup-dir']);
     if (dryRun) reporter.todo(`une sauvegarde chiffrée serait écrite dans ${repository} puis copiée dans ${names.backups}`);
     else {
-      const taken = captureBackup({ manifest, root, env, account, key: backupKey, repository, reporter });
-      const uploaded = uploadArchive({ manifest, root, env, path: taken.path, id: taken.id, reporter });
+      const pool = openPool({ manifest, root, env, key: backupKey, reporter });
+      const taken = captureBackup({ manifest, root, env, account, key: backupKey, repository, pool, reporter });
+      const uploaded = uploadArchive({ manifest, root, env, path: taken.path, id: taken.id, key: backupKey, pool, reporter });
       backup = { id: taken.id, path: taken.path, bytes: taken.bytes, schema: taken.schema.version, uploaded };
     }
   }
@@ -290,7 +452,7 @@ export async function runDeploy(args, reporter) {
   if (dryRun) {
     reporter.todo(skipBuild ? 'dist/ serait réutilisé' : '`npm run build` serait exécuté');
     reporter.todo(`${names.worker} serait téléversé`);
-    reporter.result({ command: 'deploy', ok: true, dryRun: true, shop: manifest.client.slug, env, account, resources: names, databaseId });
+    reporter.result({ command: 'deploy', ok: true, dryRun: true, shop: manifest.client.slug, env, account, resources: names, databaseId, supportEmail, supportEmailFrom: support.from });
     reporter.section('Simulation terminée. Relancez sans --dry-run pour déployer.');
     return 0;
   }
@@ -305,14 +467,22 @@ export async function runDeploy(args, reporter) {
     reporter.ok('npm run build');
   }
 
-  const uploaded = wrangler(['deploy'], { cwd: root });
+  // Read BEFORE the upload: the version serving now is the one to come back to
+  // if this one fails. Asked after, it can only be guessed from a list.
+  const rollback = activeVersion(names.worker, { cwd: root });
+  // The address rides the upload as a var, not the rendered wrangler.jsonc:
+  // that file is tracked, and the address belongs in no file.
+  const uploaded = wrangler(['deploy', ...(supportEmail ? ['--var', `${SUPPORT_EMAIL_VARIABLE}:${supportEmail}`] : [])], { cwd: root });
   // The custom domain first: it is the route this command just rendered, and
   // wrangler lists it bare — "preview.example.fr (custom domain)" — with no
   // workers.dev URL beside it once that door is shut. Read from the output,
   // the origin of a gated staging or of any production would be nothing at all.
   const host = environmentHost(manifest, env);
   const origin = args.values['--url'] ?? (host ? `https://${host}` : originFromDeployOutput(`${uploaded.stdout}\n${uploaded.stderr}`));
-  reporter.ok(`${names.worker} déployé${origin ? ` — ${origin}` : ''}`);
+  // A pending hostname is said on this line too: read alone, as a deploy log
+  // is, "déployé — https://…" promised an address that did not answer yet.
+  const pending = hostnamePending && host && origin === `https://${host}` ? ' (nom d\'hôte en attente : n\'y répond pas encore)' : '';
+  reporter.ok(`${names.worker} déployé${origin ? ` — ${origin}${pending}` : ''}`);
 
   // ── The secrets provisioning could not set ────────────────────────────────
   //
@@ -352,7 +522,13 @@ export async function runDeploy(args, reporter) {
     // one. Read from the manifest rather than from a flag, so a deployment
     // cannot be told the shop is private when the configuration says otherwise.
     const gated = env === 'staging' && Boolean(manifest.cloudflare.stagingDomain);
-    smoke = await runSmoke(origin, { gated });
+    smoke = await runSmoke(origin, {
+      gated,
+      waitMs: smokeWait * 1000,
+      onWait: ({ intervalMs, remainingMs }) => reporter.step(
+        `    Cloudflare ne sert pas encore ${names.worker} sous ${origin} : nouvel essai dans ${intervalMs / 1000} s (encore ${Math.ceil(remainingMs / 1000)} s au plus).`,
+      ),
+    });
     if (gated) reporter.step(`    Preview privée attendue sur ${manifest.cloudflare.stagingDomain}.`);
     for (const result of smoke.results) {
       const line = `${result.path} — ${result.what}${result.status ? ` (${result.status})` : ''}`;
@@ -362,7 +538,6 @@ export async function runDeploy(args, reporter) {
     }
   }
 
-  const rollback = previousVersion(names.worker, { cwd: root });
   reporter.result({
     command: 'deploy',
     ok: smoke ? smoke.ok : true,
@@ -372,6 +547,8 @@ export async function runDeploy(args, reporter) {
     account: { id: account.id, name: account.name },
     resources: names,
     databaseId,
+    supportEmail,
+    supportEmailFrom: support.from,
     backup,
     bookmark,
     origin,
@@ -381,20 +558,48 @@ export async function runDeploy(args, reporter) {
   });
 
   if (smoke && !smoke.ok) {
-    throw verificationError(
-      `le test de fumée a échoué sur ${origin} : la version déployée ne sert pas la boutique.`,
-      rollback
-        ? `Revenez à la version précédente : npx wrangler rollback ${rollback} --name ${names.worker}. Les migrations, elles, ne se rejouent pas à l'envers (ADR 0006) — c'est le code qui recule.`
-        : `Aucune version antérieure n'existe sur ${names.worker} : c'est le premier déploiement, il n'y a rien derrière quoi revenir.`,
-    );
+    const { message, hint } = smokeFailure({ smoke, origin, worker: names.worker, env, rollback, waitSeconds: smokeWait });
+    throw verificationError(message, hint);
   }
 
-  if (!json) reporter.section(`${manifest.client.slug} est en ligne en ${env}${origin ? ` sur ${origin}` : ''}.`);
+  // Before the switch, the domain still leads wherever it led — on a shop
+  // moving accounts, to the copy this one replaces.
+  if (!json) {
+    reporter.section(
+      hostnamePending
+        ? `${manifest.client.slug} est déployé en ${env}, mais https://${host} ne mène à lui qu'une fois son nom d'hôte actif.`
+        : `${manifest.client.slug} est en ligne en ${env}${origin ? ` sur ${origin}` : ''}.`,
+    );
+  }
   return 0;
 }
 
 /**
- * The version to roll back to, read before it is needed.
+ * What a failed smoke test tells the operator to do.
+ *
+ * Two different failures, and the advice of one is wrong for the other. A shop
+ * that answers and is broken is the code's fault: roll back. A name Cloudflare
+ * still answers for is no fault of the version, and a rollback would change
+ * nothing — the previous version is served under the same name, or not at
+ * all. Step 7 got the first advice for the second failure.
+ */
+export function smokeFailure({ smoke, origin, worker, env, rollback, waitSeconds }) {
+  if (smoke.notServed) {
+    return {
+      message: `Cloudflare ne sert toujours pas ${worker} sous ${origin}${waitSeconds > 0 ? ` après ${waitSeconds} s` : ''} : le test de fumée n'a pas pu interroger la boutique.`,
+      hint: `Le téléversement a eu lieu. Un nouveau nom sur workers.dev peut mettre plus longtemps à être servi partout : relancez le test dans quelques minutes, npm run shopctl -- deploy --env ${env} --skip-verify --skip-build. Si Cloudflare répond encore, la route ou le domaine ne mène pas à ${worker}.`,
+    };
+  }
+  return {
+    message: `le test de fumée a échoué sur ${origin} : la version déployée ne sert pas la boutique.`,
+    hint: rollback
+      ? `Revenez à la version qui servait avant ce déploiement : npx wrangler rollback ${rollback} --name ${worker}. Les migrations, elles, ne se rejouent pas à l'envers (ADR 0006) — c'est le code qui recule.`
+      : `Aucune version antérieure n'existe sur ${worker} : c'est le premier déploiement, il n'y a rien derrière quoi revenir.`,
+  };
+}
+
+/**
+ * The version to roll back to: the one serving before this deployment.
  *
  * Named in the failure message rather than rolled back automatically: an
  * automatic rollback on a failed smoke test would also fire on a check that
@@ -402,16 +607,64 @@ export async function runDeploy(args, reporter) {
  * deployment that was fine. The operator gets the exact command, with the
  * version id already resolved, which is the part that is tedious to find under
  * pressure.
+ *
+ * Asked of the DEPLOYMENT, before the upload, and not read off `versions list`
+ * afterwards. That list is oldest first (the ten most recent, sorted by
+ * `created_on`), and it counts every `secret put` as a version: its second
+ * entry, which this function used to return, was the pilot's first secret
+ * version of step 3 in every report of the certification — a rollback to
+ * v0.3.2 offered as "the previous version" through v0.3.9.
  */
-export function previousVersion(worker, { cwd }) {
-  const result = wrangler(['versions', 'list', '--name', worker, '--json'], { cwd, allowFailure: true });
+export function activeVersion(worker, { cwd }) {
+  const result = wrangler(['deployments', 'status', '--name', worker, '--json'], { cwd, allowFailure: true });
   if (result.status !== 0) return null;
   const start = result.stdout.search(/[[{]/);
   if (start === -1) return null;
   try {
-    const versions = JSON.parse(result.stdout.slice(start));
-    return Array.isArray(versions) && versions.length > 1 ? (versions[1].id ?? null) : null;
+    const deployment = JSON.parse(result.stdout.slice(start));
+    const [serving] = [...(deployment.versions ?? [])].sort((a, b) => (b.percentage ?? 0) - (a.percentage ?? 0));
+    return serving?.version_id ?? null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The merchant's domain, served through the SaaS zone: it has to exist there,
+ * and be active, for the smoke test to reach the shop.
+ *
+ * Missing is a refusal: `provision` creates it, and a deploy creates nothing.
+ * Pending — the merchant's CNAME not in yet — is a refusal too, unless the
+ * smoke test was pointed elsewhere or skipped on purpose: the first deploy of
+ * a shop whose domain switches over at launch is exactly that case, and it is
+ * the operator's to say, not this command's to guess.
+ *
+ * @returns {Promise<boolean>} true when the hostname is still pending
+ */
+async function checkHostname({ manifest, env, account, reporter, smokeElsewhere }) {
+  const located = await locateHostname({ manifest, env, account, reporter, required: true });
+  if (!located) return false;
+  const { hostname, zoneName, token, zone } = located;
+  const record = await findCustomHostname(zone.id, hostname, { token });
+  if (!record) {
+    throw preconditionError(
+      `${hostname} n'est pas un nom d'hôte personnalisé de ${zoneName}.`,
+      `Lancez \`shopctl provision --env ${env}\` d'abord : il le crée, et dit quel CNAME le commerçant doit poser.`,
+    );
+  }
+  const state = hostnameState(record);
+  if (state.active) {
+    reporter.ok(`${hostname} — actif sur ${zoneName}, certificat actif`);
+    return false;
+  }
+  const instruction = cnameInstruction(hostname, await fallbackOrigin(zone.id, { token }), zoneName);
+  const detail = `${hostname} n'est pas encore actif sur ${zoneName} (état ${state.status ?? 'inconnu'}, certificat ${state.ssl ?? 'inconnu'})`;
+  if (smokeElsewhere) {
+    reporter.warn(`${detail} : la boutique ne répondra sur son domaine qu'une fois le DNS posé.`, instruction);
+    return true;
+  }
+  throw preconditionError(
+    `${detail} : le test de fumée n'aurait rien à interroger.`,
+    `${instruction} Pour déployer avant la bascule du domaine, relancez avec --skip-smoke (ou --url vers une autre origine).`,
+  );
 }

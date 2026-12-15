@@ -3,6 +3,9 @@ import { env } from 'cloudflare:workers';
 import Catalog from '#theme/Catalog.astro';
 import { loadCatalogPage } from '../storefront/catalog';
 import { getConfig } from '../../config';
+import { requestThemeTexts } from '../themeTexts/request';
+import { activeHomeSelections } from '../homeSelections/active';
+import { saleContext } from './saleContext';
 import { t } from '../i18n';
 
 /**
@@ -21,7 +24,7 @@ interface Props {
   heading?: string;
 }
 
-const { eyebrow = t('shell.nav.store'), heading = t('catalog.title.all') } = Astro.props;
+const { eyebrow = t('catalog.eyebrow'), heading = t('catalog.title.all') } = Astro.props;
 
 const model = await loadCatalogPage(env.DB, {
   base: Astro.url.pathname,
@@ -29,7 +32,13 @@ const model = await loadCatalogPage(env.DB, {
   responseHeaders: Astro.response.headers,
   imageBaseUrl: getConfig().images.baseUrl,
   currency: getConfig().currency,
+  sale: saleContext(Astro.locals.settings),
   delivery: Astro.locals.settings?.imageDelivery,
+  featuredProductId: Astro.locals.settings?.featuredProductId ?? null,
+  // Read by middleware for the shell, in its batch (ticket #225).
+  texts: requestThemeTexts(Astro.locals),
+  // Read on the home only (ticket #313): the loader drops them on /products.
+  selections: activeHomeSelections,
   eyebrow,
   heading,
 });

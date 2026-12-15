@@ -26,6 +26,28 @@
   padding-block: var(--page-pad-y, 3rem);
 }
 
+/* The sale of alcohol (ADR 0039). The official banner spans the page under
+   the header and is drawn whole: never cropped, never restyled. The health
+   message sits above the footer, at the page's width, readable rather than
+   small print. */
+.alcohol-banner {
+  width: 100%;
+}
+.alcohol-banner img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.health-message {
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--page-max, 72rem);
+  padding: 0.75rem var(--page-pad-x, 1.5rem);
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--color-muted);
+}
+
 @layer base {
   button:not(:disabled),
   [role='button']:not([aria-disabled='true']),
@@ -90,6 +112,79 @@
   .image-fade-enabled [data-image-fade][data-image-loaded] {
     transition: none;
   }
+}
+
+/* The product gallery's change of photo (ticket #235, the product page's
+   script). The veil is a copy of the photo that was showing, laid over the
+   next one; the script marks it 'out' and waits for what that starts. The
+   waiting mark sits over the photo on screen while the next one loads, and
+   shows only if the load lasts. With reduced motion the script lays no veil
+   (the photo changes at once) and the mark stands still.
+
+   The mechanics are ordinary rules: the layers copy the frame's classes,
+   whose snap point and width they must not keep. Everything a theme may
+   change sits in :where(), at no specificity, so the theme's own rule on
+   [data-hero-veil], [data-hero-veil='out'], [data-hero-wait] or the current
+   thumbnail wins wherever it is written, outside any @layer: the duration,
+   the easing, or another property than opacity (a sweep in clip-path). */
+[data-hero-veil],
+[data-hero-wait] {
+  position: absolute;
+  pointer-events: none;
+  scroll-snap-align: none;
+}
+:where([data-hero-veil]) {
+  transition: opacity 300ms ease-out;
+}
+:where([data-hero-veil='out']) {
+  opacity: 0;
+}
+:where([data-hero-wait]) {
+  opacity: 0;
+  animation: hero-wait-show 0s linear 250ms forwards;
+}
+:where([data-hero-wait])::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin: -1.125rem 0 0 -1.125rem;
+  border-radius: 9999px;
+  border: 2px solid color-mix(in srgb, var(--color-ink, #111827) 15%, transparent);
+  border-top-color: var(--color-ink, #111827);
+  background: color-mix(in srgb, var(--color-paper, #ffffff) 70%, transparent);
+  animation: hero-wait-turn 0.8s linear infinite;
+}
+@keyframes hero-wait-show {
+  to {
+    opacity: 1;
+  }
+}
+@keyframes hero-wait-turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :where([data-hero-wait])::after {
+    animation: none;
+  }
+}
+/* The thumbnail of the photo on screen: a frame in the brand colour inside
+   its border, over the picture, where neither the hover border nor the focus
+   ring goes. */
+:where([data-product-hero] a[aria-current='true']) {
+  border-color: var(--color-brand, currentColor);
+}
+:where([data-product-hero] a[aria-current='true'])::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--color-brand, currentColor);
+  border-radius: inherit;
+  pointer-events: none;
 }
 
 /* Admin mobile nav (pure-CSS checkbox disclosure). Flip the chevron when the
@@ -203,6 +298,57 @@
   display: flex;
 }
 
+/* The cart's shipping lines (ticket #221). With a destination selector, one
+   block per zone it reaches, and the checked country's shown: :has() and
+   option:checked again, so the lines follow the choice without a script, and a
+   browser without :has() shows none rather than another zone's prices. One rule
+   per zone index, as many as a configuration may hold (SHIPPING_LIMITS.zones,
+   held by test/storefront/ship-estimate-source.test.mjs). */
+[data-ship-estimates] [data-ship-estimate] {
+  display: none;
+}
+[data-ship-estimates]:has(option[data-ship-zone='0']:checked) [data-ship-estimate='0'],
+[data-ship-estimates]:has(option[data-ship-zone='1']:checked) [data-ship-estimate='1'],
+[data-ship-estimates]:has(option[data-ship-zone='2']:checked) [data-ship-estimate='2'],
+[data-ship-estimates]:has(option[data-ship-zone='3']:checked) [data-ship-estimate='3'],
+[data-ship-estimates]:has(option[data-ship-zone='4']:checked) [data-ship-estimate='4'],
+[data-ship-estimates]:has(option[data-ship-zone='5']:checked) [data-ship-estimate='5'],
+[data-ship-estimates]:has(option[data-ship-zone='6']:checked) [data-ship-estimate='6'],
+[data-ship-estimates]:has(option[data-ship-zone='7']:checked) [data-ship-estimate='7'],
+[data-ship-estimates]:has(option[data-ship-zone='8']:checked) [data-ship-estimate='8'],
+[data-ship-estimates]:has(option[data-ship-zone='9']:checked) [data-ship-estimate='9'],
+[data-ship-estimates]:has(option[data-ship-zone='10']:checked) [data-ship-estimate='10'],
+[data-ship-estimates]:has(option[data-ship-zone='11']:checked) [data-ship-estimate='11'],
+[data-ship-estimates]:has(option[data-ship-zone='12']:checked) [data-ship-estimate='12'],
+[data-ship-estimates]:has(option[data-ship-zone='13']:checked) [data-ship-estimate='13'],
+[data-ship-estimates]:has(option[data-ship-zone='14']:checked) [data-ship-estimate='14'],
+[data-ship-estimates]:has(option[data-ship-zone='15']:checked) [data-ship-estimate='15'],
+[data-ship-estimates]:has(option[data-ship-zone='16']:checked) [data-ship-estimate='16'],
+[data-ship-estimates]:has(option[data-ship-zone='17']:checked) [data-ship-estimate='17'],
+[data-ship-estimates]:has(option[data-ship-zone='18']:checked) [data-ship-estimate='18'],
+[data-ship-estimates]:has(option[data-ship-zone='19']:checked) [data-ship-estimate='19'] {
+  display: block;
+}
+
+/* A personalisation field that goes with an extra (migration 0064) stands
+   under that extra's box, shown once it is ticked: :has() and :checked, so it
+   follows the box without a script. Written as a hiding rule, so that a
+   browser without :has() shows the field rather than losing it; the product
+   page's script hides it there too, and disables it while hidden, so that it
+   is neither sent nor required. Its input carries no `required` in the markup
+   for the same reason as the pickers above. */
+[data-extra-choice]:not(:has(> label input[name='extra']:checked)) > [data-extra-fields] {
+  display: none;
+}
+
+/* The billing address at /checkout (ADR 0036): its fields stand under the box
+   « Adresse de facturation différente », shown once it is ticked. A hiding
+   rule like the one above, so that a browser without :has() shows them; the
+   server reads them only when the box is ticked. */
+[data-checkout-billing]:not(:has(> label input[name='bill_other']:checked)) > [data-checkout-billing-fields] {
+  display: none;
+}
+
 /* Dragged row in the Navigation menus — same treatment as the product gallery,
    so the two reorderable lists in admin behave and look alike. */
 [data-menu-list] > li.dragging {
@@ -283,6 +429,14 @@
   margin-inline: auto;
   line-height: var(--prose-leading, 1.75);
 }
+/* The contact form under its page (ADR 0025) takes the page's measure, so
+   the form lines up with the text above it whatever preset the merchant
+   chose. */
+.contact-frame {
+  max-width: var(--page-measure, var(--prose-measure, 48rem));
+  margin-inline: auto;
+  margin-top: 2.5rem;
+}
 .markdown-content h1 {
   text-align: var(--page-title-align, left);
   font-family: var(--font-serif, ui-serif, Georgia, serif);
@@ -316,25 +470,30 @@
 .markdown-content ul { list-style: disc; }
 .markdown-content ol { list-style: decimal; }
 .markdown-content li { margin-bottom: 0.375rem; }
+/* `accent` is the text-link token. `brand` is a fill: a vivid one, valid behind a
+   button's label, failed 4.5:1 as the text of every content-page link. */
 .markdown-content a {
-  color: var(--color-brand, currentColor);
+  color: var(--color-accent, currentColor);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+/* Colours come from the theme: a fixed grey met AA on none of the four shipped
+   papers once a quote held code, and a fixed light chip is unreadable under a
+   dark theme's light text (certification, étape 6). */
 .markdown-content blockquote {
   border-left: 3px solid var(--color-line, #e5e5e5);
   padding-left: 1rem;
-  color: #6b7280;
+  color: var(--color-muted, #6b7280);
   font-style: italic;
 }
 .markdown-content code {
-  background: #f5f5f4;
+  background: var(--color-surface, #f5f5f4);
   border-radius: 0.25rem;
   padding: 0.125rem 0.375rem;
   font-size: 0.875em;
 }
 .markdown-content pre {
-  background: #f5f5f4;
+  background: var(--color-surface, #f5f5f4);
   border-radius: 0.375rem;
   padding: 1rem;
   overflow-x: auto;
@@ -359,6 +518,20 @@
   padding: 0.5rem 0.75rem;
   text-align: left;
 }
+/* A shipping rate's instructions for the buyer (ticket #237): the merchant's
+   Markdown under the rate at /checkout and on the order's page, at the size of
+   the line it sits under. A heading stays a bold line: a delivery note is not
+   a page. Zero specificity (:where()), so a theme restyles it outside @layer. */
+:where(.shipping-instructions) > * + * { margin-top: 0.375rem; }
+:where(.shipping-instructions) :where(ul, ol) { padding-left: 1.25rem; }
+:where(.shipping-instructions) ul { list-style: disc; }
+:where(.shipping-instructions) ol { list-style: decimal; }
+:where(.shipping-instructions) :where(h1, h2, h3, h4, h5, h6) { font-size: inherit; font-weight: 600; }
+:where(.shipping-instructions) a {
+  color: var(--color-accent, currentColor);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 /* Never let a wide upload break the column; keep the aspect ratio, and centre
    the image in the measure — a 240px photo pinned to the left of a 768px column
    reads as a mistake for the same reason the column itself did.
@@ -371,4 +544,418 @@
   height: auto;
   border-radius: 0.375rem;
   margin: 1.5rem auto;
+}
+/* A photo beside its text (ticket #195): `![…](/images/… "gauche")` or
+   `"droite"`. The renderer marks the paragraph that holds one image and
+   nothing else (.markdown-media) and its side (--left, --right); the word
+   never reaches the page (features/pages/mediaSide.ts). Past a phone's width
+   the photo floats on its side over 40 % of the measure, and the paragraphs
+   after it run beside it, then under it. On a phone it stays above its text,
+   like any other photo. */
+@media (min-width: 640px) {
+  .markdown-content .markdown-media--left,
+  .markdown-content .markdown-media--right {
+    width: 40%;
+    /* Also the room above whatever clears it: a heading's own top margin
+       is spent on the clearance. */
+    margin-bottom: 1.5rem;
+  }
+  .markdown-content .markdown-media--left {
+    float: left;
+    margin-right: 1.5rem;
+  }
+  .markdown-content .markdown-media--right {
+    float: right;
+    margin-left: 1.5rem;
+  }
+  /* The float sets the width, so the photo fills it; the top margin lines it
+     up with the first line of the text beside it rather than its line box. */
+  .markdown-content .markdown-media--left img,
+  .markdown-content .markdown-media--right img {
+    width: 100%;
+    margin: 0.375rem 0 0;
+  }
+  /* A list's bullets and a quote's rule sit in their box's left edge, which
+     runs under a left photo: such a box keeps clear of the photo instead. */
+  .markdown-content :is(.markdown-media--left, .markdown-media--right) ~ :is(ul, ol, blockquote) {
+    display: flow-root;
+  }
+}
+/* A photo alone keeps its proportions, centred, and stops short of the
+   screen's height (ticket #194): a portrait at the measure's full width was
+   taller than the screen, 1 024 px at 48rem. `contain` and not a shrinking
+   box: the width attribute (markdown.ts, `dimensions`) is what reserves the
+   photo's room before it loads, and with it a capped height alone would
+   squash the photo; `width: auto` would keep the shape and lose the room.
+   A capped portrait therefore sits centred in a box as wide as before. */
+.markdown-content .markdown-media img {
+  max-height: min(80vh, 42rem);
+  object-fit: contain;
+}
+/* A row of photos (ticket #194): images written one under the other with no
+   blank line are one paragraph, which the renderer marks .markdown-gallery
+   (features/pages/markdown.ts). One shape for all, square like the product
+   photos, cropped from the centre, so a portrait and a landscape line up.
+   Past a phone's width the whole row stands on one line; below it, two to a
+   line, an odd last one centred. A blank line starts another row. The flex
+   basis sets each photo's width (the width attribute only reserves room)
+   and the ratio its height, so a row keeps its room before it loads too. */
+.markdown-content .markdown-gallery {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin: 1.5rem 0;
+}
+/* An item of the row is its photo, or on a page the link around it that
+   opens it large (ticket #205; features/pages/Lightbox.astro). */
+.markdown-content .markdown-gallery > :is(img, a) {
+  flex: 0 1 calc((100% - 0.75rem) / 2);
+  min-width: 0;
+}
+.markdown-content .markdown-gallery img {
+  aspect-ratio: 1;
+  object-fit: cover;
+  margin: 0;
+}
+.markdown-content .markdown-gallery > a {
+  display: block;
+  border-radius: 0.375rem;
+}
+.markdown-content .markdown-gallery > a > img {
+  display: block;
+  width: 100%;
+}
+@media (min-width: 640px) {
+  .markdown-content .markdown-gallery {
+    flex-wrap: nowrap;
+  }
+  .markdown-content .markdown-gallery > :is(img, a) {
+    flex: 1 1 0;
+  }
+  /* Past four photos, four to a line and the last line centred, rather than
+     every photo shrinking to fit one line (ticket #205). */
+  .markdown-content .markdown-gallery:has(> :nth-child(5)) {
+    flex-wrap: wrap;
+  }
+  .markdown-content .markdown-gallery:has(> :nth-child(5)) > :is(img, a) {
+    flex: 0 1 calc((100% - 3 * 0.75rem) / 4);
+  }
+}
+/* Text in columns (a `::: colonnes` block, ADR 0030; features/pages/blocks.ts).
+   One under the other on a phone, in the order they were written; past its
+   width, side by side, equal or one narrow and one wide. A column is a page
+   of its own width: it holds its floats, and its first and last blocks lose
+   the margins the grid's gap already gives. A fourth column, which the
+   preview flags, wraps to a new line rather than squeezing the others. */
+.markdown-content .markdown-columns {
+  display: grid;
+  gap: 1.5rem;
+  margin: 1.5rem 0;
+}
+.markdown-content .markdown-column {
+  display: flow-root;
+  min-width: 0;
+}
+.markdown-content .markdown-column > :first-child {
+  margin-top: 0;
+}
+.markdown-content .markdown-column > :last-child {
+  margin-bottom: 0;
+}
+@media (min-width: 640px) {
+  .markdown-content .markdown-columns {
+    column-gap: 2rem;
+  }
+  .markdown-content .markdown-columns--2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .markdown-content .markdown-columns--3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .markdown-content .markdown-columns--narrow-wide {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+  .markdown-content .markdown-columns--wide-narrow {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  }
+}
+/* A box (a `::: encadré` block, ticket #205; features/pages/blocks.ts): a
+   text set apart on the theme's raised surface, inside its hairline, the
+   accent on its starting edge. Tokens every theme declares, so a box takes
+   its theme's look, and its text the contrast `ink` and `accent` already
+   clear on `surface`. Like a column, it is a page of its own width: it holds
+   its floats, and its first and last blocks lose their margins to its
+   padding. Code, whose chip is the surface itself, takes the paper there. */
+.markdown-content .markdown-box {
+  display: flow-root;
+  margin: 1.5rem 0;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--color-line, #e7e2d9);
+  border-inline-start: 3px solid var(--color-accent, currentColor);
+  border-radius: var(--radius-lg, 0.5rem);
+  background: var(--color-surface, #ffffff);
+}
+.markdown-content .markdown-box > :first-child {
+  margin-top: 0;
+}
+.markdown-content .markdown-box > :last-child {
+  margin-bottom: 0;
+}
+.markdown-content .markdown-box :is(code, pre) {
+  background: var(--color-paper, #faf8f4);
+}
+.markdown-content .markdown-box pre code {
+  background: none;
+}
+/* A row's photo opened large (ticket #205; features/pages/Lightbox.astro).
+   The dialog covers the screen in the theme's ink, the photo whole in the
+   middle, the words in paper: two tokens every theme declares, contrasting
+   by contract. Only an open dialog takes a display; the closed one stays
+   the browser's to hide. */
+.page-lightbox {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 4rem 1rem;
+  border: 0;
+  /* Opaque: the page's words showing through would sit under the position. */
+  background: var(--color-ink, #111);
+  color: var(--color-paper, #fff);
+}
+.page-lightbox[open] {
+  display: grid;
+  place-items: center;
+}
+.page-lightbox::backdrop {
+  background: transparent;
+}
+.page-lightbox [hidden] {
+  display: none;
+}
+html:has(.page-lightbox[open]) {
+  overflow: hidden;
+}
+.page-lightbox__figure {
+  display: grid;
+  justify-items: center;
+  gap: 0.75rem;
+  max-width: 100%;
+  margin: 0;
+}
+.page-lightbox__figure img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  /* The dialog's padding (4rem above and below): no caption takes a line
+     under the photo since v0.7.2. */
+  max-height: calc(100vh - 8rem);
+  max-height: calc(100dvh - 8rem);
+  object-fit: contain;
+  border-radius: 0.25rem;
+}
+.page-lightbox__position {
+  position: absolute;
+  top: 1.5rem;
+  left: 1rem;
+  margin: 0;
+  font-size: 0.875rem;
+}
+.page-lightbox__button {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border: 0;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--color-paper, #fff) 16%, transparent);
+  color: inherit;
+}
+.page-lightbox__button:hover {
+  background: color-mix(in srgb, var(--color-paper, #fff) 28%, transparent);
+}
+.page-lightbox__button:focus-visible {
+  outline: 2px solid var(--color-paper, #fff);
+  outline-offset: 2px;
+}
+.page-lightbox__button svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.page-lightbox__close {
+  top: 0.75rem;
+  right: 0.75rem;
+}
+/* On a phone the arrows sit below the photo, out of the thumb's way of it;
+   wider, on its sides. */
+.page-lightbox__previous,
+.page-lightbox__next {
+  bottom: 0.75rem;
+}
+.page-lightbox__previous {
+  left: 0.75rem;
+}
+.page-lightbox__next {
+  right: 0.75rem;
+}
+@media (min-width: 640px) {
+  .page-lightbox {
+    padding-inline: 4.5rem;
+  }
+  .page-lightbox__previous,
+  .page-lightbox__next {
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
+  }
+}
+/* What starts below a photo set beside its text: a heading, a rule, a map,
+   another photo, a row of them. Without a float above, `clear` changes
+   nothing. */
+.markdown-content
+  :is(
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6,
+    hr,
+    .markdown-media,
+    .markdown-gallery,
+    .markdown-columns,
+    .markdown-box,
+    .place-map,
+    .place-map-error,
+    .markdown-block-error
+  ) {
+  clear: both;
+}
+/* A photo with too little text beside it still ends inside the page, before
+   whatever follows the article (the contact form, the footer). */
+.markdown-content::after {
+  content: '';
+  display: block;
+  clear: both;
+}
+/* The map of a place (a ```carte block, ADR 0029; features/maps/render.ts).
+   No script: the tiles are a CSS grid the server sized, shifted so the place
+   sits at the centre of the frame, where the pin is. The frame never grows
+   past the area the tiles cover — 48rem by 20rem, VIEW_WIDTH and VIEW_HEIGHT
+   in features/maps/tiles.ts — or it would show the mosaic's edge. */
+.place-map {
+  max-width: 48rem;
+  margin: 2rem auto;
+}
+.place-map__frame {
+  position: relative;
+  overflow: hidden;
+  height: 20rem;
+  border: 1px solid var(--color-line, #e5e5e5);
+  border-radius: var(--radius-md, 0.375rem);
+  /* What shows while a tile loads, or where one failed: the theme's panel,
+     never a broken-image glyph (each tile has alt=""). */
+  background: var(--color-surface, #f5f5f4);
+}
+.place-map__view {
+  position: absolute;
+  inset: 0;
+}
+.place-map__tiles {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: grid;
+  grid-template-columns: repeat(var(--map-cols, 4), 256px);
+  grid-auto-rows: 256px;
+  transform: translate(var(--map-x, 0), var(--map-y, 0));
+}
+/* Undo the body-image rule above and the preflight's max-width: a tile is
+   exactly its 256px, with no gap and no corner. */
+.place-map .place-map__tiles > img {
+  width: 256px;
+  height: 256px;
+  max-width: none;
+  margin: 0;
+  border-radius: 0;
+}
+.place-map__pin {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1.75rem;
+  height: 2.25rem;
+  /* The tip of the pin, not its middle, marks the place. */
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+}
+.place-map__pin svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.place-map__pin path {
+  fill: var(--color-brand, #111827);
+  stroke: #ffffff;
+  stroke-width: 1.5;
+}
+.place-map__pin circle {
+  fill: #ffffff;
+}
+/* The tile server's credit, on the map as its policy asks. A fixed light chip
+   and dark text: it sits on the tiles, which are light whatever the theme. */
+.place-map__credit {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 0.125rem 0.375rem;
+  border-top-left-radius: 0.25rem;
+  background: rgb(255 255 255 / 0.85);
+  color: #1f2937;
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+.place-map .place-map__credit a {
+  color: inherit;
+}
+.place-map__caption {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.75rem;
+  line-height: 1.5;
+}
+.place-map__address {
+  color: var(--color-muted, #6b7280);
+}
+.place-map__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  font-size: 0.875rem;
+}
+/* What the preview says above a block it cannot draw, or draws as well as it
+   can: a map (ADR 0029), a block of columns (ADR 0030), a box. Admin only. */
+.place-map-error,
+.markdown-block-error {
+  margin: 1.5rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid #f59e0b;
+  border-radius: 0.375rem;
+  background: #fffbeb;
+  color: #78350f;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.markdown-content :is(.place-map-error, .markdown-block-error) p,
+.markdown-content :is(.place-map-error, .markdown-block-error) ul {
+  margin-bottom: 0.25rem;
 }

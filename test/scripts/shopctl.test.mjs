@@ -28,8 +28,10 @@ import { RESERVED_THEME_IDS } from '../../scripts/themes.mjs';
 import { WITNESS_CLIENTS_DIR, discoverManifests } from '../../scripts/manifest.mjs';
 // The core fixture and the git identity live in a helper: the fleet suite
 // (jalon 9) creates the same "core at a tag" and a second copy would drift.
-import { CORE_TAG, CORE_VERSION, GIT_ENV, createCoreRepository, git } from '../helpers/core-repository.mjs';
+import { CORE_TAG, CORE_VERSION, GIT_ENV, createCoreRepository, git, nextMinor, publishVersion } from '../helpers/core-repository.mjs';
+import { DEPENDABOT_FILE, renderDependabot } from '../../scripts/dependabot.mjs';
 import { ACCOUNT, OTHER_ACCOUNT, shop } from '../helpers/provisioned-shop.mjs';
+import { scratchDir } from '../helpers/scratch.mjs';
 
 const CORE = new URL('../../', import.meta.url).pathname;
 const BIN = resolve(CORE, 'shopctl/bin/shopctl.mjs');
@@ -71,7 +73,7 @@ function core() {
 }
 
 function workspace() {
-  return mkdtempSync(join(tmpdir(), 'shopctl-work-'));
+  return scratchDir('shopctl-work-');
 }
 
 /** The witnesses' slugs, read from their own manifests. Not clientSlugs():
@@ -329,7 +331,7 @@ describe('running from an extracted tarball', () => {
   });
 
   it('creates a shop with no --from and no remote to ask', () => {
-    const root = mkdtempSync(join(tmpdir(), 'shopctl-npx-'));
+    const root = scratchDir('shopctl-npx-');
     const source = createCoreRepository(root);
     const work = join(root, 'work');
     mkdirSync(work);
@@ -361,7 +363,7 @@ describe('running from an extracted tarball', () => {
    * must never drive another's).
    */
   it('names its next steps as they must be typed, not as a bare shopctl', () => {
-    const root = mkdtempSync(join(tmpdir(), 'shopctl-steps-'));
+    const root = scratchDir('shopctl-steps-');
     const source = createCoreRepository(root);
     const work = join(root, 'work');
     mkdirSync(work);
@@ -383,7 +385,7 @@ describe('running from an extracted tarball', () => {
   // The fallback is a fallback: a fork, a mirror or a local path handed to
   // --from is the core the operator is standing in, and it keeps winning.
   it('still lets --from override what package.json declares', () => {
-    const root = mkdtempSync(join(tmpdir(), 'shopctl-npx-from-'));
+    const root = scratchDir('shopctl-npx-from-');
     const source = createCoreRepository(root);
     const work = join(root, 'work');
     mkdirSync(work);
@@ -404,7 +406,7 @@ describe('shopctl new', () => {
   // a directory to clean up.
   it('refuses --create-repo without gh before touching the disk', () => {
     const work = workspace();
-    const withoutGh = mkdtempSync(join(tmpdir(), 'shopctl-nogh-'));
+    const withoutGh = scratchDir('shopctl-nogh-');
     symlinkSync(process.execPath, join(withoutGh, 'node'));
 
     const result = spawnSync('node', [BIN, 'new', 'atelier-x', '--from', core(), '--core', CORE_TAG, '--create-repo'], {
@@ -429,7 +431,7 @@ describe('shopctl new', () => {
    */
   it('keeps the shop when only the forge step fails', () => {
     const work = workspace();
-    const withoutGh = mkdtempSync(join(tmpdir(), 'shopctl-nogh-'));
+    const withoutGh = scratchDir('shopctl-nogh-');
     symlinkSync(process.execPath, join(withoutGh, 'node'));
     symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(withoutGh, 'git'));
 
@@ -447,6 +449,16 @@ describe('shopctl new', () => {
     // The shop is there, and the next step says how to finish it.
     expect(treeFiles(join(work, 'shop-atelier-x'))).toContain('client/client.yaml');
     expect(report.nextSteps.some((step) => step.startsWith('npm run shopctl -- repo'))).toBe(true);
+  });
+
+  // Ticket #82: the repository alone, for a shop no account carries yet. It
+  // means nothing without the repository it qualifies.
+  it('refuses --no-environments without --create-repo, before touching the disk', () => {
+    const work = workspace();
+    const result = shopctl(['new', 'atelier-x', '--from', core(), '--core', CORE_TAG, '--no-environments'], work);
+    expect(result.status).toBe(EXIT_CODES.usage);
+    expect(result.stderr).toContain('shopctl repo --no-environments');
+    expect(treeFiles(work)).toEqual([]);
   });
 
   it('refuses a slug the platform already uses', () => {
@@ -482,6 +494,53 @@ describe('shopctl new', () => {
     expect(result.status).toBe(EXIT_CODES.input);
     expect(result.stderr).toMatch(/collides with a witness shop/);
     expect(treeFiles(work)).toEqual([]);
+  });
+
+  // On the shared account two shops are told apart by their names alone (ADR
+  // 0019), and the registry beside the shops is the list of names already
+  // taken — including by a shop not cloned on this machine.
+  it('refuses a slug the fleet registry already lists, before cloning', () => {
+    const work = workspace();
+    const registry = { schemaVersion: 1, shops: [{ slug: 'atelier-x', path: 'shop-atelier-x' }] };
+    writeFileSync(join(work, 'fleet.json'), `${JSON.stringify(registry, null, 2)}\n`);
+    const result = shopctl(['new', 'atelier-x', '--from', core(), '--core', CORE_TAG, '--no-install'], work);
+
+    expect(result.status).toBe(EXIT_CODES.input);
+    expect(result.stderr).toMatch(/revendique les noms d'une boutique de la flotte : atelier-x/);
+    expect(result.stderr).toContain(join(work, 'fleet.json'));
+    expect(treeFiles(work)).toEqual(['fleet.json']);
+  });
+
+  // Not only the slug: a registered shop's manifest claims its domain and every
+  // name it derives, and the registry is found from a directory below it.
+  it('refuses a name a registered shop\'s manifest already claims', () => {
+    const work = workspace();
+    const domain = 'boutique-y.example';
+    const other = buildManifest({ slug: 'atelier-y', displayName: 'Atelier Y', domain, email: `commandes@${domain}`, theme: 'atelier-y', coreVersion: '0.1.0' });
+    mkdirSync(join(work, 'shop-atelier-y/client'), { recursive: true });
+    writeFileSync(join(work, 'shop-atelier-y/client/client.yaml'), renderManifest(other));
+    const registry = { schemaVersion: 1, shops: [{ slug: 'atelier-y', path: 'shop-atelier-y' }] };
+    writeFileSync(join(work, 'fleet.json'), `${JSON.stringify(registry, null, 2)}\n`);
+    mkdirSync(join(work, 'nouvelles'));
+
+    const result = shopctl(['new', 'atelier-z', '--domain', domain, '--from', core(), '--core', CORE_TAG, '--no-install'], join(work, 'nouvelles'));
+
+    expect(result.status).toBe(EXIT_CODES.input);
+    expect(result.stderr).toMatch(/boutique de la flotte : atelier-y/);
+    expect(treeFiles(join(work, 'nouvelles'))).toEqual([]);
+  });
+
+  // A registry that cannot be read is `fleet verify`'s to refuse: `new` says
+  // what was not compared and carries on — here to the next refusal, `--dir .`,
+  // which proves it went past the registry without cloning anything.
+  it('says an unreadable registry was not compared, and carries on', () => {
+    const work = workspace();
+    writeFileSync(join(work, 'fleet.json'), '{ "schemaVersion": 1, "shops": [] }\n');
+    const result = shopctl(['new', 'atelier-w', '--dir', '.', '--from', core(), '--core', CORE_TAG, '--no-install'], work);
+
+    expect(result.stdout + result.stderr).toMatch(/fleet\.json est illisible : le slug n'a pas été comparé à la flotte/);
+    expect(result.status).toBe(EXIT_CODES.precondition);
+    expect(result.stderr).toMatch(/--dir is the current directory/);
   });
 
   // The reserved list can never be complete: the neutrality gate also trips on
@@ -556,7 +615,7 @@ describe('shopctl new', () => {
   // check happens before the clone, and it asks git rather than guessing.
   it('refuses to clone when git has no identity to commit as', () => {
     const work = workspace();
-    const home = mkdtempSync(join(tmpdir(), 'shopctl-home-'));
+    const home = scratchDir('shopctl-home-');
     const result = spawnSync('node', [BIN, 'new', 'boutique-du-port', '--from', core(), '--core', CORE_TAG, '--no-install'], {
       cwd: work,
       encoding: 'utf8',
@@ -607,9 +666,13 @@ describe('shopctl new', () => {
     //
     // Added or modified is derived rather than pinned, because this suite ships
     // into generated shops and runs there: the fixture core built from a SHOP's
-    // tree already carries a client manifest, so the same command modifies what
-    // it would otherwise add. The paths do not move; only the letter does.
+    // tree carries that shop's own files (its theme, its imports/), so the same
+    // command modifies what it would otherwise add. The paths do not move; only
+    // the letter does.
     const expected = [
+      '.github/README.md',
+      // Rendered for a shop (ticket #81) from the core's rendering.
+      DEPENDABOT_FILE,
       'client/client.yaml',
       'client/signatures/boutique-du-port.json',
       'imports/README.md',
@@ -636,6 +699,18 @@ describe('shopctl new', () => {
       readFileSync(join(core(), 'test/browser/__signatures__/default.json'), 'utf8'),
     );
 
+    expect(readFileSync(join(shop, DEPENDABOT_FILE), 'utf8')).toBe(renderDependabot({ shop: true }));
+
+    // The repository's home page is the shop's (ticket #83): GitHub shows it
+    // ahead of the core's README.md, and the core never ships one.
+    const home = readFileSync(join(shop, '.github/README.md'), 'utf8');
+    expect(home).toMatch(/^# Boutique Du Port\n/);
+    expect(home).toContain(`sur SolistaShop (socle ${CORE_TAG} à sa création)`);
+    expect(home).toContain('[`src/themes/boutique-du-port/`](../src/themes/boutique-du-port/)');
+    // The placeholder domain is not presented as the shop's address.
+    expect(home).toContain('domaine à déclarer dans le manifeste');
+    expect(home).not.toContain('example.com');
+
     expect(readFileSync(join(shop, 'client/client.yaml'), 'utf8')).toBe(
       `# Manifeste de la boutique Boutique Du Port.
 # Généré par \`shopctl new boutique-du-port\` depuis le socle ${CORE_TAG}.
@@ -658,9 +733,12 @@ commerce:
   market: FR
   pricesIncludeTax: true
   checkoutMode: guest
+  # Un vendeur en franchise en base (art. 293 B du CGI) remplace cette ligne
+  # par \`vatExemption: franchise\`, et le dit aussi dans src/store.config.ts (ADR 0024).
   defaultVatRate: 20
   # La validation comptable du jalon 3 n'a pas eu lieu pour cette boutique :
   # la stratégie de facturation reste en attente plutôt que par défaut.
+  # \`invoice\` (la facture numérotée du socle) se déclare aussi dans src/store.config.ts (ADR 0036).
   invoiceStrategy: pending-validation
 
 # Interrupteurs décidés à la construction. Les réglages d'exploitation vivent dans Admin → Réglages.
@@ -691,6 +769,26 @@ theme:
   id: boutique-du-port
 `,
     );
+  });
+
+  // Asked of the TAG's ownership map, not the host's: a core that gates
+  // .github/README.md as its own would refuse a shop's name in it, and the
+  // shop would fail its first gate for a file `new` chose to write.
+  it('writes no home page for a core tag that keeps .github/README.md', () => {
+    const older = createCoreRepository(scratchDir('shopctl-core-older-'));
+    const rules = join(older, 'scripts/path-ownership.mjs');
+    const text = readFileSync(rules, 'utf8');
+    const start = text.indexOf("  {\n    // Before `.github/**`");
+    const end = text.indexOf("codeowners: '/.github/README.md',\n  },\n") + "codeowners: '/.github/README.md',\n  },\n".length;
+    expect(start).toBeGreaterThan(-1);
+    writeFileSync(rules, text.slice(0, start) + text.slice(end));
+    execFileSync('node', ['scripts/check-paths.mjs', '--write'], { cwd: older, encoding: 'utf8' });
+    const tag = publishVersion(older, { version: nextMinor() });
+
+    const work = workspace();
+    const result = shopctl(['new', 'boutique-ancienne', '--from', older, '--core', tag, '--no-install'], work);
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(work, 'shop-boutique-ancienne/.github/README.md'))).toBe(false);
   });
 
   // ADR 0003: the history is what makes the next upgrade an ordinary merge, and
@@ -799,6 +897,41 @@ theme:
     }
     expect(JSON.parse(readFileSync(join(shop, 'theme.config.json'), 'utf8'))).toEqual({ theme: 'boutique-du-port' });
     expect(readFileSync(join(shop, 'wrangler.jsonc'), 'utf8')).toContain('"minshop-boutique-du-port"');
+  });
+
+  // Ticket #148: the manifest and src/store.config.ts both describe the VAT,
+  // and a shop in franchise en base whose build still says nothing would charge
+  // the 20 % default. The shop's own gate is what refuses it.
+  it('refuses a VAT its manifest does not declare, and passes once both agree', () => {
+    const work = workspace();
+    const result = shopctl(['new', 'boutique-du-port', '--from', core(), '--core', CORE_TAG, '--no-install'], work);
+    expect(result.status, result.stderr).toBe(0);
+    const shop = join(work, 'shop-boutique-du-port');
+    const gate = () => spawnSync('node', ['scripts/check-manifest.mjs'], { cwd: shop, encoding: 'utf8' });
+
+    const config = join(shop, 'src/store.config.ts');
+    writeFileSync(
+      config,
+      readFileSync(config, 'utf8').replace(
+        'export const storeOverrides: DeepPartial<SiteConfig> = {};',
+        "export const storeOverrides: DeepPartial<SiteConfig> = { legal: { vatExemption: 'franchise' } };",
+      ),
+    );
+    let run = gate();
+    expect(run.status).toBe(1);
+    expect(run.stderr).toMatch(/sets legal\.vatExemption "franchise" but client\/client\.yaml declares commerce\.defaultVatRate 20/);
+
+    const manifest = join(shop, 'client/client.yaml');
+    writeFileSync(manifest, readFileSync(manifest, 'utf8').replace(/defaultVatRate: 20/, 'vatExemption: franchise'));
+    run = gate();
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toContain('sells at the manifest\'s VAT (exemption franchise)');
+
+    // And the other way round: the manifest exempt, the build back at 20 %.
+    writeFileSync(config, readFileSync(config, 'utf8').replace("{ legal: { vatExemption: 'franchise' } }", '{}'));
+    run = gate();
+    expect(run.status).toBe(1);
+    expect(run.stderr).toMatch(/declares commerce\.vatExemption "franchise" but src\/store\.config\.ts sells at 20 %/);
   });
 
   it('emits one JSON document on stdout and nothing else', () => {

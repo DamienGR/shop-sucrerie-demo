@@ -3,6 +3,8 @@ import type { ProductDetailModel, ProductPurchaseModel } from '../../features/st
 import ProductCard from './ProductCard.astro';
 import ProductGallery from '../../features/storefront/controls/ProductGallery.astro';
 import ProductPurchaseForm from '../../features/storefront/controls/ProductPurchaseForm.astro';
+import UnitPriceLine from '../../features/storefront/controls/UnitPriceLine.astro';
+import SalePrice from '../../features/storefront/controls/SalePrice.astro';
 import { t } from '../../features/i18n';
 
 /**
@@ -26,7 +28,7 @@ interface Props {
 const { model, purchase } = Astro.props;
 ---
 
-<a href={model.backHref} class="text-xs uppercase tracking-widest text-faint hover:text-brand">
+<a href={model.backHref} class="text-xs uppercase tracking-widest text-faint hover:text-accent">
   &larr; {t('product.backToShop')}
 </a>
 
@@ -52,7 +54,7 @@ const { model, purchase } = Astro.props;
       model.categories.length > 0 && (
         <div class="mb-4 flex flex-wrap gap-x-4 gap-y-1 text-xs uppercase tracking-widest text-faint">
           {model.categories.map((category) => (
-            <a href={category.href} class="hover:text-brand">
+            <a href={category.href} class="hover:text-accent">
               {category.text}
             </a>
           ))}
@@ -61,7 +63,7 @@ const { model, purchase } = Astro.props;
     }
 
     <h1 class="font-serif text-4xl tracking-tight">{model.name}</h1>
-    {model.digitalDelivery && <p class="mt-2 text-xs uppercase tracking-widest text-brand">{t('product.digitalDelivery')}</p>}
+    {model.digitalDelivery && <p class="mt-2 text-xs uppercase tracking-widest text-accent">{t('product.digitalDelivery')}</p>}
     <p
       class="mt-4 text-2xl tabular-nums text-muted"
       data-price-display
@@ -71,6 +73,8 @@ const { model, purchase } = Astro.props;
       {model.priceVaries && <span class="text-base text-faint">{t('product.priceFrom')}</span>}
       {model.formattedPrice}
     </p>
+    <SalePrice price={model} variants={purchase.variants} class="mt-1 text-sm" />
+    <UnitPriceLine model={model} purchase={purchase} class="mt-1 text-sm text-faint" />
     {
       /* data-low-stock is the contract, not the wording. Reword or restyle it
          freely; keep the marker so scarcity stays distinguishable from normal
@@ -95,7 +99,7 @@ const { model, purchase } = Astro.props;
       type="button"
       data-share
       data-share-title={model.name}
-      class="mt-6 hidden w-fit items-center gap-2 text-xs uppercase tracking-widest text-faint transition hover:text-brand"
+      class="mt-6 hidden w-fit items-center gap-2 text-xs uppercase tracking-widest text-faint transition hover:text-accent"
     >
       <svg
         width="14"

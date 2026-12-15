@@ -4,9 +4,9 @@ import { getEmailProvider } from '../email';
 import { orderRefundedEmail } from '../email/orderConfirmation';
 import { guestOrderUrl } from '../orders/guestAccess.ts';
 import { shouldSendCustomerOrderEmail } from '../email/orderPolicy';
-import { getConfig } from '../../config';
-import { getSetting } from '../settings/db';
+import { readStoreName } from '../settings/storeName';
 import { logSafe } from '../observability/logSafe.ts';
+import { refundCreditNoteAttachment } from '../invoices/files.ts';
 
 /**
  * Tell the customer about a refund we just recognised.
@@ -24,6 +24,9 @@ import { logSafe } from '../observability/logSafe.ts';
  *  - Never for demo orders; they never took money.
  *  - A send failure is logged, never propagated: the accounting has committed
  *    and must not be unwound by a mail problem.
+ *  - The credit note of the refund (ADR 0036) rides along when it is already
+ *    issued, which is why every caller issues the refund documents first; a
+ *    note that cannot be read or drawn never holds the notice back.
  */
 export async function sendRefundNotice(
   orderId: number,
@@ -37,12 +40,21 @@ export async function sendRefundNotice(
   const emailer = await getEmailProvider();
   if (!emailer) return;
   try {
-    const storeName = (await getSetting(env.DB, 'store_name')) || getConfig().storeName;
-    await emailer.send(
-      orderRefundedEmail(order, deltaCents, order.refunded_cents, storeName,
-        await guestOrderUrl(env.DB, order.public_id, origin)),
-    );
+    const storeName = await readStoreName(env.DB);
+    const credit = await creditNoteFor(orderId);
+    const message = orderRefundedEmail(order, deltaCents, order.refunded_cents, storeName,
+      await guestOrderUrl(env.DB, order.public_id, origin), credit?.number ?? null);
+    await emailer.send(credit ? { ...message, attachments: [credit.attachment] } : message);
   } catch (err) {
     console.error('Refund email failed:', logSafe(err));
+  }
+}
+
+async function creditNoteFor(orderId: number) {
+  try {
+    return await refundCreditNoteAttachment(env.DB, orderId);
+  } catch (err) {
+    console.error('Credit note attachment failed:', logSafe(err));
+    return null;
   }
 }
